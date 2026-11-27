@@ -22,3 +22,7 @@ Recipes are instructions, not installers or a registry. They do not grant permis
 - [Kanban CGI](recipes/kanban-cgi/SKILL.md): a static Shellboy app page calls a named service in its owning Thread. The service runs `shellboy-cgi` with side-by-side POSIX shell and PowerShell handlers.
 
 See [the recipe format](docs/recipe-format.md) before adding a recipe.
+
+## CGI limits
+
+`shellboy-cgi` mirrors the app-call boundary in Studio #177: request body and the complete HTTP response (status line, headers, and body) are each bounded at 8 MiB, from `tya5/shellboy-studio/src/apps/host.rs` (`MAX_DATA`). A request deadline is 25 seconds, matching that file's `WAIT`. The server admits at most four active connections, matching `tya5/shellboy-studio/src/apps/mod.rs` (`CALLS`). Studio's browser-side pending-call cap is 64 (`web/ui-core/src/apps.ts`, `MAX_APP_CALLS`), but the host executes only four app calls concurrently. Keep the service-side limit at the host concurrency rather than the larger browser queue.

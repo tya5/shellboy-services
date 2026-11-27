@@ -1,6 +1,9 @@
 use bytes::Bytes;
 use std::{fs::Metadata, io, path::Path, process::Stdio};
-use tokio::{io::{AsyncReadExt, AsyncWriteExt}, process::Command};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::Command,
+};
 
 pub(crate) fn ordinary(meta: &Metadata) -> bool {
     #[cfg(windows)]
@@ -18,20 +21,29 @@ fn visible_file(root: &Path, name: &str, extension: &str) -> bool {
     // Do not follow either a replacement handlers-directory link or an entry link.
     #[cfg(windows)]
     if matches!(name, "con" | "prn" | "aux" | "nul")
-        || ["com", "lpt"].iter().any(|prefix| name.strip_prefix(prefix).is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit()))
+        || ["com", "lpt"].iter().any(|prefix| {
+            name.strip_prefix(prefix)
+                .is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit())
+        })
     {
         return false;
     }
     let dir = root.join("handlers");
-    dir.symlink_metadata().is_ok_and(|m| m.is_dir() && ordinary(&m))
-        && dir.join(format!("{name}.{extension}")).symlink_metadata().is_ok_and(|m| m.is_file() && ordinary(&m))
+    dir.symlink_metadata()
+        .is_ok_and(|m| m.is_dir() && ordinary(&m))
+        && dir
+            .join(format!("{name}.{extension}"))
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && ordinary(&m))
 }
 
 pub(crate) fn command(root: &Path, name: &str, strict_policy: bool) -> Option<Command> {
     #[cfg(not(windows))]
     let mut cmd = {
         let _ = strict_policy;
-        if !visible_file(root, name, "sh") { return None; }
+        if !visible_file(root, name, "sh") {
+            return None;
+        }
         let mut cmd = Command::new("sh");
         cmd.arg(format!("./handlers/{name}.sh"));
         #[cfg(unix)]
@@ -42,7 +54,9 @@ pub(crate) fn command(root: &Path, name: &str, strict_policy: bool) -> Option<Co
     let mut cmd = if visible_file(root, name, "ps1") {
         let mut cmd = Command::new("powershell.exe");
         cmd.args(["-NoProfile", "-NonInteractive"]);
-        if !strict_policy { cmd.args(["-ExecutionPolicy", "Bypass"]); }
+        if !strict_policy {
+            cmd.args(["-ExecutionPolicy", "Bypass"]);
+        }
         cmd.arg("-Command").arg(format!(r"[Console]::InputEncoding = [Text.UTF8Encoding]::new($false); [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); & '.\handlers\{name}.ps1'; if (-not $?) {{ exit 1 }}"));
         cmd
     } else if visible_file(root, name, "cmd") {
@@ -51,9 +65,15 @@ pub(crate) fn command(root: &Path, name: &str, strict_policy: bool) -> Option<Co
         cmd.args(["/D", "/V:OFF", "/C"]);
         cmd.raw_arg(format!(r"chcp 65001 >nul & .\handlers\{name}.cmd"));
         cmd
-    } else { return None; };
-    cmd.current_dir(root).env_remove(crate::ENDPOINT_ENV)
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+    } else {
+        return None;
+    };
+    cmd.current_dir(root)
+        .env_remove(crate::ENDPOINT_ENV)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
     Some(cmd)
 }
 
@@ -91,14 +111,24 @@ pub(crate) async fn run(mut command: Command, input: Bytes) -> Result<Vec<u8>, F
     };
     let download = async move {
         let mut bytes = Vec::new();
-        stdout.take(crate::MAX_BYTES as u64 + 1).read_to_end(&mut bytes).await.map_err(|_| Failure::Io)?;
-        if bytes.len() > crate::MAX_BYTES { return Err(Failure::Size); }
+        stdout
+            .take(crate::MAX_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|_| Failure::Io)?;
+        if bytes.len() > crate::MAX_BYTES {
+            return Err(Failure::Size);
+        }
         Ok(bytes)
     };
     let (_, output) = tokio::try_join!(upload, download)?;
     let status = child.wait().await.map_err(|_| Failure::Io)?;
     #[cfg(unix)]
-    { group.0 = None; }
-    if !status.success() { return Err(Failure::Exit(status.code())); }
+    {
+        group.0 = None;
+    }
+    if !status.success() {
+        return Err(Failure::Exit(status.code()));
+    }
     Ok(output)
 }
