@@ -77,10 +77,11 @@ for line in sys.stdin:
     );
     assert!(
         call.status.success(),
-        "{}",
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&call.stdout),
         String::from_utf8_lossy(&call.stderr)
     );
-    assert!(String::from_utf8_lossy(&call.stdout).contains("\"a\": 2"));
+    assert!(String::from_utf8_lossy(&call.stdout).contains(r#"\"a\": 2"#));
 
     let audit_text = fs::read_to_string(audit).unwrap();
     assert_eq!(audit_text, "top-secret-test-value|None");
