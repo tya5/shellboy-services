@@ -1,0 +1,7 @@
+{
+  "columns": [
+    { "name": "To do", "cards": ["Review the recipe"] },
+    { "name": "In progress", "cards": ["Set up the named service"] },
+    { "name": "Done", "cards": ["Keep the board local"] }
+  ]
+}

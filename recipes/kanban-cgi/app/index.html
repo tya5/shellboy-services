@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kanban</title>
+  <script src="/_shellboy/api.js"></script>
+  <style>
+    :root { color-scheme: light; font: 16px/1.5 ui-sans-serif, system-ui, sans-serif; background: #f2f0e9; color: #202720; }
+    body { margin: 0; padding: 2rem; }
+    main { max-width: 72rem; margin: auto; }
+    h1 { margin: 0; font-size: clamp(2rem, 6vw, 4rem); letter-spacing: -.05em; }
+    .intro { display: flex; align-items: end; justify-content: space-between; gap: 1rem; border-bottom: 1px solid #a8afa4; padding-bottom: 1rem; }
+    button { border: 0; border-radius: 999px; background: #235c4d; color: white; padding: .75rem 1.2rem; font: inherit; cursor: pointer; }
+    button:focus-visible { outline: 3px solid #d08235; outline-offset: 3px; }
+    #status { min-height: 1.5em; color: #4b584e; }
+    #board { display: grid; grid-template-columns: repeat(3, minmax(13rem, 1fr)); gap: 1rem; margin-top: 1.5rem; overflow-x: auto; }
+    .column { min-height: 14rem; padding: 1rem; border-radius: 1rem; background: #e3e4d9; }
+    .column h2 { margin-top: 0; font-size: 1rem; }
+    .card { padding: .8rem; margin: .6rem 0; border-radius: .65rem; background: #fffdf7; box-shadow: 0 2px 8px #20272012; }
+    @media (max-width: 680px) { body { padding: 1rem; } #board { grid-template-columns: repeat(3, minmax(75vw, 1fr)); } }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="intro">
+      <div><p>LOCAL BOARD / THREAD SERVICE</p><h1>Kanban</h1></div>
+      <button id="load" type="button">Load board</button>
+    </div>
+    <p id="status" role="status" aria-live="polite">Waiting to load.</p>
+    <section id="board" aria-label="Kanban board"></section>
+  </main>
+  <script>
+    const status = document.querySelector("#status");
+    const board = document.querySelector("#board");
+    function render(value) {
+      board.replaceChildren();
+      for (const column of value.columns ?? []) {
+        const section = document.createElement("section");
+        section.className = "column";
+        const heading = document.createElement("h2");
+        heading.textContent = column.name;
+        section.append(heading);
+        for (const text of column.cards ?? []) {
+          const card = document.createElement("article");
+          card.className = "card";
+          card.textContent = text;
+          section.append(card);
+        }
+        board.append(section);
+      }
+    }
+    document.querySelector("#load").addEventListener("click", async () => {
+      status.textContent = "Loading from the kanban service...";
+      try {
+        const response = await shellboy.call("kanban", "/refresh", {});
+        if (response.status < 200 || response.status >= 300) throw new Error(`Service returned HTTP ${response.status}`);
+        render(response.body);
+        status.textContent = "Board loaded from the kanban service.";
+      } catch (error) {
+        status.textContent = error.code === "backend_down"
+          ? "The kanban service is stopped. Start it in this Thread and try again."
+          : error.code === "no_backend"
+            ? "No kanban service is registered in this Thread."
+            : `Could not load the board: ${error.message ?? error.code ?? "unknown error"}`;
+      }
+    });
+  </script>
+</body>
+</html>
