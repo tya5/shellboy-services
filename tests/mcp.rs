@@ -1,0 +1,133 @@
+use serde_json::json;
+use std::{fs, path::PathBuf, process::Command};
+
+fn run_bridge(config: &PathBuf, args: &[&str], secret_log: &PathBuf) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_shellboy-mcp"))
+        .arg("--config")
+        .arg(config)
+        .args(args)
+        .env("FAKE_MCP_SECRET", "top-secret-test-value")
+        .env("FAKE_MCP_AUDIT", secret_log)
+        .env("NOT_ALLOWED", "must-not-leak")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn stdio_commands_are_one_shot_pinned_and_receive_only_allowlisted_environment() {
+    let root = tempfile::tempdir().unwrap();
+    let server = root.path().join("fake-mcp.py");
+    let launches = root.path().join("launches");
+    let audit = root.path().join("audit");
+    let script = format!(
+        r#"import json, os, sys
+with open({launches:?}, 'a') as f: f.write('start\n')
+with open(os.environ['FAKE_MCP_AUDIT'], 'w') as f:
+ f.write(os.environ.get('FAKE_MCP_SECRET', '') + '|' + str(os.environ.get('NOT_ALLOWED')))
+for line in sys.stdin:
+ msg = json.loads(line)
+ method = msg.get('method')
+ if 'id' not in msg: continue
+ if method == 'initialize': result = {{'protocolVersion':'2024-11-05','capabilities':{{}},'serverInfo':{{'name':'fake','version':'1'}}}}
+ elif method == 'tools/list': result = {{'tools':[{{'name':'sum','description':' Add   two numbers\n safely ','inputSchema':{{'type':'object','properties':{{'a':{{'type':'number'}},'b':{{'type':'number'}}}},'required':['a','b']}}}}]}}
+ elif method == 'tools/call': result = {{'content':[{{'type':'text','text':json.dumps(msg['params']['arguments'])}}]}}
+ else: result = {{}}
+ print(json.dumps({{'jsonrpc':'2.0','id':msg['id'],'result':result}}), flush=True)
+"#
+    );
+    fs::write(&server, script).unwrap();
+    let config = root.path().join("mcp.json");
+    fs::write(
+        &config,
+        serde_json::to_vec(&json!({"servers":[{
+            "name":"fake", "version":"1.2.3", "command":["python3", server.to_string_lossy()],
+            "env_allow":["FAKE_MCP_SECRET", "FAKE_MCP_AUDIT"]
+        }]}))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let listed = run_bridge(&config, &["list-servers"], &audit);
+    assert!(
+        listed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    assert!(String::from_utf8_lossy(&listed.stdout).contains("fake\t1.2.3"));
+    assert!(!launches.exists(), "list-servers does not launch a server");
+
+    let tools = run_bridge(&config, &["list-tools", "fake"], &audit);
+    assert!(
+        tools.status.success(),
+        "{}",
+        String::from_utf8_lossy(&tools.stderr)
+    );
+    assert!(String::from_utf8_lossy(&tools.stdout).contains("sum\tAdd two numbers safely"));
+    let schema = run_bridge(&config, &["schema", "fake", "sum"], &audit);
+    assert!(
+        schema.status.success(),
+        "{}",
+        String::from_utf8_lossy(&schema.stderr)
+    );
+    assert!(String::from_utf8_lossy(&schema.stdout).contains("required"));
+    let call = run_bridge(
+        &config,
+        &["call", "fake", "sum", r#"{"a":2,"b":3}"#],
+        &audit,
+    );
+    assert!(
+        call.status.success(),
+        "{}",
+        String::from_utf8_lossy(&call.stderr)
+    );
+    assert!(String::from_utf8_lossy(&call.stdout).contains(r#""a": 2"#));
+
+    let audit_text = fs::read_to_string(audit).unwrap();
+    assert_eq!(audit_text, "top-secret-test-value|None");
+    let stderr = String::from_utf8_lossy(&call.stderr);
+    assert!(
+        stderr.contains(r#"["python3","#),
+        "exact argv printed: {stderr}"
+    );
+    assert!(!stderr.contains("top-secret-test-value"));
+    assert_eq!(
+        fs::read_to_string(launches).unwrap().lines().count(),
+        3,
+        "one fresh process for each server operation"
+    );
+}
+
+#[test]
+fn rejects_latest_pins_and_status_does_not_expose_secret_values() {
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().join("mcp.json");
+    fs::write(
+        &config,
+        r#"{"servers":[{"name":"bad","version":"latest","command":["server"]}]}"#,
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_shellboy-mcp"))
+        .arg("--config")
+        .arg(config)
+        .arg("status")
+        .env("FAKE_SECRET", "secret-value")
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "latest is not a version pin");
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("secret-value"));
+
+    fs::write(
+        &config,
+        r#"{"servers":[{"name":"safe","version":"1.2.3","command":["server"],"env_allow":["FAKE_SECRET"]}]}"#,
+    ).unwrap();
+    let status = Command::new(env!("CARGO_BIN_EXE_shellboy-mcp"))
+        .arg("--config")
+        .arg(config)
+        .arg("status")
+        .env("FAKE_SECRET", "secret-value")
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    assert!(String::from_utf8_lossy(&status.stdout).contains("configured"));
+    assert!(!String::from_utf8_lossy(&status.stdout).contains("secret-value"));
+}

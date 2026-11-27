@@ -25,3 +25,7 @@ path = "src/bin/shellboy-trigger.rs"
 
 [dev-dependencies]
 tempfile = "3"
+
+[[bin]]
+name = "shellboy-mcp"
+path = "src/bin/shellboy-mcp.rs"

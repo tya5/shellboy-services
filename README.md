@@ -30,3 +30,7 @@ See [the recipe format](docs/recipe-format.md) before adding a recipe.
 ## Receiving triggers
 
 `shellboy-trigger` is a separate polling binary: a read-only source adapter prints normalized JSON events, the trigger records delivered IDs in a cursor file, and each new event is submitted with `shellboy message send --thread ... --text-stdin`. The event's source URL is included in the message. A source adapter reports login expiry as `{"auth_expired":true}`; the trigger makes one notice attempt and stops. Poll errors wait only for the explicitly selected next interval; there is no extra retry loop or queue. See [GitHub mention polling](recipes/github-notifications/SKILL.md) for a `gh`-authenticated, read-only example.
+
+## MCP servers as CLI tools
+
+`shellboy-mcp` starts a configured stdio MCP server for one CLI operation, then terminates it. Commands list servers, list tool names/one-line descriptions, show one input schema, call a tool with JSON, and report config/environment status. Configuration pins a server version and an explicit environment-variable allow-list; only allow-listed values are injected into the child server, never shown in status or command output. The bridge prints the exact command argv for each launch. Stateful servers belong in a Shellboy service; use the bridge to call one over HTTP only if it exposes a compatible HTTP interface. See [Playwright MCP](recipes/playwright-mcp/SKILL.md).
