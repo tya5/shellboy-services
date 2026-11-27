@@ -57,7 +57,7 @@ async fn start(handlers: &[(&str, &str)], strict_policy: bool) -> Cgi {
     let mut child = child.spawn().unwrap();
     let endpoint = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            if let Ok(text) = tokio::fs::read_to_string(&endpoint_path).await
+            if let Ok(text) = fs::read_to_string(&endpoint_path)
                 && let Ok(value) = serde_json::from_str::<Value>(&text)
             {
                 break value;
