@@ -57,7 +57,7 @@ async fn start(handlers: &[(&str, &str)], strict_policy: bool) -> Cgi {
     if strict_policy {
         child.arg("--strict-policy");
     }
-    let mut child = child.spawn().unwrap();
+    let child = child.spawn().unwrap();
     let endpoint = tokio::time::timeout(Duration::from_secs(10), async {
         let (mut signal, _) = ready_listener.accept().await.unwrap();
         let mut bytes = [0; 5];
