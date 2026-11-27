@@ -108,7 +108,7 @@ fn rejects_latest_pins_and_status_does_not_expose_secret_values() {
     .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_shellboy-mcp"))
         .arg("--config")
-        .arg(config)
+        .arg(&config)
         .arg("status")
         .env("FAKE_SECRET", "secret-value")
         .output()
@@ -122,7 +122,7 @@ fn rejects_latest_pins_and_status_does_not_expose_secret_values() {
     ).unwrap();
     let status = Command::new(env!("CARGO_BIN_EXE_shellboy-mcp"))
         .arg("--config")
-        .arg(config)
+        .arg(&config)
         .arg("status")
         .env("FAKE_SECRET", "secret-value")
         .output()
