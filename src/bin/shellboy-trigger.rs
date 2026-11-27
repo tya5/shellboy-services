@@ -144,6 +144,7 @@ fn poll_once(args: &Args) -> io::Result<PollResult> {
             auth_expired: false,
         } => return Err(io::Error::other("invalid auth_expired response")),
     };
+    let mut cursor = load_cursor(&args.cursor)?;
     for event in events {
         if event.id.is_empty() || event.url.is_empty() {
             return Err(io::Error::other("event id and source URL are required"));
