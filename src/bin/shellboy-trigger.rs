@@ -50,7 +50,7 @@ enum SourceOutput {
     Envelope { events: Vec<Event> },
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct Event {
     id: String,
     url: String,
@@ -129,7 +129,6 @@ fn send(shellboy: &Path, data_dir: &Path, thread: &str, text: &str) -> io::Resul
 
 fn poll_once(args: &Args) -> io::Result<PollResult> {
     let output = run_source(&args.source)?;
-    let mut cursor = load_cursor(&args.cursor)?;
     let events = match output {
         SourceOutput::Expired { auth_expired: true } => {
             let notice = "The event source authentication has expired. The receiving trigger has stopped; renew the existing login, then restart the service.";
@@ -217,9 +216,13 @@ mod tests {
             ),
         );
         let fake_shellboy = root.join("shellboy.sh");
+        let log_path = root.join("notices.log");
+        let log_shell = log_path.to_string_lossy().replace('\'', "'\\''");
         executable(
             &fake_shellboy,
-            "#!/bin/sh\n[ \"$1 $2\" = 'message send' ] || exit 31\ncat >> \"$NOTICE_LOG\"\nprintf '\\n---\\n' >> \"$NOTICE_LOG\"\n",
+            &format!(
+                "#!/bin/sh\n[ \"$1 $2\" = 'message send' ] || exit 31\ncat >> '{log_shell}'\nprintf '\\n---\\n' >> '{log_shell}'\n"
+            ),
         );
         Args {
             interval_seconds: 1,
@@ -237,7 +240,6 @@ mod tests {
         let output = r#"[{"id":"n-1","url":"https://github.com/notifications/1","title":"Mention","summary":"Please review"}]"#;
         let args = fixture(root.path(), output);
         let log = root.path().join("notices.log");
-        unsafe { std::env::set_var("NOTICE_LOG", &log) };
         assert_eq!(poll_once(&args).unwrap(), PollResult::Continue);
         assert_eq!(poll_once(&args).unwrap(), PollResult::Continue);
         let text = fs::read_to_string(log).unwrap();
@@ -252,7 +254,6 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let args = fixture(root.path(), r#"{"auth_expired":true}"#);
         let log = root.path().join("notices.log");
-        unsafe { std::env::set_var("NOTICE_LOG", &log) };
         assert_eq!(poll_once(&args).unwrap(), PollResult::StopAuthExpired);
         let text = fs::read_to_string(log).unwrap();
         assert_eq!(text.matches("authentication has expired").count(), 1);
