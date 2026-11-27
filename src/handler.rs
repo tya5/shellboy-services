@@ -70,6 +70,7 @@ pub(crate) fn command(root: &Path, name: &str, strict_policy: bool) -> Option<Co
     };
     cmd.current_dir(root)
         .env_remove(crate::ENDPOINT_ENV)
+        .env_remove("SHELLBOY_CGI_TEST_READY_ADDR")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

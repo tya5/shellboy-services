@@ -43,10 +43,13 @@ async fn start(handlers: &[(&str, &str)], strict_policy: bool) -> Cgi {
         fs::set_permissions(&endpoint_path, fs::Permissions::from_mode(0o600)).unwrap();
     }
 
+    let ready_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ready_address = ready_listener.local_addr().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_shellboy-cgi"));
     child
         .arg(root.path())
         .env("SHELLBOY_SERVICE_ENDPOINT_FILE", &endpoint_path)
+        .env("SHELLBOY_CGI_TEST_READY_ADDR", ready_address.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -56,20 +59,14 @@ async fn start(handlers: &[(&str, &str)], strict_policy: bool) -> Cgi {
     }
     let mut child = child.spawn().unwrap();
     let endpoint = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if let Ok(text) = fs::read_to_string(&endpoint_path)
-                && let Ok(value) = serde_json::from_str::<Value>(&text)
-            {
-                break value;
-            }
-            if let Some(status) = child.try_wait().unwrap() {
-                panic!("shellboy-cgi exited before endpoint publication: {status}");
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        let (mut signal, _) = ready_listener.accept().await.unwrap();
+        let mut bytes = [0; 5];
+        signal.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"ready");
+        serde_json::from_slice::<Value>(&fs::read(&endpoint_path).unwrap()).unwrap()
     })
     .await
-    .expect("endpoint publication watchdog");
+    .expect("CGI publishes its endpoint and signals readiness");
     let port = endpoint["port"].as_u64().unwrap();
     let token = endpoint["token"].as_str().unwrap().to_owned();
     Cgi {

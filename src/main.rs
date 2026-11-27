@@ -14,7 +14,11 @@ use std::{
     time::Duration,
 };
 use subtle::ConstantTimeEq;
-use tokio::{net::TcpListener, sync::Semaphore};
+use tokio::{
+    io::AsyncWriteExt,
+    net::{TcpListener, TcpStream},
+    sync::Semaphore,
+};
 
 // Studio #177 AppHost: src/apps/host.rs MAX_DATA/WAIT and src/apps/mod.rs CALLS.
 const MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -66,6 +70,10 @@ async fn serve(args: Args) -> io::Result<()> {
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
     publish(Path::new(&endpoint), listener.local_addr()?.port(), &token)?;
+    if let Some(address) = std::env::var_os("SHELLBOY_CGI_TEST_READY_ADDR") {
+        let mut signal = TcpStream::connect(address.to_string_lossy().as_ref()).await?;
+        signal.write_all(b"ready").await?;
+    }
     let state = Arc::new(Server {
         root,
         bearer: format!("Bearer {token}"),
