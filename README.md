@@ -34,3 +34,9 @@ See [the recipe format](docs/recipe-format.md) before adding a recipe.
 ## MCP servers as CLI tools
 
 `shellboy-mcp` starts a configured stdio MCP server for one CLI operation, then terminates it. Commands list servers, list tool names/one-line descriptions, show one input schema, call a tool with JSON, and report config/environment status. Configuration pins a server version and an explicit environment-variable allow-list; only allow-listed values are injected into the child server, never shown in status or command output. The bridge prints the exact command argv for each launch. Stateful servers belong in a Shellboy service; use the bridge to call one over HTTP only if it exposes a compatible HTTP interface. See [Playwright MCP](recipes/playwright-mcp/SKILL.md).
+
+## Local OAuth login helper
+
+`shellboy-login` is a one-shot local helper for OAuth authorization-code + PKCE on an interactive machine and OAuth device authorization for SSH/headless sessions. Tokens are keyed by issuer in an owner-only file under the user's home directory (or an absolute custom path outside any working tree). It offers `login`, `device`, `status`, `refresh`, and `with-token`; the latter passes the access token only through an explicitly named child environment variable or caller-named absolute file. Status never reveals secret values. The OAuth2 implementation is pinned to `oauth2` crate 5.0.0. See [GitHub OAuth login](recipes/github-oauth-login/SKILL.md).
+
+This helper is independent of the stdio MCP bridge; that bridge does not use it for remote servers. DCR, CIMD hosting, remote MCP and a token broker daemon are not implemented.
