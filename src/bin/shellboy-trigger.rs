@@ -1,0 +1,280 @@
+use clap::Parser;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeSet,
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::Duration,
+};
+
+#[derive(Parser, Debug)]
+#[command(
+    version,
+    about = "Poll a read-only event source and notify a Shellboy Thread"
+)]
+struct Args {
+    /// Required delay between polls; there is intentionally no guessed default.
+    #[arg(long, value_parser = parse_interval)]
+    interval_seconds: u64,
+    /// Executable that prints normalized JSON events to stdout.
+    #[arg(long)]
+    source: PathBuf,
+    #[arg(long)]
+    thread: String,
+    #[arg(long)]
+    data_dir: PathBuf,
+    #[arg(long, default_value = "shellboy")]
+    shellboy: PathBuf,
+    #[arg(long)]
+    cursor: PathBuf,
+}
+
+fn parse_interval(s: &str) -> Result<u64, String> {
+    let value = s
+        .parse::<u64>()
+        .map_err(|_| "interval must be positive seconds".to_owned())?;
+    if value == 0 {
+        Err("interval must be positive seconds".into())
+    } else {
+        Ok(value)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum SourceOutput {
+    Expired { auth_expired: bool },
+    Events(Vec<Event>),
+    Envelope { events: Vec<Event> },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Event {
+    id: String,
+    url: String,
+    title: String,
+    #[serde(default)]
+    summary: String,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Cursor {
+    delivered: BTreeSet<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PollResult {
+    Continue,
+    StopAuthExpired,
+}
+
+fn load_cursor(path: &Path) -> io::Result<Cursor> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Cursor::default()),
+        Err(e) => Err(e),
+    }
+}
+
+fn save_cursor(path: &Path, cursor: &Cursor) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut temp = path.as_os_str().to_owned();
+    temp.push(".next");
+    let temp = PathBuf::from(temp);
+    let mut file = fs::File::create(&temp)?;
+    serde_json::to_writer(&mut file, cursor).map_err(io::Error::other)?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    fs::rename(temp, path)
+}
+
+fn run_source(program: &Path) -> io::Result<SourceOutput> {
+    let output = Command::new(program).stdin(Stdio::null()).output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "source exited with {}",
+            output.status
+        )));
+    }
+    serde_json::from_slice(&output.stdout).map_err(io::Error::other)
+}
+
+fn send(shellboy: &Path, data_dir: &Path, thread: &str, text: &str) -> io::Result<()> {
+    let mut child = Command::new(shellboy)
+        .args(["message", "send", "--data-dir"])
+        .arg(data_dir)
+        .args(["--thread", thread, "--text-stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .expect("piped stdin")
+        .write_all(text.as_bytes())?;
+    let result = child.wait_with_output()?;
+    if !result.status.success() {
+        return Err(io::Error::other(format!(
+            "shellboy message send failed: {}",
+            String::from_utf8_lossy(&result.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+fn poll_once(args: &Args) -> io::Result<PollResult> {
+    let output = run_source(&args.source)?;
+    let mut cursor = load_cursor(&args.cursor)?;
+    let events = match output {
+        SourceOutput::Expired { auth_expired: true } => {
+            let notice = "The event source authentication has expired. The receiving trigger has stopped; renew the existing login, then restart the service.";
+            if let Err(error) = send(&args.shellboy, &args.data_dir, &args.thread, notice) {
+                eprintln!(
+                    "shellboy-trigger: could not deliver the one-time auth-expiry notice: {error}"
+                );
+            }
+            return Ok(PollResult::StopAuthExpired);
+        }
+        SourceOutput::Events(events) | SourceOutput::Envelope { events } => events,
+        SourceOutput::Expired {
+            auth_expired: false,
+        } => return Err(io::Error::other("invalid auth_expired response")),
+    };
+    for event in events {
+        if event.id.is_empty() || event.url.is_empty() {
+            return Err(io::Error::other("event id and source URL are required"));
+        }
+        if cursor.delivered.contains(&event.id) {
+            continue;
+        }
+        let text = if event.summary.is_empty() {
+            format!("New event: {}\nSource: {}", event.title, event.url)
+        } else {
+            format!(
+                "New event: {}\n{}\nSource: {}",
+                event.title, event.summary, event.url
+            )
+        };
+        send(&args.shellboy, &args.data_dir, &args.thread, &text)?;
+        cursor.delivered.insert(event.id);
+        save_cursor(&args.cursor, &cursor)?;
+    }
+    Ok(PollResult::Continue)
+}
+
+fn main() -> std::process::ExitCode {
+    let args = Args::parse();
+    let interval = Duration::from_secs(args.interval_seconds);
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("shellboy-trigger: {error}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    runtime.block_on(async move {
+        loop {
+            match poll_once(&args) {
+                Ok(PollResult::Continue) => tokio::time::sleep(interval).await,
+                Ok(PollResult::StopAuthExpired) => return std::process::ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!(
+                        "shellboy-trigger: poll failed; next attempt in {} seconds: {error}",
+                        args.interval_seconds
+                    );
+                    tokio::time::sleep(interval).await;
+                }
+            }
+        }
+    })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn executable(path: &Path, contents: &str) {
+        fs::write(path, contents).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    fn fixture(root: &Path, output: &str) -> Args {
+        let source = root.join("source.sh");
+        executable(
+            &source,
+            &format!(
+                "#!/bin/sh\nprintf '%s' '{}'\n",
+                output.replace('\'', "'\\''")
+            ),
+        );
+        let fake_shellboy = root.join("shellboy.sh");
+        executable(
+            &fake_shellboy,
+            "#!/bin/sh\n[ \"$1 $2\" = 'message send' ] || exit 31\ncat >> \"$NOTICE_LOG\"\nprintf '\\n---\\n' >> \"$NOTICE_LOG\"\n",
+        );
+        Args {
+            interval_seconds: 1,
+            source,
+            thread: "thread-test".into(),
+            data_dir: root.join("data"),
+            shellboy: fake_shellboy,
+            cursor: root.join("cursor.json"),
+        }
+    }
+
+    #[test]
+    fn new_events_are_delivered_with_urls_and_duplicate_ids_are_skipped_after_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let output = r#"[{"id":"n-1","url":"https://github.com/notifications/1","title":"Mention","summary":"Please review"}]"#;
+        let args = fixture(root.path(), output);
+        let log = root.path().join("notices.log");
+        unsafe { std::env::set_var("NOTICE_LOG", &log) };
+        assert_eq!(poll_once(&args).unwrap(), PollResult::Continue);
+        assert_eq!(poll_once(&args).unwrap(), PollResult::Continue);
+        let text = fs::read_to_string(log).unwrap();
+        assert_eq!(text.matches("New event:").count(), 1);
+        assert!(text.contains("Source: https://github.com/notifications/1"));
+        let cursor: Cursor = serde_json::from_slice(&fs::read(args.cursor).unwrap()).unwrap();
+        assert!(cursor.delivered.contains("n-1"));
+    }
+
+    #[test]
+    fn auth_expiry_sends_one_notice_and_returns_stop() {
+        let root = tempfile::tempdir().unwrap();
+        let args = fixture(root.path(), r#"{"auth_expired":true}"#);
+        let log = root.path().join("notices.log");
+        unsafe { std::env::set_var("NOTICE_LOG", &log) };
+        assert_eq!(poll_once(&args).unwrap(), PollResult::StopAuthExpired);
+        let text = fs::read_to_string(log).unwrap();
+        assert_eq!(text.matches("authentication has expired").count(), 1);
+    }
+
+    #[test]
+    fn poll_interval_is_required_and_must_be_positive() {
+        assert!(
+            Args::try_parse_from([
+                "shellboy-trigger",
+                "--source",
+                "x",
+                "--thread",
+                "t",
+                "--data-dir",
+                "d",
+                "--cursor",
+                "c"
+            ])
+            .is_err()
+        );
+        assert!(parse_interval("0").is_err());
+        assert_eq!(parse_interval("12").unwrap(), 12);
+    }
+}
