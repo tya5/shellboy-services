@@ -1,6 +1,6 @@
 ---
 name: playwright-mcp
-description: Use a pinned Playwright MCP stdio server for one-shot browser tool calls through shellboy-mcp.
+description: Use pinned Playwright MCP through shellboy-mcp for one-shot calls or run it as a persistent Thread service over local Streamable HTTP.
 metadata:
   category: mcp-cli
   platforms: macos,linux,windows
@@ -8,21 +8,22 @@ metadata:
 
 ## Purpose
 
-Configure the local `shellboy-mcp` CLI to start the pinned Playwright MCP package as a fresh stdio process for each list/schema/call operation. The bridge prints the exact command, passes only explicitly allow-listed environment variables, and exposes the server's tools without adding browser support to Shellboy Core. A new server per call means browser state is not preserved across separate bridge commands.
+Use the pinned Playwright MCP package in either of two explicit modes. The `shellboy-mcp` CLI starts a fresh stdio process for each list/schema/call operation. For work that must preserve browser state, run Playwright MCP's HTTP server as a long-running Shellboy Thread service and connect with an MCP client that supports Streamable HTTP. The service shares one browser context among its HTTP clients while it runs; a service restart ends that live context. Neither mode adds browser support to Shellboy Core.
 
 ## Not built
 
 - No OAuth, remote MCP, daemon/broker, server registry, or credential store.
-- No persistent browser session from one CLI call to the next. A stateful browser should run as a Shellboy service and be called over HTTP only if that server provides a compatible HTTP endpoint; this recipe does not create that conversion.
+- `shellboy-mcp` is a stdio client only; it does not connect to a running HTTP MCP server. Use an external MCP client with Streamable HTTP support for the Thread-service mode.
+- The Playwright HTTP server does not publish or validate Shellboy's named-service endpoint token. Do not register it as a named service or expose it through `shellboy.call`; use its loopback URL only with a local MCP client. Every local process that can reach the port can use the server.
 - No automatic browser profile selection, account login, permission grants, or approvals for consequential actions.
 - No `@latest` package selector. This recipe pins `@playwright/mcp@0.0.40`; review and deliberately update the pin if a newer version is needed.
 
 ## Prerequisites
 
 - The built `shellboy-mcp` binary on `PATH`.
-- Node.js/npm with `npx` available; the first invocation may fetch the explicitly pinned package.
+- Node.js 20 or newer and npm with `npx` available; the first invocation may fetch the explicitly pinned package. Keep `PATH` allow-listed so the isolated child environment can locate `npx` and `node`.
 - A person-selected browser choice and target website. Do not point it at a sensitive account without explicit approval.
-- A private configuration-file location. It contains no secret by default.
+- A private configuration-file location. It contains no secret by default. Set it to owner-only permissions (POSIX `chmod 600`).
 - If a server ever needs a static secret, the person must place it in the environment of the bridge service and list only that variable name under `env_allow`; never put secret values in this JSON file or command arguments.
 
 ## Questions to ask the person
@@ -30,9 +31,11 @@ Configure the local `shellboy-mcp` CLI to start the pinned Playwright MCP packag
 1. Which browser should Playwright use, and is a fresh browser instance per call acceptable? Explain that state does not carry over between CLI calls.
 2. Which sites and data may the browser read? Confirm the exact domain and whether downloads are allowed.
 3. Should browser actions be read-only? Require explicit approval before any submit, purchase, delete, or other consequential action.
-4. Does the person's task actually require persistent state? If yes, stop and choose a Shellboy service approach only when an HTTP-compatible endpoint is available; do not pretend this stdio recipe preserves state.
-5. Are any environment variables required? Ask for variable names and where the person will set them, not secret values. Allow-list the minimum names.
-6. Where should the config file live, and who can read it?
+4. Does the task need browser state to survive between tool calls? If so, choose the HTTP Thread-service mode below. Explain that state lasts only for that service execution and does not survive a restart.
+5. Is the person comfortable with any local process being able to connect to the loopback MCP server? The package does not validate Shellboy's service endpoint token; do not use this mode on a shared/untrusted machine.
+6. Which local port should the service use? Check that it is unused before starting the service.
+7. Are any additional environment variables required? Ask for variable names and where the person will set them, not secret values. Allow-list only `PATH` and the minimum additional names.
+8. Where should the config file live, and who can read it?
 
 ## Steps
 
@@ -45,13 +48,13 @@ Configure the local `shellboy-mcp` CLI to start the pinned Playwright MCP packag
          "name": "playwright",
          "version": "0.0.40",
          "command": ["npx", "--yes", "@playwright/mcp@0.0.40"],
-         "env_allow": []
+         "env_allow": ["PATH"]
        }
      ]
    }
    ```
 
-   Do not add `@latest`. `env_allow` is an allow-list of variable names read from the bridge process environment; values are injected only into the child MCP server process. The bridge prints the command argv but never prints environment values.
+   Do not add `@latest`. `env_allow` is an allow-list of variable names read from the bridge process environment; values are injected only into the child MCP server process. `PATH` is needed for `npx` and its `node` child. The bridge prints the command argv but never prints environment values.
 2. List the configured server and check status without starting it:
 
    ```sh
@@ -74,6 +77,14 @@ Configure the local `shellboy-mcp` CLI to start the pinned Playwright MCP packag
 
    The server starts for this call and exits afterward. Do not put secret values in JSON arguments. Each call starts a new process, including the next call to navigate or inspect.
 5. Keep commands and allowed environment names minimal. Do not place browser profile cookies or login state in the config file or copy them into the app folder.
+6. For persistent browser state, first create the service working directory and check the chosen loopback port is unused. In a test Thread, register the pinned server as a background service (replace `18766` with the approved free port):
+
+   ```sh
+   shellboy service add --thread "$SHELLBOY_THREAD_ID" --cwd "/absolute/path/to/playwright-service" --command 'npx --yes @playwright/mcp@0.0.40 --port 18766 --host 127.0.0.1 --headless --shared-browser-context'
+   ```
+
+   The process prints the local `/mcp` URL in its saved output. Configure the person's local MCP client to use `http://127.0.0.1:18766/mcp` as a Streamable HTTP server. Keep the port bound to loopback: this package does not authenticate HTTP clients. Do not use `shellboy service endpoint` or an app page for it; the package does not publish Shellboy's endpoint token.
+7. Do not install browser binaries silently. If Playwright reports that its browser is missing, show the exact install command and ask the person before running it.
 
 ## Verification
 
@@ -81,12 +92,13 @@ Configure the local `shellboy-mcp` CLI to start the pinned Playwright MCP packag
 2. Use `list-tools` and `schema` to inspect the selected operation before any call.
 3. First call a harmless read-only page such as `https://example.com`; confirm the bridge prints its exact argv and returns MCP tool output.
 4. Confirm a separate call starts a separate server process and does not claim to preserve the previous browser state.
-5. If the requested workflow needs persistent browser state, stop; do not silently switch to a long-running process or broader environment access.
+5. For stateful mode, `shellboy service list --thread "$SHELLBOY_THREAD_ID"` must show the Playwright service running. Connect with the chosen local MCP client's Streamable HTTP URL, call a read-only navigation to the approved site, then call `browser_snapshot` in the same client session and confirm the page state remains. The test in this recipe used `https://example.com` only as a harmless public example; do not substitute an account URL without approval.
+6. Confirm the service is bound to `127.0.0.1` and the selected port is reachable only on this machine. Do not interpret the package's host/origin allow-list as authentication.
 
 ## Stop/remove/revoke
 
-1. `shellboy-mcp` is a one-shot CLI and does not leave a bridge daemon running. Each MCP server child is terminated after its operation.
+1. In stdio mode, `shellboy-mcp` is one-shot and does not leave a bridge daemon running. Each MCP server child is terminated after its operation. In stateful mode, stop the Thread service with `shellboy service stop --service SERVICE_ID`; verify its latest execution is stopped and the loopback port no longer accepts connections.
 2. Remove the private configuration file only after confirmation. It contains server command metadata, not secrets.
-3. Remove any environment allow-list entries and unset the corresponding variables in the service environment after the person's approval. This recipe does not create OAuth credentials to revoke.
+3. Remove any additional environment allow-list entries and unset the corresponding variables in the bridge environment after the person's approval. This recipe does not create OAuth credentials to revoke.
 4. If `npx` cached the pinned package, explain that the npm cache remains; ask before clearing shared caches.
-5. Verify no `shellboy-mcp`-launched MCP process remains and do not delete browser profiles or cookies as part of cleanup.
+5. Verify no `shellboy-mcp`-launched MCP process or Thread service remains and do not delete browser profiles or cookies as part of cleanup.
