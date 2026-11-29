@@ -41,7 +41,7 @@ jobs:
           # Use Cargo's bin targets, including the CGI entry point in src/main.rs.
           cargo +"$RUST_TOOLCHAIN" metadata --locked --no-deps --format-version 1 > "$RUNNER_TEMP/services-metadata.json"
           jq -er '.packages[].targets[] | select(.kind | index("bin")) | .name' \
-            "$RUNNER_TEMP/services-metadata.json" > "$RUNNER_TEMP/services-bins.txt"
+            "$RUNNER_TEMP/services-metadata.json" | tr -d '\r' > "$RUNNER_TEMP/services-bins.txt"  # jq on Windows ends lines with CRLF
           while IFS= read -r bin; do
             cp "target/$TARGET/release/$bin$suffix" package/
           done < "$RUNNER_TEMP/services-bins.txt"
