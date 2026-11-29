@@ -52,6 +52,11 @@ of scope; do not substitute a shared owner or mount a Core socket across users.
    forwarding, and user startup hooks for the route. Ignore the requested
    remote command (`SSH_ORIGINAL_COMMAND`). Use `receive-health` for reports
    and `receive-ask` for bridges; use separate keys for separate routes.
+   Keep `StrictModes` enabled. Put authorized-key files in a trusted path
+   with no group/world-writable ancestors (not under a shared temp directory),
+   and make the file readable by the target account but writable only by the
+   admin. The target account must allow key login even though password and
+   keyboard-interactive authentication are disabled.
 5. On the sender, set `transport` to the argv for the approved SSH client
    invocation, using batch mode, identities-only, the dedicated identity,
    `StrictHostKeyChecking=yes`, and the pinned `UserKnownHostsFile`. Use an

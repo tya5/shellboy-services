@@ -183,7 +183,7 @@ StrictModes yes
 
 def main():
     with ExitStack() as stack:
-        root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='team-trial-')))
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='team-trial-', dir='/run')))
         root.chmod(0o755)
         model = stack.enter_context(ThreadingHTTPServer((LOOPBACK, 0), Model))
         model.release = root / 'release'
@@ -208,8 +208,18 @@ def main():
         probe = dict(kind='observe', ask='00000000-0000-0000-0000-000000000000')
         result = run(transport + ['echo unexpected-shell'], user=alice.user, text=json.dumps(probe))
         assert json.loads(result.stdout) == {'state': 'absent'}
-        assert run(transport + ['echo unexpected-shell'], user=bob.user,
-                   text=json.dumps(probe), ok=False).returncode != 0
+        wrong_key = alice.home / 'unprovisioned.key'
+        run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(wrong_key)], user=alice.user)
+        unauthorized = list(transport)
+        unauthorized[unauthorized.index('-i') + 1] = str(wrong_key)
+        denied = run(unauthorized, user=alice.user, text=json.dumps(probe), ok=False)
+        assert denied.returncode == 255 and 'Permission denied' in denied.stderr
+        wrong_pin = alice.home / 'wrong.known_hosts'
+        owned(wrong_pin, f'[{LOOPBACK}]:{bob_ssh.port} {" ".join(admin_ssh.host_public)}\n', alice.user)
+        untrusted_host = [f'UserKnownHostsFile={wrong_pin}' if arg.startswith('UserKnownHostsFile=')
+                          else arg for arg in transport]
+        mismatch = run(untrusted_host, user=alice.user, text=json.dumps(probe), ok=False)
+        assert mismatch.returncode == 255 and 'Host key verification failed' in mismatch.stderr
         print('Pinned host key, per-route key and forced command verified', flush=True)
 
         alice.cli('message', 'send', '--thread', alice.thread, '--text', 'fixture_begin')
@@ -235,7 +245,7 @@ def main():
         run([TEAM, 'report', report], user=bob.user)
         def report_node():
             items = admin.cli('history', 'list', '--thread', admin.thread)['items']
-            return next((item['node_id'] for item in items if item.get('role') == 'user'), None)
+            return next((item['node_id'] for item in items if item.get('kind') == 'user'), None)
         node = until(report_node)
         body = admin.cli('history', 'read', '--node', node, '--limit-bytes', '4096')['text']
         label, facts = body.split('\n', 1)
