@@ -4,6 +4,8 @@ on:
     tags: ['v*']
 permissions:
   contents: read
+env:
+  RUST_TOOLCHAIN: 1.99.1
 jobs:
   build:
     strategy:
@@ -18,7 +20,7 @@ jobs:
             target: x86_64-unknown-linux-gnu
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: Build all binaries
@@ -26,9 +28,8 @@ jobs:
           TARGET: ${{ matrix.target }}
         shell: bash
         run: |
-          rustup default stable
-          rustup target add "$TARGET"
-          cargo build --release --locked --bins --target "$TARGET"
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target "$TARGET"
+          cargo +"$RUST_TOOLCHAIN" build --release --locked --bins --target "$TARGET"
       - name: Package binaries
         env:
           TARGET: ${{ matrix.target }}
@@ -37,12 +38,16 @@ jobs:
           suffix=
           if [[ "$TARGET" == *-windows-* ]]; then suffix=.exe; fi
           mkdir -p package dist
-          for bin in shellboy-cgi shellboy-login shellboy-mcp shellboy-team shellboy-trigger; do
+          # Use Cargo's bin targets, including the CGI entry point in src/main.rs.
+          cargo +"$RUST_TOOLCHAIN" metadata --locked --no-deps --format-version 1 > "$RUNNER_TEMP/services-metadata.json"
+          jq -er '.packages[].targets[] | select(.kind | index("bin")) | .name' \
+            "$RUNNER_TEMP/services-metadata.json" > "$RUNNER_TEMP/services-bins.txt"
+          while IFS= read -r bin; do
             cp "target/$TARGET/release/$bin$suffix" package/
-          done
+          done < "$RUNNER_TEMP/services-bins.txt"
           cp LICENSE package/
           tar -czf "dist/shellboy-services-$TARGET.tar.gz" -C package .
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.target }}
           path: dist/*.tar.gz
@@ -53,10 +58,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
           merge-multiple: true

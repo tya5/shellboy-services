@@ -25,6 +25,19 @@ Recipes are instructions, not installers or a registry. They do not grant permis
 
 See [the recipe format](docs/recipe-format.md) before adding a recipe.
 
+## Build and releases
+
+With Rust 1.99.1 installed, run `cargo +1.99.1 build --release --locked --bins`.
+CI checks formatting, Clippy with warnings denied, and locked tests on Linux,
+macOS, and Windows. POSIX-only recipe checks run on Linux and macOS; Rust tests
+that require POSIX are gated with `#[cfg(unix)]`.
+
+A `v*` tag builds every Cargo binary and creates a draft release with one
+`tar.gz` archive per target (Apple Silicon macOS, x86-64 Windows MSVC, and
+x86-64 GNU/Linux), a separate recipes and documentation archive, and
+`SHA256SUMS` covering all four archives. Verify the archive against that file
+before extracting it. Drafts are not public until a maintainer publishes them.
+
 ## CGI limits
 
 `shellboy-cgi` mirrors the app-call boundary in Studio #177: request body and the complete HTTP response (status line, headers, and body) are each bounded at 8 MiB, from `tya5/shellboy-studio/src/apps/host.rs` (`MAX_DATA`). A request deadline is 25 seconds, matching that file's `WAIT`. The server admits at most four active connections, matching `tya5/shellboy-studio/src/apps/mod.rs` (`CALLS`). Studio's browser-side pending-call cap is 64 (`web/ui-core/src/apps.ts`, `MAX_APP_CALLS`), but the host executes only four app calls concurrently. Keep the service-side limit at the host concurrency rather than the larger browser queue.
