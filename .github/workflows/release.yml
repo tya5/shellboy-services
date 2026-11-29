@@ -1,0 +1,74 @@
+name: Draft release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build all binaries
+        env:
+          TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          rustup default stable
+          rustup target add "$TARGET"
+          cargo build --release --locked --bins --target "$TARGET"
+      - name: Package binaries
+        env:
+          TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          suffix=
+          if [[ "$TARGET" == *-windows-* ]]; then suffix=.exe; fi
+          mkdir -p package dist
+          for bin in shellboy-cgi shellboy-login shellboy-mcp shellboy-team shellboy-trigger; do
+            cp "target/$TARGET/release/$bin$suffix" package/
+          done
+          cp LICENSE package/
+          tar -czf "dist/shellboy-services-$TARGET.tar.gz" -C package .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+  draft:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Package recipes and checksums
+        run: |
+          tar -czf dist/shellboy-services-recipes.tar.gz LICENSE README.md docs recipes
+          cd dist
+          sha256sum shellboy-services-aarch64-apple-darwin.tar.gz \
+            shellboy-services-x86_64-pc-windows-msvc.tar.gz \
+            shellboy-services-x86_64-unknown-linux-gnu.tar.gz \
+            shellboy-services-recipes.tar.gz > SHA256SUMS
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/SHA256SUMS --draft --verify-tag --generate-notes
