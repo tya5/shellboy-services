@@ -56,6 +56,12 @@ Run the read-only receiving-trigger binary against GitHub notifications using `g
 4. Simulate an expired login only in a test account if the person approves. Confirm one expiry notice is delivered and the service exits; do not revoke the person's real login to test this.
 5. If polling or message delivery fails, the trigger logs the error and waits exactly the selected interval before its next poll. It does not perform an immediate retry or queue failed messages.
 
+Offline regression check: `sh recipes/github-notifications/test-poll-mentions.sh`
+uses a fake `gh` on `PATH`. It verifies that mentions from multiple pages form
+one JSON array, that failed authentication or HTTP 401 reports expiry, and that
+usage errors and other API failures exit nonzero with stderr and no partial
+JSON. No live account or service is used in this check.
+
 ## Stop/remove/revoke
 
 1. Stop the service using the service ID shown by `shellboy service list --thread THREAD_ID`, then remove it only after confirmation.
