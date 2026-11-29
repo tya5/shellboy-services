@@ -20,6 +20,7 @@ Recipes are instructions, not installers or a registry. They do not grant permis
 ## Recipes
 
 - [Kanban CGI](recipes/kanban-cgi/SKILL.md): a static Shellboy app page calls a named service in its owning Thread. The service runs `shellboy-cgi` with side-by-side POSIX shell and PowerShell handlers.
+- [Mail sorting](recipes/mail-sorting/SKILL.md): use Himalaya and a receiving trigger for mail review; verify delivery offline before configuring an account.
 
 See [the recipe format](docs/recipe-format.md) before adding a recipe.
 
