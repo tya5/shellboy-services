@@ -377,12 +377,12 @@ async fn auth_code(cli: &Cli) -> io::Result<Token> {
             Err(error) => return Err(error),
         }
     };
-    if let Some(expected) = &cli.expected_iss {
-        if callback_iss.as_deref() != Some(expected) {
-            return Err(io::Error::other(
-                "OAuth issuer mismatch or missing callback iss",
-            ));
-        }
+    if let Some(expected) = &cli.expected_iss
+        && callback_iss.as_deref() != Some(expected)
+    {
+        return Err(io::Error::other(
+            "OAuth issuer mismatch or missing callback iss",
+        ));
     }
     token_request(
         cli,
@@ -549,17 +549,17 @@ async fn run(cli: Cli) -> io::Result<()> {
             if env.is_none() && token_file.is_none() {
                 return Err(io::Error::other("choose --env NAME or --token-file PATH"));
             }
-            if let Some(name) = &env {
-                if name.is_empty() || name.contains('=') {
-                    return Err(io::Error::other("invalid environment variable name"));
-                }
+            if let Some(name) = &env
+                && (name.is_empty() || name.contains('='))
+            {
+                return Err(io::Error::other("invalid environment variable name"));
             }
-            if let Some(file) = &token_file {
-                if !file.is_absolute() {
-                    return Err(io::Error::other(
-                        "token handoff file must be an absolute caller-named path",
-                    ));
-                }
+            if let Some(file) = &token_file
+                && !file.is_absolute()
+            {
+                return Err(io::Error::other(
+                    "token handoff file must be an absolute caller-named path",
+                ));
             }
             let mut token = store
                 .issuers
