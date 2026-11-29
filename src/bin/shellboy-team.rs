@@ -1,0 +1,494 @@
+//! One invocation of a locally configured team route.
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    env,
+    fs::{self, OpenOptions},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::Command,
+    time::timeout,
+};
+
+const FRAME: usize = 65_536;
+const STORAGE: &[&str] = &[
+    "logical_live_bytes",
+    "reclaimable_bytes",
+    "db_bytes",
+    "wal_bytes",
+    "managed_bytes",
+    "log_bytes",
+    "filesystem_free_bytes",
+    "warning_bytes",
+    "limit_bytes",
+];
+type Result<T> = std::result::Result<T, &'static str>;
+
+#[derive(Deserialize)]
+struct Config {
+    shellboy: PathBuf,
+    data_dir: PathBuf,
+    #[serde(default)]
+    transport: Vec<String>,
+    #[serde(default)]
+    service_threads: Vec<String>,
+    thread: Option<String>,
+    route: Option<String>,
+    recipient: Option<String>,
+    state_dir: Option<PathBuf>,
+    request_bytes: Option<usize>,
+    answer_bytes: Option<usize>,
+}
+
+impl Config {
+    fn bound(n: Option<usize>) -> Result<usize> {
+        n.filter(|n| (1..=8192).contains(n))
+            .ok_or("route byte bounds must be integers from 1 to 8192")
+    }
+    fn thread(&self) -> Result<&str> {
+        exact(self.thread.as_deref()).ok_or("configure an exact destination Thread ID")
+    }
+    fn route(&self) -> Result<&str> {
+        self.route
+            .as_deref()
+            .filter(|s| !s.is_empty() && s.len() <= 64 && !s.chars().any(char::is_control))
+            .ok_or("invalid route label")
+    }
+}
+
+fn exact(s: Option<&str>) -> Option<&str> {
+    s.filter(|s| {
+        s.len() == 36
+            && s.bytes().enumerate().all(|(i, b)| {
+                if [8, 13, 18, 23].contains(&i) {
+                    b == b'-'
+                } else {
+                    b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
+                }
+            })
+    })
+}
+
+async fn exchange(mut cmd: Command, input: &[u8], max: usize) -> Result<Vec<u8>> {
+    for (key, _) in env::vars_os() {
+        if key.to_string_lossy().starts_with("SHELLBOY_") {
+            cmd.env_remove(key);
+        }
+    }
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| "command unavailable")?;
+    let mut stdin = child.stdin.take().ok_or("missing command input")?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or("missing command output")?
+        .take(max as u64 + 1);
+    let mut output = Vec::new();
+    let status = timeout(Duration::from_secs(20), async {
+        let write = async {
+            stdin.write_all(input).await?;
+            drop(stdin);
+            Ok::<_, io::Error>(())
+        };
+        tokio::try_join!(write, stdout.read_to_end(&mut output))?;
+        if output.len() > max {
+            return Err(io::Error::other("command output over bound"));
+        }
+        child.wait().await
+    })
+    .await
+    .map_err(|_| "command timed out")?
+    .map_err(|_| "command exchange failed")?;
+    if !status.success() {
+        return Err("command did not confirm the exchange");
+    }
+    Ok(output)
+}
+
+fn decode(data: &[u8]) -> Result<Value> {
+    let value: Value = serde_json::from_slice(data).map_err(|_| "invalid command response")?;
+    value
+        .is_object()
+        .then_some(value)
+        .ok_or("invalid command response")
+}
+
+fn encode(value: &Value) -> Result<Vec<u8>> {
+    let data = serde_json::to_vec(value).map_err(|_| "invalid transport frame")?;
+    if data.len() > FRAME {
+        return Err("transport frame too large");
+    }
+    Ok(data)
+}
+
+async fn cli(c: &Config, args: &[&str], text: &str, op: Option<&str>) -> Result<Value> {
+    let mut cmd = Command::new(&c.shellboy);
+    cmd.arg("--data-dir").arg(&c.data_dir);
+    if let Some(op) = op {
+        cmd.args(["--operation-id", op]);
+    }
+    cmd.args(args);
+    let value = decode(&exchange(cmd, text.as_bytes(), 8 * FRAME).await?)?;
+    if value["ok"] != true {
+        return Err("local owner did not confirm operation");
+    }
+    Ok(value)
+}
+
+async fn remote(c: &Config, request: Value) -> Result<Value> {
+    let (program, args) = c.transport.split_first().ok_or("transport argv is empty")?;
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    let response = decode(&exchange(cmd, &encode(&request)?, FRAME).await?)?;
+    match response["blocked"].as_str() {
+        Some("saved message exceeds the route byte bound") => {
+            Err("saved answer exceeds the route byte bound")
+        }
+        Some("remote duty closed without an answer") => Err("remote duty closed without an answer"),
+        Some(_) => Err("receiver could not confirm the exchange"),
+        None => Ok(response),
+    }
+}
+
+async fn collect(c: &Config) -> Result<Value> {
+    let status = cli(c, &["status", "--limit", "1"], "", None).await?;
+    let storage = cli(c, &["storage", "status"], "", None).await?;
+    let mut facts = serde_json::Map::new();
+    for key in STORAGE {
+        if let Some(v) = storage["result"][key].as_u64() {
+            facts.insert((*key).into(), json!(v));
+        }
+    }
+    let mut failures = Vec::new();
+    for t in &c.service_threads {
+        let t = exact(Some(t)).ok_or("configure exact service Thread IDs")?;
+        let services = cli(c, &["service", "list", "--thread", t], "", None).await?;
+        for row in services["result"]["items"]
+            .as_array()
+            .ok_or("invalid service list")?
+        {
+            let state = &row["latest"]["state"];
+            if row["enabled"] == false && matches!(state.as_str(), Some("failed" | "exited")) {
+                failures.push(json!({"service": row["schedule_id"], "state": state}));
+            }
+        }
+    }
+    let mut cmd = Command::new(&c.shellboy);
+    cmd.arg("--version");
+    let version = exchange(cmd, b"", 128).await?;
+    let version = std::str::from_utf8(&version)
+        .map_err(|_| "invalid local version")?
+        .trim();
+    Ok(
+        json!({"kind":"health", "version":version, "protocol":status["protocol_version"],
+             "storage":facts, "service_failures":failures}),
+    )
+}
+
+fn fields(value: &Value, keys: &[&str]) -> bool {
+    value
+        .as_object()
+        .is_some_and(|map| map.len() == keys.len() && keys.iter().all(|key| map.contains_key(*key)))
+}
+
+async fn receive_health(c: &Config, m: Value) -> Result<Value> {
+    let valid_version = m["version"]
+        .as_str()
+        .and_then(|s| s.strip_prefix("shellboy "))
+        .is_some_and(|s| {
+            s.len() <= 64
+                && s.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".+-".contains(&b))
+        });
+    if !fields(
+        &m,
+        &["kind", "version", "protocol", "storage", "service_failures"],
+    ) || m["kind"] != "health"
+        || !valid_version
+        || m["protocol"].as_u64().is_none()
+        || !m["storage"].as_object().is_some_and(|s| {
+            s.iter()
+                .all(|(k, v)| STORAGE.contains(&k.as_str()) && v.as_u64().is_some())
+        })
+        || !m["service_failures"].as_array().is_some_and(|a| {
+            a.len() <= 64
+                && a.iter().all(|f| {
+                    fields(f, &["service", "state"])
+                        && exact(f["service"].as_str()).is_some()
+                        && matches!(f["state"].as_str(), Some("failed" | "exited"))
+                })
+        })
+    {
+        return Err("invalid health report");
+    }
+    let text = format!("Owner health from {}\n{m}", c.route()?);
+    cli(
+        c,
+        &["message", "send", "--thread", c.thread()?, "--text-stdin"],
+        &text,
+        None,
+    )
+    .await?;
+    Ok(json!({"accepted":true}))
+}
+
+async fn body(c: &Config, node: &str, bound: usize) -> Result<String> {
+    let cap = bound.to_string();
+    let page = cli(
+        c,
+        &["history", "read", "--node", node, "--limit-bytes", &cap],
+        "",
+        None,
+    )
+    .await?;
+    let page = &page["result"];
+    let text = page["text"]
+        .as_str()
+        .ok_or("saved message body unavailable")?;
+    if !page["next_cursor"].is_null() || !page["next_offset"].is_null() || text.len() > bound {
+        return Err("saved message exceeds the route byte bound");
+    }
+    Ok(text.into())
+}
+
+fn save_new(path: &Path, value: &str) -> Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|_| "cannot create handoff record")?;
+    file.write_all(value.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|_| "cannot persist handoff record")
+}
+
+async fn receive_ask(c: &Config, m: Value) -> Result<Value> {
+    let key = exact(m["ask"].as_str()).ok_or("invalid exchange ID")?;
+    let submitting = match m["kind"].as_str() {
+        Some("ask") if fields(&m, &["kind", "ask", "text"]) => true,
+        Some("observe") if fields(&m, &["kind", "ask"]) => false,
+        _ => return Err("invalid bridge request"),
+    };
+    let state = c
+        .state_dir
+        .as_ref()
+        .ok_or("missing private route state directory")?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(state.join("lock"))
+        .map_err(|_| "cannot open handoff lock")?;
+    lock.try_lock()
+        .map_err(|_| "handoff state is busy or unavailable")?;
+    let intent = state.join(format!("{key}.op"));
+    let mapped = state.join(format!("{key}.message"));
+    let op = match fs::read_to_string(&intent) {
+        Ok(op) => op,
+        Err(e) if e.kind() == io::ErrorKind::NotFound && !submitting => {
+            if mapped
+                .try_exists()
+                .map_err(|_| "cannot inspect handoff mapping")?
+            {
+                return Err("handoff intent is missing");
+            }
+            return Ok(json!({"state":"absent"}));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if mapped
+                .try_exists()
+                .map_err(|_| "cannot inspect handoff mapping")?
+            {
+                return Err("handoff intent is missing");
+            }
+            let text = m["text"]
+                .as_str()
+                .filter(|s| s.len() <= c.request_bytes.unwrap_or_default())
+                .ok_or("request exceeds the route byte bound")?;
+            // A read supplies a fresh same-instance operation ID. No mutation occurs before recording it.
+            let observed = cli(c, &["status", "--limit", "1"], "", None).await?;
+            let op = observed["operation_id"]
+                .as_str()
+                .ok_or("owner operation ID unavailable")?;
+            save_new(&intent, op)?;
+            let accepted = cli(
+                c,
+                &[
+                    "message",
+                    "ask",
+                    "--thread",
+                    c.thread()?,
+                    "--sender-label",
+                    c.route()?,
+                    "--text-stdin",
+                ],
+                text,
+                Some(op),
+            )
+            .await?;
+            let id =
+                exact(accepted["result"]["message_id"].as_str()).ok_or("missing admission ID")?;
+            save_new(&mapped, id)?;
+            op.into()
+        }
+        Err(_) => return Err("cannot read handoff intent"),
+    };
+    let id = match fs::read_to_string(&mapped) {
+        Ok(id) if exact(Some(&id)).is_some() => id,
+        Ok(_) => return Err("incomplete handoff mapping; reconcile the original receipt"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let receipt = cli(c, &["operation", "get", "--operation", &op], "", None).await?;
+            let receipt = &receipt["result"];
+            let id = exact(receipt["outcome"]["result"]["message_id"].as_str())
+                .filter(|_| {
+                    receipt["result_uncertain"] != true && receipt["result_expired"] != true
+                })
+                .ok_or("remote admission is unresolved; reconcile the original receipt")?;
+            save_new(&mapped, id)?;
+            id.into()
+        }
+        Err(_) => return Err("cannot read handoff mapping"),
+    };
+    let detail = cli(c, &["message", "get", "--message", &id], "", None).await?;
+    let reply = &detail["result"]["reply"];
+    match reply["state"].as_str() {
+        Some("replied") => {
+            let node = exact(reply["node_id"].as_str()).ok_or("missing reply node")?;
+            Ok(
+                json!({"state":"replied", "text":body(c, node, Config::bound(c.answer_bytes)?).await?}),
+            )
+        }
+        Some("pending" | "awaiting_own_ask") => Ok(json!({"state":"pending"})),
+        _ => Err("remote duty closed without an answer"),
+    }
+}
+
+async fn relay_ask(c: &Config, ask: &str) -> Result<()> {
+    let mut result = remote(c, json!({"kind":"observe", "ask":ask})).await?;
+    if result == json!({"state":"absent"}) {
+        let text = body(c, ask, Config::bound(c.request_bytes)?).await?;
+        result = remote(c, json!({"kind":"ask", "ask":ask, "text":text})).await?;
+    }
+    match result["state"].as_str() {
+        Some("replied") => {
+            let cap = Config::bound(c.answer_bytes)?;
+            let text = result["text"]
+                .as_str()
+                .filter(|s| s.len() <= cap)
+                .ok_or("saved answer exceeds the route byte bound")?;
+            cli(
+                c,
+                &["message", "reply", "--message", ask, "--text-stdin"],
+                text,
+                None,
+            )
+            .await?;
+        }
+        Some("pending") => (),
+        _ => return Err("unexpected bridge response"),
+    }
+    Ok(())
+}
+
+async fn bridge(c: &Config) -> Result<()> {
+    let name = c
+        .recipient
+        .as_deref()
+        .filter(|s| {
+            s.strip_prefix("bridge-").is_some_and(|s| {
+                !s.is_empty()
+                    && s.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            })
+        })
+        .ok_or("use a dedicated bridge-* recipient, never human")?;
+    let mut cursor = None::<String>;
+    let mut blocked = false;
+    loop {
+        let mut args = vec!["message", "list", "--awaiting", "--to", name];
+        if let Some(cursor) = cursor.as_deref() {
+            args.extend(["--cursor", cursor]);
+        }
+        let page = cli(c, &args, "", None).await?;
+        let page = &page["result"];
+        for item in page["items"].as_array().ok_or("invalid pending list")? {
+            let ask = exact(item["message_id"].as_str()).ok_or("invalid local ask ID")?;
+            if let Err(e) = relay_ask(c, ask).await {
+                eprintln!("{ask}: {e}");
+                blocked = true;
+            }
+        }
+        cursor = page["next_cursor"].as_str().map(str::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    if blocked {
+        Err("one or more bridge exchanges need attention")
+    } else {
+        Ok(())
+    }
+}
+
+async fn run() -> Result<()> {
+    let mut args = env::args_os().skip(1);
+    let mode = args.next().ok_or("expected: shellboy-team MODE CONFIG")?;
+    let path = args.next().ok_or("missing route config")?;
+    if args.next().is_some() {
+        return Err("unexpected command arguments");
+    }
+    let c: Config =
+        serde_json::from_slice(&fs::read(path).map_err(|_| "cannot read route config")?)
+            .map_err(|_| "invalid route config")?;
+    if !c.shellboy.is_absolute() || !c.data_dir.is_absolute() {
+        return Err("CLI and owner data paths must be absolute");
+    }
+    let mode = mode.to_str().ok_or("invalid mode")?;
+    if matches!(mode, "bridge" | "receive-ask") {
+        Config::bound(c.request_bytes)?;
+        Config::bound(c.answer_bytes)?;
+    }
+    match mode {
+        "report" if remote(&c, collect(&c).await?).await? == json!({"accepted":true}) => Ok(()),
+        "report" => Err("health report was not accepted"),
+        "bridge" => bridge(&c).await,
+        "receive-health" | "receive-ask" => {
+            let mut input = Vec::new();
+            io::stdin()
+                .take(FRAME as u64 + 1)
+                .read_to_end(&mut input)
+                .map_err(|_| "cannot read request")?;
+            let result = match decode(&input) {
+                _ if input.len() > FRAME => Err("transport frame too large"),
+                Ok(body) if mode == "receive-ask" => receive_ask(&c, body).await,
+                Ok(body) => receive_health(&c, body).await,
+                Err(e) => Err(e),
+            };
+            let response = result.unwrap_or_else(|e| json!({"blocked":e}));
+            io::stdout()
+                .write_all(&encode(&response)?)
+                .map_err(|_| "cannot write response")
+        }
+        _ => Err("unknown mode"),
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    if let Err(e) = run().await {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
+}

@@ -1,6 +1,6 @@
 # Owner health reporting
 
-Run `python3 scripts/team-relay.py report REPORTER.json` once on each chosen
+Run `shellboy-team report REPORTER.json` once on each chosen
 interval (for example an owner schedule). Set `shellboy` to the absolute local
 CLI path, `data_dir` to the local owner directory, `service_threads` to the
 approved service Thread IDs, and `transport` to the restricted SSH argv.

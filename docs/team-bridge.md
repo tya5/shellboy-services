@@ -1,13 +1,13 @@
 # Owner-to-owner asks
 
-Schedule `python3 scripts/team-relay.py bridge SENDER.json` under A's owner at
+Schedule `shellboy-team bridge SENDER.json` under A's owner at
 an agreed interval. Set `shellboy` and `data_dir` to absolute local paths,
 `recipient` to an approved `bridge-*` name, and `transport` to an argv array
 for restricted SSH. Set `request_bytes` and `answer_bytes` on both sides to
 matching positive values up to 8192. A's Thread asks this named recipient,
 not the human inbox, and can finish its Turn while it waits.
 
-B's fixed command runs `python3 scripts/team-relay.py receive-ask RECEIVER.json`.
+B's fixed command runs `shellboy-team receive-ask RECEIVER.json`.
 Its config contains the local `shellboy`, `data_dir`, destination `thread`,
 a provisioned sender `route` label and a private, existing `state_dir` used
 only by that route, plus the same bounds. Preserve the mapping while the key
@@ -24,7 +24,8 @@ See [the transport decision](team-transport.md) for the trust boundary.
 
 ## Offline witness
 
-Run `python3 tests/team-relay.py /path/to/shellboy` on POSIX. This starts two
+Set `SHELLBOY_TEST_CORE` to an absolute path to a compatible Core CLI and run
+`cargo test --locked --test team_relay -- --ignored`. This starts two
 disposable owners and a loopback fake model, invokes the configured receiver
 argv directly and checks health acceptance, B owner downtime and recovery,
 receipt reconciliation without duplicate admission, both committed replies,
