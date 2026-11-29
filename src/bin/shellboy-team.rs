@@ -442,9 +442,32 @@ async fn bridge(c: &Config) -> Result<()> {
     }
 }
 
+const USAGE: &str = "Usage: shellboy-team MODE CONFIG
+
+CONFIG is a JSON file. All modes require absolute shellboy and data_dir paths.
+
+  report CONFIG           Sender: transport argv and optional service_threads.
+  receive-health CONFIG   Receiver: admin thread and sender route label.
+  bridge CONFIG           Sender: bridge-* recipient, transport argv, and byte bounds.
+  receive-ask CONFIG      Receiver: destination thread, sender route label,
+                          private state_dir, and byte bounds.
+
+Byte bounds are request_bytes and answer_bytes (1 through 8192).
+";
+
 async fn run() -> Result<()> {
-    let mut args = env::args_os().skip(1);
-    let mode = args.next().ok_or("expected: shellboy-team MODE CONFIG")?;
+    let mut args = env::args_os().skip(1).peekable();
+    let mode = args.next();
+    if mode.is_none()
+        || (matches!(
+            mode.as_deref().and_then(|s| s.to_str()),
+            Some("--help" | "-h")
+        ) && args.peek().is_none())
+    {
+        print!("{USAGE}");
+        return Ok(());
+    }
+    let mode = mode.expect("mode checked above");
     let path = args.next().ok_or("missing route config")?;
     if args.next().is_some() {
         return Err("unexpected command arguments");

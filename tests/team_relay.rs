@@ -14,6 +14,27 @@ use tokio::net::TcpListener;
 
 const TEAM: &str = env!("CARGO_BIN_EXE_shellboy-team");
 
+#[test]
+fn help_describes_each_route_without_config() {
+    for args in [&[][..], &["--help"][..], &["-h"][..]] {
+        let output = Command::new(TEAM).args(args).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        for line in [
+            "report CONFIG           Sender: transport argv",
+            "receive-health CONFIG   Receiver: admin thread",
+            "bridge CONFIG           Sender: bridge-* recipient",
+            "receive-ask CONFIG      Receiver: destination thread",
+        ] {
+            assert!(text.contains(line), "{text}");
+        }
+    }
+    let missing = Command::new(TEAM).arg("report").output().unwrap();
+    assert!(!missing.status.success(), "{missing:?}");
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("missing route config"));
+}
+
 async fn model(
     request: Request<Incoming>,
     cli: String,
