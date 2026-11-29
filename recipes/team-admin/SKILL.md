@@ -44,6 +44,8 @@ of scope; do not substitute a shared owner or mount a Core socket across users.
    approved route, arrange a dedicated sender key and pin the receiver's SSH
    host key after verifying its fingerprint out of band. Keep keys outside
    model-visible files and, where possible, outside the model shell identity.
+   Verify the sender owns the private key and give it owner-only access
+   (`0600` on Unix); OpenSSH rejects overly broad private-key permissions.
    If relay and model share an OS identity, the key authenticates the whole
    environment; obtain approval for that boundary before enabling the route.
 4. On the receiver, use an admin-managed authorized-key entry with `restrict`

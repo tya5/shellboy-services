@@ -169,6 +169,7 @@ StrictModes yes
         name = f'{sender.user}-{self.owner.user}-{mode}'
         key = sender.home / (name + '.key')
         run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(key)], user=sender.user)
+        key.chmod(0o600)
         public = Path(str(key) + '.pub').read_text().strip()
         with self.authorized.open('a') as file:
             file.write(f'restrict,command="{TEAM} {mode} {config}" {public}\n')
@@ -210,6 +211,7 @@ def main():
         assert json.loads(result.stdout) == {'state': 'absent'}
         wrong_key = alice.home / 'unprovisioned.key'
         run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(wrong_key)], user=alice.user)
+        wrong_key.chmod(0o600)
         unauthorized = list(transport)
         unauthorized[unauthorized.index('-i') + 1] = str(wrong_key)
         denied = run(unauthorized, user=alice.user, text=json.dumps(probe), ok=False)
