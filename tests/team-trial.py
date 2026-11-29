@@ -1,0 +1,250 @@
+"""Ubuntu CI only: real Unix identities and SSH; synthetic model and messages."""
+from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import os
+import pwd
+import shlex
+import subprocess
+import tempfile
+import threading
+import time
+
+CORE = '/opt/team-trial/shellboy'
+TEAM = '/opt/team-trial/shellboy-team'
+LOOPBACK = '127.0.0.1'
+
+
+def run(args, *, user=None, text=None, ok=True):
+    if user:
+        args = ['runuser', '-u', user, '--', *args]
+    p = subprocess.run(args, input=text, text=True, capture_output=True, timeout=25)
+    if ok and p.returncode:
+        raise AssertionError(f'{args[:5]}: {p.returncode}\n{p.stdout}\n{p.stderr}')
+    return p
+
+
+def owned(path, content, user, mode=0o600):
+    path.write_text(content)
+    u = pwd.getpwnam(user)
+    path.chmod(mode)
+    os.chown(path, u.pw_uid, u.pw_gid)
+
+
+def until(probe):
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        if value := probe():
+            return value
+        time.sleep(.1)
+    raise AssertionError('expected owner fact did not arrive')
+
+
+class Model(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_POST(self):
+        data = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        latest = next((x for x in reversed(data['input']) if x.get('role') == 'user'
+                       or x.get('type') == 'function_call_output'), {})
+        marker = json.dumps(latest)
+        command = None
+        if latest.get('role') == 'user':
+            if 'fixture_begin' in marker:
+                command = f'{CORE} message ask --to bridge-bob --text fixture_question'
+            elif 'fixture_question' in marker:
+                flag = shlex.quote(str(self.server.release))
+                command = f'while [ ! -f {flag} ]; do sleep 0.1; done'
+        if command:
+            item = dict(type='function_call', name='shell', call_id='trial_call',
+                        arguments=json.dumps({'command': command}))
+        else:
+            item = dict(type='message', role='assistant', id='trial_message', status='completed',
+                        content=[{'type': 'output_text', 'text': 'Trial complete'}])
+        events = [dict(type='response.output_item.done', output_index=0, item=item),
+                  dict(type='response.completed', response=dict(id='trial_response',
+                       output=[item], status='completed'))]
+        payload = ''.join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n"
+                          for event in events).encode()
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream')
+        self.send_header('Content-Length', str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+
+class Owner:
+    def __init__(self, user, port, stack):
+        self.user = user
+        self.home = Path(pwd.getpwnam(user).pw_dir)
+        self.data = self.home / 'owner'
+        self.base = [CORE, '--data-dir', str(self.data)]
+        config = self.home / 'fixture.toml'
+        owned(config, f"default_connection='fixture'\ndefault_model='fixture'\n"
+              f"[connections.fixture]\nbase_url='http://{LOOPBACK}:{port}/v1'\n", user)
+        self.proc = subprocess.Popen(['runuser', '-u', user, '--', CORE, 'serve',
+                                      '--data-dir', str(self.data), '--config', str(config)],
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
+        stack.callback(self.stop)
+        import select
+        assert select.select([self.proc.stdout], [], [], 10)[0], 'Core readiness timed out'
+        ready = json.loads(self.proc.stdout.readline())
+        assert ready['event'] == 'ready'
+        self.thread = self.cli('thread', 'create', '--cwd', str(self.home))['thread_id']
+
+    def stop(self):
+        if self.proc.poll() is None:
+            run(self.base + ['shutdown'], user=self.user, ok=False)
+            try:
+                self.proc.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                self.proc.terminate()
+                self.proc.wait(timeout=8)
+        self.proc.stdout.close()
+
+    def cli(self, *args):
+        return json.loads(run(self.base + list(args), user=self.user).stdout)['result']
+
+    def config(self, name, **settings):
+        path = self.home / (name + '.json')
+        owned(path, json.dumps(dict(shellboy=CORE, data_dir=str(self.data), **settings)), self.user)
+        return str(path)
+
+    def message(self, mid):
+        return self.cli('message', 'get', '--message', mid)
+
+    def duties(self, *route):
+        return self.cli('message', 'list', '--awaiting', *route)['items']
+
+
+class Ingress:
+    def __init__(self, directory, owner, port, stack):
+        self.port = port
+        self.owner = owner
+        self.proc = None
+        self.log = stack.enter_context((directory / f'{owner.user}.log').open('w+'))
+        key = directory / f'{owner.user}-host'
+        run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(key)])
+        self.host_public = key.with_suffix('.pub').read_text().split()[:2]
+        self.config = directory / f'{owner.user}.sshd'
+        self.authorized = directory / f'{owner.user}.authorized'
+        self.authorized.touch(mode=0o644)
+        self.config.write_text(f'''Port {port}
+ListenAddress {LOOPBACK}
+HostKey {key}
+AuthorizedKeysFile {self.authorized}
+AllowUsers {owner.user}
+PubkeyAuthentication yes
+AuthenticationMethods publickey
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin no
+PermitUserEnvironment no
+DisableForwarding yes
+PermitTTY no
+UsePAM no
+StrictModes yes
+''')
+        stack.callback(self.stop)
+        # Runner-only directory must be searchable to the target user; host private key is root-only.
+
+    def start(self):
+        self.proc = subprocess.Popen(['/usr/sbin/sshd', '-D', '-e', '-f', str(self.config)],
+                                     stdout=self.log, stderr=self.log)
+        try:
+            until(lambda: run(['ssh-keyscan', '-T', '1', '-t', 'ed25519', '-p', str(self.port),
+                               LOOPBACK], ok=False).returncode == 0)
+        except AssertionError:
+            self.log.seek(0)
+            raise AssertionError(self.log.read()) from None
+
+    def stop(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+            self.proc.wait(timeout=5)
+
+    def route(self, sender, mode, config):
+        name = f'{sender.user}-{self.owner.user}-{mode}'
+        key = sender.home / (name + '.key')
+        run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(key)], user=sender.user)
+        public = Path(str(key) + '.pub').read_text().strip()
+        with self.authorized.open('a') as file:
+            file.write(f'restrict,command="{TEAM} {mode} {config}" {public}\n')
+        known = sender.home / (name + '.known_hosts')
+        owned(known, f'[{LOOPBACK}]:{self.port} {" ".join(self.host_public)}\n', sender.user)
+        return ['/usr/bin/ssh', '-F', '/dev/null', '-T', '-p', str(self.port), '-i', str(key),
+                '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none',
+                '-o', 'StrictHostKeyChecking=yes', '-o', f'UserKnownHostsFile={known}',
+                '-o', 'GlobalKnownHostsFile=/dev/null', '-o', 'ConnectTimeout=3',
+                '-o', 'ControlMaster=no', '-o', 'ControlPath=none', f'{self.owner.user}@{LOOPBACK}']
+
+
+def main():
+    with ExitStack() as stack:
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='team-trial-')))
+        root.chmod(0o755)
+        model = stack.enter_context(ThreadingHTTPServer((LOOPBACK, 0), Model))
+        model.release = root / 'release'
+        threading.Thread(target=model.serve_forever, daemon=True).start()
+        stack.callback(model.shutdown)
+        admin, alice, bob = [Owner(u, model.server_port, stack) for u in ('team-admin', 'alice', 'bob')]
+        bob_ssh = Ingress(root, bob, 22231, stack)
+        admin_ssh = Ingress(root, admin, 22232, stack)
+        state = bob.home / 'handoffs'
+        run(['mkdir', '-m', '0700', str(state)], user=bob.user)
+        limits = dict(request_bytes=128, answer_bytes=128)
+        receive = bob.config('receive', thread=bob.thread, route='alice', state_dir=str(state), **limits)
+        transport = bob_ssh.route(alice, 'receive-ask', receive)
+        bridge = alice.config('bridge', recipient='bridge-bob', transport=transport, **limits)
+        collect = admin.config('collector', thread=admin.thread, route='bob')
+        report = bob.config('report', transport=admin_ssh.route(bob, 'receive-health', collect))
+        stack.callback(model.release.touch)
+        bob_ssh.start()
+        admin_ssh.start()
+
+        # A caller-supplied command does not execute; the fixed receiver handles the frame.
+        probe = dict(kind='observe', ask='00000000-0000-0000-0000-000000000000')
+        result = run(transport + ['echo unexpected-shell'], user=alice.user, text=json.dumps(probe))
+        assert json.loads(result.stdout) == {'state': 'absent'}
+        assert run(transport + ['echo unexpected-shell'], user=bob.user,
+                   text=json.dumps(probe), ok=False).returncode != 0
+        print('Pinned host key, per-route key and forced command verified', flush=True)
+
+        alice.cli('message', 'send', '--thread', alice.thread, '--text', 'fixture_begin')
+        aid = until(lambda: alice.duties('--to', 'bridge-bob'))[0]['message_id']
+        run([TEAM, 'bridge', bridge], user=alice.user)
+        bid = until(lambda: bob.duties('--owed-by-thread', bob.thread))[0]['message_id']
+        until(lambda: bob.message(bid)['delivery_status'] == 'applied')
+        bob_ssh.stop()
+        assert run([TEAM, 'bridge', bridge], user=alice.user, ok=False).returncode != 0
+        assert alice.message(aid)['reply']['state'] == 'pending'
+        bob_ssh.start()
+        run([TEAM, 'bridge', bridge], user=alice.user)
+        assert [d['message_id'] for d in bob.duties('--owed-by-thread', bob.thread)] == [bid]
+        bob.cli('message', 'reply', '--message', bid, '--text', 'Exact SSH trial answer')
+        model.release.touch()
+        run([TEAM, 'bridge', bridge], user=alice.user)
+        reply = alice.message(aid)['reply']
+        assert reply['state'] == 'replied'
+        assert alice.cli('history', 'read', '--node', reply['node_id'],
+                         '--limit-bytes', '128')['text'] == 'Exact SSH trial answer'
+        print('SSH outage recovered; one Bob admission, exact answer recorded by Alice', flush=True)
+
+        run([TEAM, 'report', report], user=bob.user)
+        def report_node():
+            items = admin.cli('history', 'list', '--thread', admin.thread)['items']
+            return next((item['node_id'] for item in items if item.get('role') == 'user'), None)
+        node = until(report_node)
+        body = admin.cli('history', 'read', '--node', node, '--limit-bytes', '4096')['text']
+        label, facts = body.split('\n', 1)
+        assert label == 'Owner health from bob'
+        facts = json.loads(facts)
+        assert facts['kind'] == 'health' and facts['version'] == 'shellboy 0.19.0'
+        assert facts['storage']['db_bytes'] > 0 and facts['service_failures'] == []
+        print('Bob health facts arrived in the admin Thread over SSH', flush=True)
+
+
+if __name__ == '__main__':
+    main()

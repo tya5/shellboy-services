@@ -1,0 +1,40 @@
+name: Team trial
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/team-trial.yml
+      - tests/team-trial.py
+      - src/bin/shellboy-team.rs
+      - recipes/team-admin/**
+permissions:
+  contents: read
+jobs:
+  localhost:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install released Core and build relay
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sudo useradd --create-home --shell /bin/bash --password '*' team-admin
+          sudo useradd --create-home --shell /bin/bash --password '*' alice
+          sudo useradd --create-home --shell /bin/bash --password '*' bob
+          sudo install -d -m 0755 /run/sshd /opt/team-trial
+          cd "$RUNNER_TEMP"
+          archive=shellboy-v0.19.0-x86_64-unknown-linux-gnu.tar.gz
+          gh release download v0.19.0 -R tya5/shellboy -p "$archive" -p SHA256SUMS
+          awk -v name="$archive" '$2 == name {print; n++} END {if (n != 1) exit 1}' SHA256SUMS | sha256sum --strict -c -
+          tar -xzf "$archive" "${archive%.tar.gz}/shellboy"
+          sudo install -m 0755 "${archive%.tar.gz}/shellboy" /opt/team-trial/shellboy
+          cd "$GITHUB_WORKSPACE"
+          rustup default stable
+          cargo build --locked --bin shellboy-team
+          sudo install -m 0755 target/debug/shellboy-team /opt/team-trial/shellboy-team
+      - name: Witness isolated owners using restricted SSH
+        run: sudo python3 tests/team-trial.py
