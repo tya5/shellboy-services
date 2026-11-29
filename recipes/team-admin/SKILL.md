@@ -33,13 +33,40 @@ of scope; do not substitute a shared owner or mount a Core socket across users.
    memory, and disk limits. Start the pinned Core with the platform's service
    manager under that identity, wait for its ready record, and check the local
    CLI. Do not share provider secrets or owner data directories.
-2. Give each person only their own Studio entry. On a private tailnet, use
-   Tailscale Serve and reviewed identity/group access rules, or an approved
-   identity-aware proxy. Ensure the origin cannot be reached around the proxy
-   and that peers cannot select another person's owner. Shared Studio SSO
-   routing and first-run key UI are separate Studio work; do not simulate them
-   with a shared session or trusted user-supplied headers. The person sets
-   their model connection privately in their own environment.
+2. Give each person only their own Studio entry. For a shared Studio front,
+   create a dedicated front service group and add only the front service
+   account to it, not the personal owner accounts or gateway. Provision one
+   protected socket directory per person: the person must be able to create
+   and remove their socket, the front group may traverse it, and other
+   users have no access. Keep parent directories admin-controlled.
+   On Linux, an admin can set the socket directory to `PERSON:FRONT_GROUP`
+   and mode `2750` so the socket inherits the front group at creation.
+   Start the pinned Studio binary in personal mode under that person's UID,
+   beside their Core, with their exact owner data directory and a separate
+   Studio config directory. Run it as a user unit or a service of their
+   owner. Select Studio's explicit personal Unix-socket listener, with no
+   TCP listener; never substitute `--no-auth` on loopback. For example, run
+   this under Alice's UID with paths and the allowed Host selected by the admin:
+
+   ```sh
+   shellboy-studio --team-backend-socket /run/team/alice/studio.sock \
+     --data-dir /srv/alice/owner --config-dir /srv/alice/studio-config \
+     --allow-host studio.example.test
+   ```
+
+   Start with an absent socket; Studio sets mode `0660` and removes its own
+   socket on clean shutdown. Omit `--listen`, `--no-auth`, and `--debug`.
+   Require a socket owned by the person and the front group, mode `0660`, before assigning it.
+   The admin writes an admin-owned, read-only-to-front `owner_routes` entry
+   from the gateway's verified stable identity to that socket and its numeric
+   owner UID (`{"identity":"alice-example","backend":{"socket":"/run/team/alice/studio.sock","uid":1001}}`
+   for an illustrative UID; verify the actual UID). Do not use
+   browser-supplied names or Core sockets. The gateway has a separate
+   protected socket to the front and replaces the identity header after
+   authentication. The person sets their model connection privately in
+   their own environment. Unix sockets must be reachable in the same
+   filesystem/OS namespace; SSH-only VMs do not gain a Studio route via this
+   recipe. Do not publish a personal backend on TCP to bridge this gap.
 3. Install compatible, pinned `shellboy-team` and Core binaries. For each
    approved route, arrange a dedicated sender key and pin the receiver's SSH
    host key after verifying its fingerprint out of band. Keep keys outside
@@ -77,6 +104,13 @@ of scope; do not substitute a shared owner or mount a Core socket across users.
 
 ## Verify and operate
 
+- For each Studio route, verify the listener is a Unix socket with the
+  assigned owner UID, front GID and exact mode `0660`. As the front service
+  account, send `GET /_team/backend-status` with the allowed Host over the
+  socket and require `204` for a connected owner (`502` means unreachable). As a different personal owner outside the front group, verify
+  the OS refuses `connect` with permission denied. A missing or stopped
+  socket is not evidence of denial. The front must not have access to Core's
+  owner socket or data. Check the gateway and front identities separately.
 - Verify the receiver rejects unauthorized keys and has no interactive or
   forwarding access via an approved key. On disposable accounts first, send
   a synthetic report and confirm only the agreed facts reach the collector;
@@ -97,7 +131,8 @@ of scope; do not substitute a shared owner or mount a Core socket across users.
 ## Stop or remove a person
 
 Pause their schedules, remove the recipient route's authorized key, revoke
-related outbound/report keys and Studio access, and stop that person's owner.
+related outbound/report keys, remove their `owner_routes` entry, and stop
+their personal Studio backend and Core owner.
 Reconcile pending bridge asks explicitly; withdrawing one owner's duty does
 not withdraw the other. Preserve the per-route admission records while a
 credential can still use that route. Handle owner data and backups under the

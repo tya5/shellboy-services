@@ -1,11 +1,15 @@
 """Ubuntu CI only: real Unix identities and SSH; synthetic model and messages."""
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import grp
+import signal
 import json
 from pathlib import Path
 import os
 import pwd
 import shlex
+import stat
+import sys
 import subprocess
 import tempfile
 import threading
@@ -13,6 +17,9 @@ import time
 
 CORE = '/opt/team-trial/shellboy'
 TEAM = '/opt/team-trial/shellboy-team'
+STUDIO = '/opt/team-trial/shellboy-studio'
+FRONT = 'team-front'
+STUDIO_HOST = 'studio.example.test'
 LOOPBACK = '127.0.0.1'
 
 
@@ -182,6 +189,77 @@ StrictModes yes
                 '-o', 'ControlMaster=no', '-o', 'ControlPath=none', f'{self.owner.user}@{LOOPBACK}']
 
 
+# An OS-level probe distinguishes EACCES from a missing or dead listener.
+SOCKET_PROBE = """
+import errno
+import socket
+import sys
+
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+    s.settimeout(3)
+    try:
+        s.connect(sys.argv[1])
+    except OSError as err:
+        if err.errno == errno.EACCES:
+            print('permission denied')
+            sys.exit(13)
+        raise
+    s.sendall(b'GET /_team/backend-status HTTP/1.1\\r\\nHost: studio.example.test\\r\\nConnection: close\\r\\n\\r\\n')
+    with s.makefile('rb') as response:
+        print(response.readline(1024).decode('ascii').strip())
+"""
+
+
+def verify_studio_socket(path, owner, front, front_group, other_owner):
+    info = path.lstat()
+    gid = grp.getgrnam(front_group).gr_gid
+    assert stat.S_ISSOCK(info.st_mode), f'not a Unix socket: {path}'
+    assert stat.S_IMODE(info.st_mode) == 0o660, f'wrong Studio socket mode: {path}'
+    assert (info.st_uid, info.st_gid) == (pwd.getpwnam(owner).pw_uid, gid)
+    for user in (owner, other_owner):
+        assert gid not in os.getgrouplist(user, pwd.getpwnam(user).pw_gid)
+    assert gid in os.getgrouplist(front, pwd.getpwnam(front).pw_gid)
+    command = [sys.executable, '-c', SOCKET_PROBE, str(path)]
+    allowed = run(command, user=front)
+    assert allowed.stdout.split()[:2] == ['HTTP/1.1', '204'], allowed.stdout
+    refused = run(command, user=other_owner, ok=False)
+    assert (refused.returncode, refused.stdout.strip()) == (13, 'permission denied'), refused
+
+
+def start_studio_backend(root, owner, stack):
+    folder = root / f'studio-{owner.user}'
+    gid = grp.getgrnam(FRONT).gr_gid
+    folder.mkdir()
+    os.chown(folder, pwd.getpwnam(owner.user).pw_uid, gid)
+    folder.chmod(0o2750)
+    path = folder / 'studio.sock'
+    argv = [STUDIO, '--team-backend-socket', str(path), '--data-dir', str(owner.data),
+            '--config-dir', str(owner.home / 'studio-config'), '--allow-host', STUDIO_HOST]
+    proc = subprocess.Popen(['runuser', '-u', owner.user, '--', *argv], start_new_session=True,
+                            stdin=subprocess.DEVNULL)
+
+    def stop():
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGTERM)
+            try:
+                proc.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=5)
+
+    stack.callback(stop)
+
+    def ready():
+        assert proc.poll() is None, f'Studio backend for {owner.user} exited: {proc.returncode}'
+        if not path.is_socket():
+            return False
+        probe = run([sys.executable, '-c', SOCKET_PROBE, str(path)], user=owner.user, ok=False)
+        return probe.returncode == 0 and probe.stdout.split()[:2] == ['HTTP/1.1', '204']
+
+    until(ready)
+    return path
+
+
 def main():
     with ExitStack() as stack:
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='team-trial-', dir='/run')))
@@ -191,6 +269,10 @@ def main():
         threading.Thread(target=model.serve_forever, daemon=True).start()
         stack.callback(model.shutdown)
         admin, alice, bob = [Owner(u, model.server_port, stack) for u in ('team-admin', 'alice', 'bob')]
+        for owner, other in ((alice, bob), (bob, alice)):
+            path = start_studio_backend(root, owner, stack)
+            verify_studio_socket(path, owner.user, FRONT, FRONT, other.user)
+        print('Studio sockets: front group reaches both owners; different owners denied by the OS', flush=True)
         bob_ssh = Ingress(root, bob, 22231, stack)
         admin_ssh = Ingress(root, admin, 22232, stack)
         state = bob.home / 'handoffs'

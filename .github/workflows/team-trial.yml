@@ -12,11 +12,34 @@ permissions:
 jobs:
   localhost:
     runs-on: ubuntu-22.04
-    timeout-minutes: 10
+    timeout-minutes: 45
+    env:
+      STUDIO_SHA: 6d625fa47273df96b811790d57e69f4eefbef61d
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: tya5/shellboy-studio
+          ref: ${{ env.STUDIO_SHA }}
+          path: studio-source
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: studio-source/web/package-lock.json
+      - name: Build the pinned Studio backend
+        working-directory: studio-source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$STUDIO_SHA"
+          npm --prefix web ci
+          npm --prefix web run build
+          cargo build --locked --bin shellboy-studio
+          sudo install -d -m 0755 /opt/team-trial
+          sudo install -m 0755 target/debug/shellboy-studio /opt/team-trial/shellboy-studio
       - name: Install released Core and build relay
         env:
           GH_TOKEN: ${{ github.token }}
@@ -25,6 +48,8 @@ jobs:
           sudo useradd --create-home --shell /bin/bash --password '*' team-admin
           sudo useradd --create-home --shell /bin/bash --password '*' alice
           sudo useradd --create-home --shell /bin/bash --password '*' bob
+          sudo groupadd team-front
+          sudo useradd --no-create-home --gid team-front --shell /usr/sbin/nologin team-front
           sudo install -d -m 0755 /run/sshd /opt/team-trial
           cd "$RUNNER_TEMP"
           archive=shellboy-v0.19.0-x86_64-unknown-linux-gnu.tar.gz
@@ -36,5 +61,5 @@ jobs:
           rustup default stable
           cargo build --locked --bin shellboy-team
           sudo install -m 0755 target/debug/shellboy-team /opt/team-trial/shellboy-team
-      - name: Witness isolated owners using restricted SSH
+      - name: Witness Studio socket permissions and restricted SSH
         run: sudo python3 tests/team-trial.py
