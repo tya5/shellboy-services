@@ -335,7 +335,12 @@ fn open_activity(path: &Path) -> Result<fs::File> {
         return Err("activity path must be absolute");
     }
     let mut options = OpenOptions::new();
-    options.create(true).append(true);
+    options.create(true);
+    // Windows append-only handles cannot take the whole-file lock.
+    #[cfg(windows)]
+    options.write(true).truncate(false);
+    #[cfg(not(windows))]
+    options.append(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -375,7 +380,14 @@ fn append_activity(
     let mut row = encode(&data)?;
     row.push(b'\n');
     file.lock()
-        .and_then(|()| file.write_all(&row))
+        .and_then(|()| {
+            #[cfg(windows)]
+            {
+                use std::io::{Seek, SeekFrom};
+                file.seek(SeekFrom::End(0))?;
+            }
+            file.write_all(&row)
+        })
         .and_then(|()| file.sync_data())
         .map_err(|_| "cannot append activity record")
 }
