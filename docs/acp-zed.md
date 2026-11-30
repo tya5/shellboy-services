@@ -14,8 +14,8 @@ ACP ブリッジはプロジェクトのディレクトリに Thread を作成�
 ## Configure / 設定
 
 Build `shellboy-acp` from this repository with
-`cargo build --locked --bin shellboy-acp`. Use a running Core v0.19.0 owner
-(IPC 61), or start the intended one explicitly:
+`cargo build --locked --bin shellboy-acp`. Use a running Core v0.20.0 owner
+(IPC 71), or start the intended one explicitly:
 
 ```sh
 /absolute/path/to/shellboy serve --data-dir /absolute/path/to/owner
@@ -24,7 +24,7 @@ Build `shellboy-acp` from this repository with
 In Zed's settings, merge this entry into `agent_servers`. Use absolute paths;
 Zed's non-interactive launcher may not see your terminal's `PATH`.
 
-Core v0.19.0 (IPC 61) のオーナーを先に起動してください。Zed の設定の
+Core v0.20.0 (IPC 71) のオーナーを先に起動してください。Zed の設定の
 `agent_servers` に次の項目を追加し、実際の絶対パスに置き換えてください。
 
 ```json
@@ -193,7 +193,7 @@ JSON の外枠も含めて、チャネルの上限である 4,096 バイト以�
 python3 -B tests/acp-client.py /absolute/path/to/shellboy target/debug/shellboy-acp target/debug/shellboy-editor
 ```
 
-**Scripted witness, passed (2026-11-30 UTC):** macOS arm64, Core v0.19.0,
+**Scripted witness, passed (2026-11-30 UTC):** macOS arm64, Core v0.20.0,
 a disposable owner, and a loopback fake model. The ACP client received live
 text and shell output, sent `session/cancel`, observed the cancelled prompt,
 and read the same Thread in Core History. It also checked project filtering,
@@ -216,7 +216,7 @@ check list, load and its notice, and resume. Run `shellboy --data-dir DIR histor
 command to get the session ID and exchange. Review and redact the log before
 sharing it; it may contain prompt text, shell output, and local paths.
 
-**スクリプト検証済み（2026-11-30 UTC）:** macOS arm64、Core v0.19.0、一時
+**スクリプト検証済み（2026-11-30 UTC）:** macOS arm64、Core v0.20.0、一時
 オーナー、ループバックの模擬モデルで、回答とシェル出力の受信、ACP での
 キャンセル、同じ Thread の履歴を確認しました。プロジェクト別の一覧とページ
 送り、上限付きの履歴とその案内、終了だけでは Turn が続くこと、停止直後に
