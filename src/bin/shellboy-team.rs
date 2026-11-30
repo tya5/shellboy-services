@@ -373,15 +373,18 @@ fn export_activity(path: &Path) -> Result<()> {
         return Err("activity export input must be a regular file");
     }
     let mut rows = BTreeMap::<String, Activity>::new();
-    let mut skipped = false;
+    let mut skipped = 0;
     for line in BufReader::new(file).split(b'\n') {
         let line = line.map_err(|_| "cannot read activity export input")?;
+        if line.is_empty() {
+            continue;
+        }
         let Ok(row) = serde_json::from_slice::<Activity>(&line) else {
-            skipped = true;
+            skipped += 1;
             continue;
         };
         if exact(Some(&row.request_id)).is_none() {
-            skipped = true;
+            skipped += 1;
             continue;
         }
         match rows.entry(row.request_id.clone()) {
@@ -395,8 +398,8 @@ fn export_activity(path: &Path) -> Result<()> {
             }
         }
     }
-    if skipped {
-        eprintln!("Skipped malformed activity rows");
+    if skipped > 0 {
+        eprintln!("Skipped malformed activity rows: {skipped}");
     }
     let mut output = io::stdout().lock();
     for row in rows.into_values() {
@@ -416,15 +419,20 @@ fn append_activity(route: &Receiver, request_id: &str, bytes: usize, outcome: &s
         .as_millis() as u64;
     let from = format!("{}/{}", route.team, route.from);
     let to = format!("{}/{}", route.team, route.to);
-    let mut row = serde_json::to_vec(&Activity {
-        time,
-        request_id: request_id.into(),
-        from,
-        to,
-        relation: "ask".into(),
-        bytes,
-        outcome: outcome.into(),
-    })
+    // Isolate any unterminated tail without reading or rewriting history.
+    let mut row = vec![b'\n'];
+    serde_json::to_writer(
+        &mut row,
+        &Activity {
+            time,
+            request_id: request_id.into(),
+            from,
+            to,
+            relation: "ask".into(),
+            bytes,
+            outcome: outcome.into(),
+        },
+    )
     .map_err(|_| "cannot encode activity row")?;
     row.push(b'\n');
     let mut file = open_activity(&route.activity)?;

@@ -490,8 +490,9 @@ async fn health_and_exact_reply_across_two_disposable_owners() {
     // The append survived, but the confirmation tore before mapping publication.
     fs::remove_file(&record).unwrap();
     fs::write(state.join(format!("{key}.accounted")), &bid[..8]).unwrap();
-    let malformed = "invalid historical activity row";
-    let original = format!("{malformed}\n{before_replay}");
+    // Preserve the last complete row and leave an interrupted append at EOF.
+    let torn = r#"{"request_id":"#;
+    let original = format!("{before_replay}{torn}");
     fs::write(&activity_path, &original).unwrap();
     let revoked = render_directory(
         &root,
@@ -505,8 +506,13 @@ async fn health_and_exact_reply_across_two_disposable_owners() {
     assert!(receive(observe())["blocked"].is_string());
     assert_eq!(fs::read_to_string(&record).unwrap(), bid);
     let recovered = fs::read_to_string(&activity_path).unwrap();
-    let repeated: Value =
-        serde_json::from_str(recovered.strip_prefix(&original).unwrap().trim()).unwrap();
+    let appended = recovered.strip_prefix(&original).unwrap();
+    let (fragment_end, row) = appended.split_once('\n').unwrap();
+    assert!(
+        fragment_end.is_empty(),
+        "torn fragment absorbed the new row"
+    );
+    let repeated: Value = serde_json::from_str(row).unwrap();
     assert_eq!(repeated["request_id"], key);
     assert_eq!(repeated["outcome"], "accepted");
     let export = b
@@ -560,7 +566,7 @@ async fn health_and_exact_reply_across_two_disposable_owners() {
     let activity = fs::read_to_string(root.join("b/activity.jsonl")).unwrap();
     let rows = activity
         .lines()
-        .filter(|line| *line != malformed)
+        .filter(|line| !line.is_empty() && *line != torn)
         .map(|row| serde_json::from_str::<Value>(row).unwrap())
         .collect::<Vec<_>>();
     for (request, outcome, bytes) in [

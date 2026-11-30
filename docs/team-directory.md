@@ -156,8 +156,9 @@ can cause another accepted row for the same request ID, but cannot refuse an
 already-confirmed ask. The receiver never reads the log for decisions. Run
 `shellboy-team activity-export PATH` locally against a private activity JSONL
 file to get one row per request ID: the first accepted row wins, otherwise the
-last recorded outcome wins. The export reports malformed rows and skips them
-without changing the raw log. Use the raw log to inspect individual refusals,
+last recorded outcome wins. Each append starts and ends with a newline so an
+interrupted row cannot swallow the next one. The export ignores blank separator
+lines and reports how many malformed rows it skipped, without changing the raw log. Use the raw log to inspect individual refusals,
 not to count logical admissions. If neither a usable receipt nor a mapping
 remains, the receiver refuses to guess.
 
@@ -167,5 +168,6 @@ remains, the receiver refuses to guess.
 受理行を再度追記しますが、受理済みの依頼は拒否しません。受信側は判定のために
 ログを読みません。非公開の活動ログに対してローカルで `shellboy-team activity-export PATH`
 を実行すると、依頼 ID ごとに一行を出力します。最初の受理行を優先し、受理がなければ
-最後の結果を返します。不正な行は報告して除外し、元のログは変更しません。個々の拒否は
-元のログで確認できます。対応関係も Core の受理記録も取得できない場合は、推測せず拒否します。
+最後の結果を返します。各行の前後に改行を入れるため、途中で切れた行が次の行と
+つながることはありません。エクスポートは空行を無視し、除外した不正な行の件数を
+報告します。元のログは変更しません。個々の拒否は元のログで確認できます。対応関係も Core の受理記録も取得できない場合は、推測せず拒否します。
