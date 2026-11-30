@@ -58,3 +58,4 @@ This helper is independent of the stdio MCP bridge; that bridge does not use it 
 
 For the ACP v1 editor bridge, see [Shellboy in Zed](docs/acp-zed.md) /
 [Zed で Shellboy を使う](docs/acp-zed.md).
+- [Use Shellboy from Zed (and JetBrains)](docs/use-shellboy-from-zed.md): configure the ACP v1 bridge, understand the editor boundary, and switch from another ACP agent.
