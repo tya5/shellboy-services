@@ -1,6 +1,10 @@
-use super::{Args, Output, Result, send, string};
+use super::{Args, Output, Result, questions, send, string};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashSet},
+    future::{Future, pending},
+};
+use tokio::{sync::oneshot, task::JoinHandle};
 
 pub fn text(params: &Value) -> Result<String> {
     let mut text = String::new();
@@ -306,135 +310,365 @@ async fn events(args: &Args, thread: &str, cursor: Option<&str>) -> Result<Value
     args.cli(&query, None).await
 }
 
-#[derive(Clone)]
-pub struct Admission {
-    pub turn: String,
-    cursor: String,
-    event: Value,
+pub struct Actor {
+    args: Args,
+    out: Output,
+    thread: String,
+    terminal: bool,
+    can_form: bool,
+    forms: questions::Responses,
+    prompt_id: u64,
+    cancelled: Option<oneshot::Receiver<()>>,
+    stopping: bool,
+    interrupt: Option<JoinHandle<Result<()>>>,
+    form: Option<questions::Form>,
 }
 
-pub struct Submission {
-    message: String,
-    turn: Option<String>,
-    cursor: String,
-}
-
-pub async fn submit(args: &Args, thread: &str, label: &str, text: &str) -> Result<Submission> {
-    let base = events(args, thread, None).await?;
-    let cursor = string(&base, "change_cursor")?.to_owned();
-    let accepted = args
-        .cli(
-            &[
-                "message",
-                "send",
-                "--thread",
-                thread,
-                "--sender-label",
-                label,
-                "--text-stdin",
-            ],
-            Some(text),
-        )
-        .await?;
-    if accepted["thread_id"] != thread {
-        return Err("Shellboy did not confirm the requested Thread".into());
+async fn receive_cancel(cancel: &mut Option<oneshot::Receiver<()>>) -> Result<()> {
+    match cancel {
+        Some(receiver) => receiver.await.map_err(|_| "ACP session closed".into()),
+        None => pending().await,
     }
-    Ok(Submission {
-        message: string(&accepted, "message_id")?.into(),
-        turn: accepted["turn_id"].as_str().map(str::to_owned),
-        cursor,
-    })
 }
 
-pub async fn admit(args: &Args, thread: &str, submitted: Submission) -> Result<Admission> {
-    let Submission {
-        message,
-        mut turn,
-        mut cursor,
-    } = submitted;
-    let mut event = Value::Null;
-    loop {
-        if turn.is_none() {
-            let item = args
-                .cli(&["message", "get", "--message", &message], None)
-                .await?;
-            turn = item["turn_id"].as_str().map(str::to_owned);
+async fn form_answer(form: &mut Option<questions::Form>) -> Option<Value> {
+    match form {
+        Some(form) => (&mut form.answer).await.ok(),
+        None => pending().await,
+    }
+}
+
+async fn interrupt_result(interrupt: &mut Option<JoinHandle<Result<()>>>) -> Result<()> {
+    match interrupt {
+        Some(task) => task.await.map_err(|_| "Turn interrupt task failed")?,
+        None => pending().await,
+    }
+}
+
+async fn turn_state(args: &Args, thread: &str, turn: &str) -> Result<Value> {
+    let state = args.cli(&["turn", "get", "--turn", turn], None).await?;
+    if state["turn_id"] != turn || state["thread_id"] != thread {
+        return Err("Turn ownership changed".into());
+    }
+    Ok(state)
+}
+
+fn live(state: &Value) -> bool {
+    matches!(
+        state["state"].as_str(),
+        Some("preparing" | "running" | "waiting")
+    )
+}
+
+impl Actor {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        args: Args,
+        out: Output,
+        thread: String,
+        terminal: bool,
+        can_form: bool,
+        forms: questions::Responses,
+        prompt_id: u64,
+        cancelled: oneshot::Receiver<()>,
+    ) -> Self {
+        Self {
+            args,
+            out,
+            thread,
+            terminal,
+            can_form,
+            forms,
+            prompt_id,
+            cancelled: Some(cancelled),
+            stopping: false,
+            interrupt: None,
+            form: None,
         }
-        if let Some(turn) = turn {
-            return Ok(Admission {
-                turn,
-                cursor,
-                event,
+    }
+
+    async fn read<T>(&mut self, work: impl Future<Output = Result<T>>, turn: &str) -> Result<T> {
+        tokio::pin!(work);
+        loop {
+            tokio::select! {
+                biased;
+                cancelled = receive_cancel(&mut self.cancelled) => {
+                    cancelled?;
+                    self.stop(turn)?;
+                }
+                settled = interrupt_result(&mut self.interrupt) => {
+                    self.interrupt = None;
+                    settled?;
+                }
+                result = &mut work => return result,
+            }
+        }
+    }
+
+    fn stop(&mut self, turn: &str) -> Result<()> {
+        self.cancelled = None;
+        self.stopping = true;
+        let child = self.args.dispatch(&["turn", "interrupt", "--turn", turn])?;
+        self.interrupt = Some(tokio::spawn(async move {
+            let receipt = Args::receipt(child, None).await?;
+            if receipt["ok"] == true || receipt["error"]["code"] == "invalid_state" {
+                Ok(())
+            } else {
+                Err("Shellboy did not confirm the Turn interrupt".into())
+            }
+        }));
+        if let Some(form) = self.form.take() {
+            let frame = form.cancel_frame();
+            let out = self.out.clone();
+            tokio::spawn(async move {
+                let _ = send(&out, frame).await;
             });
         }
-        event = events(args, thread, Some(&cursor)).await?;
-        cursor = string(&event, "change_cursor")?.into();
+        Ok(())
     }
-}
 
-pub async fn observe(
-    args: &Args,
-    out: &Output,
-    thread: &str,
-    terminal: bool,
-    admission: Admission,
-) -> Result<Value> {
-    let Admission {
-        turn,
-        mut cursor,
-        mut event,
-    } = admission;
-    let turn = &turn;
-    let mut display = Display {
-        out,
-        thread,
-        terminal,
-        previews: BTreeMap::new(),
-        retired: HashSet::new(),
-        shells: BTreeMap::new(),
-        seen: HashSet::new(),
-    };
-    loop {
-        let state = args.cli(&["turn", "get", "--turn", turn], None).await?;
-        if state["turn_id"] != *turn || state["thread_id"] != thread {
-            return Err("Turn ownership changed".into());
+    async fn dismiss(&mut self) -> Result<()> {
+        if let Some(form) = self.form.take() {
+            let frame = form.cancel_frame();
+            drop(form);
+            send(&self.out, frame).await?;
         }
-        display.live(&event, args, turn).await?;
-        display.cut(args, turn, &event).await?;
-        match state["state"].as_str() {
-            Some("completed" | "stopped") => {
-                if let Some(node) = state["end_message_node_id"].as_str() {
-                    display.saved(args, &json!({"node_id":node})).await?;
-                }
-                let cancelled = state["state"] == "stopped";
-                if cancelled {
-                    let active = display
-                        .shells
-                        .iter()
-                        .filter(|(_, s)| !s.background && !s.closed)
-                        .map(|(id, _)| id.clone())
-                        .collect::<Vec<_>>();
-                    for id in active {
-                        display
-                            .finish_shell(&id, "failed", &Value::Null, true)
-                            .await?;
+        Ok(())
+    }
+
+    pub async fn run(mut self, label: &str, text: &str) -> Result<Value> {
+        let args = self.args.clone();
+        let thread = self.thread.clone();
+        let base = tokio::select! {
+            biased;
+            cancelled = receive_cancel(&mut self.cancelled) => {
+                cancelled?;
+                return Ok(json!({"stopReason":"cancelled"}));
+            }
+            result = events(&args, &thread, None) => result?,
+        };
+        let mut cursor = string(&base, "change_cursor")?.to_owned();
+        let child = args.dispatch(&[
+            "message",
+            "send",
+            "--thread",
+            &thread,
+            "--sender-label",
+            label,
+            "--text-stdin",
+        ])?;
+        let receipt = Args::receipt(child, Some(text));
+        tokio::pin!(receipt);
+        let accepted = tokio::select! {
+            biased;
+            cancelled = receive_cancel(&mut self.cancelled) => {
+                cancelled?;
+                self.cancelled = None;
+                self.stopping = true;
+                receipt.await?
+            }
+            result = &mut receipt => result?,
+        };
+        let accepted = &accepted["result"];
+        if accepted["thread_id"] != thread {
+            return Err("Shellboy did not confirm the requested Thread".into());
+        }
+        let message = string(accepted, "message_id")?;
+        let mut turn = accepted["turn_id"].as_str().map(str::to_owned);
+        let mut event = Value::Null;
+        let mut withdrew = false;
+        let turn = loop {
+            if let Some(turn) = turn {
+                break turn;
+            }
+            if self.stopping && !withdrew {
+                let receipt = args
+                    .cli(&["message", "cancel", "--message", message], None)
+                    .await?;
+                let item = &receipt["items"][0];
+                match item["outcome"].as_str() {
+                    Some("cancelled") => return Ok(json!({"stopReason":"cancelled"})),
+                    Some("already_admitted") => withdrew = true,
+                    _ => {
+                        return Err(
+                            "Shellboy did not confirm withdrawal of the queued prompt".into()
+                        );
                     }
                 }
-                return Ok(json!({"stopReason":if cancelled { "cancelled" } else { "end_turn" }}));
             }
-            Some("failed") => {
-                return Err("Shellboy Turn failed; see the saved Turn in Shellboy".into());
+            let query = ["message", "get", "--message", message];
+            let resolve = args.cli(&query, None);
+            let exact = tokio::select! {
+                biased;
+                cancelled = receive_cancel(&mut self.cancelled) => {
+                    cancelled?;
+                    self.cancelled = None;
+                    self.stopping = true;
+                    continue;
+                }
+                result = resolve => result?,
+            };
+            turn = exact["turn_id"].as_str().map(str::to_owned);
+            if turn.is_some() {
+                continue;
             }
-            Some("recovery_wait") => {
-                return Err(
-                    "Shellboy Turn needs an explicit recovery decision; inspect it in Shellboy"
-                        .into(),
-                );
-            }
-            Some("preparing" | "running" | "waiting") => (),
-            _ => return Err("Unknown Shellboy Turn state".into()),
+            event = tokio::select! {
+                biased;
+                cancelled = receive_cancel(&mut self.cancelled) => {
+                    cancelled?;
+                    self.cancelled = None;
+                    self.stopping = true;
+                    continue;
+                }
+                result = events(&args, &thread, Some(&cursor)) => result?,
+            };
+            cursor = string(&event, "change_cursor")?.into();
+        };
+        if self.stopping && live(&turn_state(&args, &thread, &turn).await?) {
+            self.stop(&turn)?;
         }
-        event = events(args, thread, Some(&cursor)).await?;
-        cursor = string(&event, "change_cursor")?.into();
+        let result = self.observe(&turn, cursor, event).await;
+        self.dismiss().await?;
+        result
+    }
+
+    async fn observe(&mut self, turn: &str, mut cursor: String, mut event: Value) -> Result<Value> {
+        let args = &self.args.clone();
+        let out = &self.out.clone();
+        let thread = self.thread.clone();
+        let thread = thread.as_str();
+        let terminal = self.terminal;
+        let mut display = Display {
+            out,
+            thread,
+            terminal,
+            previews: BTreeMap::new(),
+            retired: HashSet::new(),
+            shells: BTreeMap::new(),
+            seen: HashSet::new(),
+        };
+        let mut discovery = questions::Discovery::default();
+        let mut offer = 0u64;
+        loop {
+            let state = self.read(turn_state(args, thread, turn), turn).await?;
+            if !live(&state) {
+                self.dismiss().await?;
+                self.cancelled = None;
+            } else if let Some(ask) = self.form.as_ref().map(|form| form.ask.clone())
+                && !self
+                    .read(questions::eligible(args, thread, turn, &ask), turn)
+                    .await?
+            {
+                self.dismiss().await?;
+            }
+            self.read(display.live(&event, args, turn), turn).await?;
+            self.read(display.cut(args, turn, &event), turn).await?;
+            match state["state"].as_str() {
+                Some("completed" | "stopped") => {
+                    if let Some(node) = state["end_message_node_id"].as_str() {
+                        display.saved(args, &json!({"node_id":node})).await?;
+                    }
+                    let cancelled = state["state"] == "stopped";
+                    if cancelled {
+                        let active = display
+                            .shells
+                            .iter()
+                            .filter(|(_, s)| !s.background && !s.closed)
+                            .map(|(id, _)| id.clone())
+                            .collect::<Vec<_>>();
+                        for id in active {
+                            display
+                                .finish_shell(&id, "failed", &Value::Null, true)
+                                .await?;
+                        }
+                    }
+                    return Ok(
+                        json!({"stopReason":if cancelled { "cancelled" } else { "end_turn" }}),
+                    );
+                }
+                Some("failed") => {
+                    return Err("Shellboy Turn failed; see the saved Turn in Shellboy".into());
+                }
+                Some("recovery_wait") => {
+                    return Err(
+                        "Shellboy Turn needs an explicit recovery decision; inspect it in Shellboy"
+                            .into(),
+                    );
+                }
+                Some("preparing" | "running" | "waiting") => (),
+                _ => return Err("Unknown Shellboy Turn state".into()),
+            }
+            discovery.mark_dirty();
+            let watch_cursor = cursor.clone();
+            let next_event = events(args, thread, Some(&watch_cursor));
+            tokio::pin!(next_event);
+            event = loop {
+                tokio::select! {
+                    biased;
+                    cancelled = receive_cancel(&mut self.cancelled) => {
+                        cancelled?;
+                        self.stop(turn)?;
+                    }
+                    settled = interrupt_result(&mut self.interrupt) => {
+                        self.interrupt = None;
+                        settled?;
+                    }
+                    next = &mut next_event => break next?,
+                    answer = form_answer(&mut self.form) => {
+                        let ask = self.form.take().expect("answer has a form").ask.clone();
+                        if let Some(answer) = answer.and_then(|value| questions::accepted(&value)) {
+                            let validation = async {
+                                let status = Args::receipt(args.dispatch(&["status", "--limit", "1"])?, None).await?;
+                                if status["ok"] != true {
+                                    return Err("Shellboy could not confirm the owner for this answer".into());
+                                }
+                                let epoch = string(&status["result"], "operation_epoch")?;
+                                let (_, nonce) = string(&status, "operation_id")?.split_once(':').ok_or("Missing operation nonce")?;
+                                if live(&turn_state(args, thread, turn).await?) && questions::eligible(args, thread, turn, &ask).await? {
+                                    Ok(Some(format!("{epoch}:acp-reply-{nonce}")))
+                                } else {
+                                    Ok(None)
+                                }
+                            };
+                            if let Some(operation) = self.read(validation, turn).await?
+                                && !self.stopping
+                            {
+                                let child = args.dispatch(&["--operation-id", &operation, "message", "reply", "--message", &ask, "--text-stdin"])?;
+                                let reply = tokio::spawn(async move { Args::receipt(child, Some(&answer)).await });
+                                let outcome = self.read(async { reply.await.map_err(|_| "Answer effect failed".to_owned()) }, turn).await?;
+                                let text = match outcome {
+                                    Ok(value) if value["ok"] == true => "Your reply was saved.",
+                                    Ok(value) if value["error"]["code"] == "invalid_state"
+                                        && matches!(value["error"]["details"]["reply_state"].as_str(), Some("replied" | "ignored" | "cancelled" | "recipient_deleted")) => {
+                                        "The question was already settled in Shellboy."
+                                    }
+                                    Ok(value) if value["error"]["code"].is_string() => "Shellboy refused or could not confirm the reply. Check the question in Shellboy before trying again.",
+                                    _ => "No reply receipt was confirmed. Check the question in Shellboy before trying again.",
+                                };
+                                self.read(display.chunk(&ask, text), turn).await?;
+                            }
+                        }
+                    }
+                    candidate = discovery.step(args, thread, turn), if discovery.ready() && self.form.is_none() && !self.stopping => {
+                        if let Some((ask, question)) = candidate? {
+                            if !live(&self.read(turn_state(args, thread, turn), turn).await?) || self.stopping {
+                                continue;
+                            }
+                            if self.can_form {
+                                offer += 1;
+                                let id = format!("shellboy-form-{}-{offer}", self.prompt_id);
+                                let forms = self.forms.clone();
+                                let form = self.read(questions::present(out, &forms, id, thread, ask, question), turn).await?;
+                                self.form = Some(form);
+                                if self.stopping { self.dismiss().await?; }
+                            } else {
+                                self.read(display.chunk(&ask, &format!("Question for you: {question}\n\nReply to this question in Shellboy.")), turn).await?;
+                            }
+                        }
+                    }
+                }
+            };
+            cursor = string(&event, "change_cursor")?.into();
+        }
     }
 }

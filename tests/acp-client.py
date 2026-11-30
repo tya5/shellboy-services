@@ -27,7 +27,13 @@ class Model(http.server.BaseHTTPRequestHandler):
             command = f'printf acp-terminal-marker; cat {shlex.quote(str(gate))}'
             item = dict(type='function_call', name='shell', call_id='fixture-shell',
                         arguments=json.dumps(dict(command=command)))
+        elif latest.get('role') == 'user' and 'ACP question fixture' in marker:
+            command = f"{shlex.quote(core)} --data-dir {shlex.quote(str(data))} message ask --to human --text 'Which option should I use?'"
+            item = dict(type='function_call', name='shell', call_id='fixture-question',
+                        arguments=json.dumps(dict(command=command)))
         else:
+            if latest.get('call_id') == 'fixture-question':
+                assert allow_question_finish.wait(25), 'client never observed form settlement'
             item = dict(type='message', role='assistant', id='fixture-answer', status='completed',
                         content=[dict(type='output_text', text='ACP saved answer')])
         self.send_response(200)
@@ -71,6 +77,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127
     gate = root / 'shell-gate'
     os.mkfifo(gate)
     allow_answer = threading.Event()
+    allow_question_finish = threading.Event()
     allow_detached = threading.Event()
     allow_stop_close = threading.Event()
     allow_slow_interrupt = threading.Event()
@@ -188,7 +195,7 @@ os.execv(core, [core, *argv])
         def prompt(id, text):
             tx('session/prompt', dict(sessionId=session, prompt=[dict(type='text', text=text)]), id)
         tx('initialize', dict(protocolVersion=1, clientInfo=dict(name='Zed', version='1.30.2'),
-                              clientCapabilities={'_meta': {'terminal_output': True}, 'session': {'notices': {}}}), 1)
+                              clientCapabilities={'_meta': {'terminal_output': True}, 'session': {'notices': {}}, 'elicitation': {'form': {}}}), 1)
         init = rx()
         assert init['id'] == 1 and init['result']['protocolVersion'] == 1
         assert init['result']['agentCapabilities']['loadSession']
@@ -379,7 +386,8 @@ os.execv(core, [core, *argv])
             elif frame.get('id') == 27:
                 assert frame['result'] == {}, frame
             elif frame.get('id') == 28:
-                assert frame['result']['sessionId'] != session, frame
+                question_session = frame['result']['sessionId']
+                assert question_session != session, frame
             else:
                 assert frame.get('method') == 'session/update', frame
                 continue
@@ -390,13 +398,79 @@ os.execv(core, [core, *argv])
                      json.dumps([dict(type='turn_completed', turn_id=slow)]))
         assert result['status'] == 'satisfied', result
         assert cli('turn', 'get', '--turn', slow)['state'] == 'stopped'
+        session = question_session
+
+        def open_form(prompt_id):
+            allow_question_finish.clear()
+            prompt(prompt_id, 'ACP question fixture')
+            while True:
+                frame = rx()
+                if frame.get('method') == 'elicitation/create':
+                    break
+                assert frame.get('method') == 'session/update', frame
+            assert frame['params']['sessionId'] == session
+            assert frame['params']['message'] == 'Which option should I use?'
+            pending = cli('message', 'list', '--asked-by-thread', session, '--to', 'human', '--awaiting')
+            [row] = [row for row in pending['items'] if row['excerpt'] == frame['params']['message']]
+            return frame['id'], cli('message', 'get', '--message', row['message_id'])
+
+        def answer_form(form, answer):
+            frame = dict(jsonrpc='2.0', id=form, result=dict(action='accept', content=dict(reply=answer)))
+            acp.stdin.write((json.dumps(frame) + '\n').encode())
+            acp.stdin.flush()
+
+        def dismissal(form):
+            while True:
+                frame = rx()
+                if frame.get('method') == '$/cancel_request':
+                    assert frame['params']['requestId'] == form, frame
+                    return
+                assert frame.get('method') == 'session/update', frame
+
+        def finish(prompt_id, reason):
+            while True:
+                frame = rx()
+                if frame.get('id') == prompt_id:
+                    assert frame['result']['stopReason'] == reason, frame
+                    return
+                assert frame.get('method') == 'session/update', frame
+
+        form, ask = open_form(40)
+        answer_form(form, 'Use option B.')
+        while True:
+            frame = rx()
+            assert frame.get('method') == 'session/update', frame
+            settled = cli('message', 'get', '--message', ask['message_id'])
+            if settled['reply']['state'] == 'replied':
+                break
+        answer = cli('history', 'read', '--node', settled['reply']['node_id'], '--limit-bytes', '65536')
+        assert answer['text'] == 'Use option B.', answer
+        allow_question_finish.set()
+        finish(40, 'end_turn')
+
+        form, ask = open_form(41)
+        cli('message', 'reply', '--message', ask['message_id'], '--text', 'Answered elsewhere.')
+        dismissal(form)
+        assert cli('turn', 'get', '--turn', ask['sender']['turn_id'])['state'] in {'running', 'waiting'}
+        answer_form(form, 'Stale answer')
+        allow_question_finish.set()
+        finish(41, 'end_turn')
+
+        form, ask = open_form(42)
+        cancelled_question = ask['sender']['turn_id']
+        tx('session/cancel', dict(sessionId=session))
+        tx('session/cancel', dict(sessionId=session))
+        dismissal(form)
+        finish(42, 'cancelled')
+        allow_question_finish.set()
         acp.stdin.close()
         assert acp.wait(timeout=10) == 0
         targets = [json.loads(line) for line in interrupts.read_text().splitlines()]
-        assert targets == [shell['turn_id'], stopped, slow], targets
+        assert targets == [shell['turn_id'], stopped, slow, cancelled_question], targets
         print('ACP mock client: 1 passed (project list, bounded load, close, resume, live output, saved History)')
     finally:
         allow_answer.set()
+        allow_question_finish.set()
         allow_detached.set()
         allow_stop_close.set()
         allow_slow_interrupt.set()

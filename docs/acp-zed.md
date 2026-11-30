@@ -64,6 +64,25 @@ interrupt for that prompt's exact Turn. The Thread remains available.
 いた場合は、その依頼の Turn に中断を一度だけ送ります。終了だけでは Turn や
 Run を停止せず、Thread は残ります。
 
+## Answering questions / 質問への回答
+
+When the current Turn asks the human a question, a client that advertises ACP
+form elicitation can answer it in the editor. Accepting the form sends a reply
+to the exact saved question, not a new prompt. Declining leaves it pending in
+Shellboy. Use these forms for non-sensitive answers only. Without form support,
+answer in Shellboy. If another client answers first, the bridge requests form
+dismissal; whether the widget closes depends on the editor. Stop still targets
+only the exact Turn, and it does not wait for the editor to dismiss the form.
+If a reply was already dispatched before Stop, Core may still save it.
+
+現在の Turn が人間宛てに質問したとき、ACP のフォーム入力に対応するエディターで
+回答できます。フォームから送信するのは保存済みの質問への回答で、新しい依頼では
+ありません。フォームを閉じた場合や未対応のエディターでは Shellboy で回答して
+ください。機密情報の入力には使わないでください。他のクライアントで回答すると、
+ブリッジはフォームの終了を通知します。実際に閉じるかはエディターによります。
+停止は対象の Turn だけを中断し、フォームの終了を待ちません。停止前に送信済みの
+回答は Core に保存されることがあります。
+
 ## Bridge structure / ブリッジの構造
 
 The shared ACP dispatcher only reads, routes, and writes ACP messages; it never

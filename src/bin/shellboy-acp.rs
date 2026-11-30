@@ -3,6 +3,8 @@
 mod lifecycle;
 #[path = "acp/prompt.rs"]
 mod prompt;
+#[path = "acp/questions.rs"]
+mod questions;
 use clap::Parser;
 use serde_json::{Value, json};
 use std::{
@@ -14,7 +16,7 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::Command,
-    sync::{mpsc, oneshot, watch},
+    sync::{mpsc, oneshot},
     task::JoinSet,
     time::{Duration, timeout},
 };
@@ -46,7 +48,7 @@ struct Args {
 }
 
 impl Args {
-    async fn cli(&self, args: &[&str], text: Option<&str>) -> Result<Value> {
+    fn dispatch(&self, args: &[&str]) -> Result<tokio::process::Child> {
         let mut cmd = Command::new(&self.shellboy);
         cmd.arg("--data-dir").arg(&self.data_dir).args(args);
         // Do not inherit a caller's model Origin or owner selector.
@@ -55,13 +57,15 @@ impl Args {
                 cmd.env_remove(key);
             }
         }
-        let mut child = cmd
-            .kill_on_drop(true)
+        cmd.kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|_| "Cannot launch the Shellboy CLI")?;
+            .map_err(|_| "Cannot launch the Shellboy CLI".into())
+    }
+
+    async fn receipt(mut child: tokio::process::Child, text: Option<&str>) -> Result<Value> {
         let mut input = child.stdin.take().ok_or("Missing CLI stdin")?;
         let mut stdout = child
             .stdout
@@ -91,7 +95,15 @@ impl Args {
         if value["protocol_version"] != IPC {
             return Err("Expected Shellboy IPC 61 (Core v0.19.0)".into());
         }
-        if !status.success() || value["ok"] != true {
+        if !status.success() && value["ok"] == true {
+            return Err("Shellboy CLI exited unsuccessfully after reporting success".into());
+        }
+        Ok(value)
+    }
+
+    async fn cli(&self, args: &[&str], text: Option<&str>) -> Result<Value> {
+        let value = Self::receipt(self.dispatch(args)?, text).await?;
+        if value["ok"] != true {
             let code = value["error"]["code"].as_str().unwrap_or("unknown_error");
             return Err(format!("Shellboy {} {} failed ({code})", args[0], args[1]));
         }
@@ -137,45 +149,9 @@ impl Session {
     }
 }
 
-type Target = watch::Receiver<Option<Result<prompt::Admission>>>;
-
 struct ActivePrompt {
     detach: oneshot::Sender<()>,
-    cancel: Option<Cancel>,
-}
-
-struct Cancel {
-    target: Target,
-    error: oneshot::Sender<String>,
-}
-
-async fn target(mut rx: Target) -> Result<prompt::Admission> {
-    rx.wait_for(Option::is_some)
-        .await
-        .map_err(|_| "ACP prompt admission closed")?
-        .as_ref()
-        .expect("target available")
-        .clone()
-}
-
-impl Cancel {
-    async fn interrupt(self, args: &Args, admitted: Result<prompt::Admission>) {
-        if let Ok(admission) = admitted
-            && let Err(error) = args
-                .cli(&["turn", "interrupt", "--turn", &admission.turn], None)
-                .await
-            && !error.ends_with("(invalid_state)")
-        {
-            let _ = self.error.send(error);
-        }
-    }
-}
-
-async fn interrupt_error(rx: oneshot::Receiver<String>) -> String {
-    match rx.await {
-        Ok(error) => error,
-        Err(_) => std::future::pending().await,
-    }
+    cancel: Option<oneshot::Sender<()>>,
 }
 
 async fn send(out: &Output, msg: Value) -> Result<()> {
@@ -185,7 +161,7 @@ async fn send(out: &Output, msg: Value) -> Result<()> {
         .map_err(|_| "ACP output closed".into())
 }
 
-type Client = (String, bool, bool);
+type Client = (String, bool, bool, bool);
 
 // Core effects that change routing state return here before their ACP reply.
 enum Effect {
@@ -217,6 +193,7 @@ async fn initialize(args: &Args, p: &Value) -> Result<Client> {
         },
         p["clientCapabilities"]["_meta"]["terminal_output"] == true,
         p["clientCapabilities"]["session"]["notices"].is_object(),
+        p["clientCapabilities"]["elicitation"]["form"].is_object(),
     ))
 }
 
@@ -234,9 +211,11 @@ async fn serve(args: Args, out: Output) -> Result<()> {
     let mut sessions = HashMap::<String, Session>::new();
     let mut prompts = JoinSet::new();
     let mut client = None;
+    let forms = questions::Responses::default();
     let mut initializing = false;
     let mut effects = JoinSet::new();
     let mut generation = 0;
+    let mut generation_counter = 0;
     loop {
         let mut line = Vec::new();
         let read = async {
@@ -311,6 +290,17 @@ async fn serve(args: Args, out: Output) -> Result<()> {
         let id = msg.get("id").cloned();
         let method = msg["method"].as_str().unwrap_or_default();
         let p = &msg["params"];
+        if msg["jsonrpc"] == "2.0"
+            && method.is_empty()
+            && (msg.get("result").is_some() || msg.get("error").is_some())
+        {
+            if let Some(key) = id.as_ref().and_then(Value::as_str)
+                && let Some(route) = forms.lock().unwrap().remove(key)
+            {
+                let _ = route.send(msg);
+            }
+            continue;
+        }
         if msg["jsonrpc"] != "2.0" || method.is_empty() {
             send(
                 &out,
@@ -324,13 +314,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                 && let Some(active) = sessions.get_mut(id).and_then(Session::active_prompt)
                 && let Some(cancel) = active.cancel.take()
             {
-                // The session claims Cancel before consuming another ACP frame. Close can
-                // drop observation, not an interrupt waiting for its exact admitted Turn.
-                let args = args.clone();
-                prompts.spawn(async move {
-                    let admitted = target(cancel.target.clone()).await;
-                    cancel.interrupt(&args, admitted).await;
-                });
+                let _ = cancel.send(());
             }
             continue;
         }
@@ -436,52 +420,48 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                     let g = **generation;
                     let scoped = out.scoped(generation);
                     let text = prompt::text(p)?;
-                    let (admission, rx) = watch::channel(None);
                     let (detach, detached) = oneshot::channel();
-                    let (error, interrupt_failed) = oneshot::channel();
+                    let (cancel, cancelled) = oneshot::channel();
                     *prompt = Some(ActivePrompt {
                         detach,
-                        cancel: Some(Cancel {
-                            target: rx.clone(),
-                            error,
-                        }),
+                        cancel: Some(cancel),
                     });
+                    generation_counter += 1;
                     Ok((
                         thread,
                         g,
                         scoped,
                         text,
-                        admission,
-                        rx,
                         detached,
-                        interrupt_failed,
+                        cancelled,
+                        generation_counter,
                     ))
                 })();
                 match start {
-                    Ok((thread, g, scoped, text, admission, rx, detached, interrupt_failed)) => {
-                        let (label, terminal, _) = client.as_ref().expect("initialized").clone();
-                        let start_args = args.clone();
-                        let start_thread = thread.clone();
-                        prompts.spawn(async move {
-                            let submitted = prompt::submit(&start_args, &start_thread, &label, &text).await;
-                            let admitted = match submitted {
-                                Ok(submitted) => tokio::select! {
-                                    admitted = prompt::admit(&start_args, &start_thread, submitted) => admitted,
-                                    _ = admission.closed() => return,
-                                },
-                                Err(error) => Err(error),
-                            };
-                            let _ = admission.send(Some(admitted));
-                        });
+                    Ok((thread, g, scoped, text, detached, cancelled, prompt_id)) => {
+                        let (label, terminal, _, form) =
+                            client.as_ref().expect("initialized").clone();
                         let args = args.clone();
+                        let active_thread = thread.clone();
+                        let forms = forms.clone();
+                        let (finished, result) = oneshot::channel();
+                        prompts.spawn(async move {
+                            let actor = prompt::Actor::new(
+                                args,
+                                scoped,
+                                active_thread,
+                                terminal,
+                                form,
+                                forms,
+                                prompt_id,
+                                cancelled,
+                            );
+                            let _ = finished.send(actor.run(&label, &text).await);
+                        });
                         effects.spawn(async move {
                             let result = tokio::select! {
                                 _ = detached => Err("ACP session closed".into()),
-                                error = interrupt_error(interrupt_failed) => Err(error),
-                                result = async {
-                                    let admitted = target(rx).await?;
-                                    prompt::observe(&args, &scoped, &thread, terminal, admitted).await
-                                } => result,
+                                result = result => result.unwrap_or_else(|_| Err("ACP prompt actor closed".into())),
                             };
                             Effect::Prompt(id, thread, g, result)
                         });
