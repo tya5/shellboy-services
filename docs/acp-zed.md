@@ -122,8 +122,7 @@ Turn に対して受領済みのキャンセルは終了後も実行され、新
 Run `shellboy-editor ping` from a Thread's shell. While a local ACP session
 owns that Thread's editor channel, it returns `{"ok":true}`. If no channel
 is available, the command exits nonzero with `error.code: "no_editor"`; use
-ordinary files instead. Windows returns the same refusal. No plan or buffer
-commands are implemented here.
+ordinary files instead. Windows returns the same refusal. Buffer commands are not implemented here.
 
 The bridge owns a Unix socket under `/tmp/shellboy-editor-UID` until the ACP
 session closes. The directory must be owned by the effective UID with mode
@@ -140,7 +139,7 @@ write half open while waiting for the reply; EOF cancels a pending request.
 Thread のシェルで `shellboy-editor ping` を実行します。ローカルの ACP セッションが
 その Thread のチャネルを所有していれば `{"ok":true}` を返します。利用できない場合は
 `error.code: "no_editor"` と非ゼロの終了コードを返すため、通常のファイル操作を
-使ってください。Windows も同じ結果を返します。計画やバッファのコマンドはありません。
+使ってください。Windows も同じ結果を返します。バッファ用のコマンドはありません。
 
 Unix ソケットは `/tmp/shellboy-editor-UID` にあり、ACP セッションを閉じるまでブリッジが
 所有します。ディレクトリは実効 UID の所有で、モードは `0700` が必要です。Core が渡す
@@ -153,6 +152,34 @@ Unix ソケットは `/tmp/shellboy-editor-UID` にあり、ACP セッション�
 要求と応答はそれぞれ改行で終わる JSON 1 件です。改行を含めて各 4,096 バイトが
 上限です。クライアントは応答を待つ間は書き込み側を閉じません。EOF を受け取ると
 処理中の要求を中止します。
+
+### Publish plans from a Thread / Thread から計画を表示する
+
+When an editor is attached, use `shellboy-editor plan` from the Thread shell
+at the start of planned work and whenever steps change. Send the whole list on
+stdin, including completed steps you still want shown. Each call replaces the
+previous list; send `[]` to clear it. Keep the request within the editor
+channel's 4,096-byte limit, including its JSON envelope. On `no_editor`, continue
+without an editor plan. Do not repeat the same request to find an editor.
+
+```sh
+shellboy-editor plan <<'JSON'
+[{"content":"Inspect the tests","priority":"high","status":"in_progress"},
+ {"content":"Verify the change","priority":"medium","status":"pending"}]
+JSON
+```
+
+Use priorities `high`, `medium`, or `low`, and statuses `pending`,
+`in_progress`, or `completed`. Plans are not recorded in Core History and
+cannot be edited by the client through this command.
+
+エディターが接続されている場合は、計画のある作業を始めるときと手順が変わったときに、
+Thread のシェルで `shellboy-editor plan` を実行してください。表示を続けたい完了済みの
+項目も含めて、一覧全体を標準入力へ渡します。毎回一覧全体を置き換え、`[]` で消去します。
+JSON の外枠も含めて、チャネルの上限である 4,096 バイト以内に収めてください。
+`no_editor` が返った場合は再試行せず、エディターでの計画表示なしで作業を続けてください。
+優先度は `high`、`medium`、`low`、状態は `pending`、`in_progress`、`completed` です。
+計画は Core の履歴に保存されず、このコマンドでクライアントから編集することもできません。
 
 ## Verify / 検証
 

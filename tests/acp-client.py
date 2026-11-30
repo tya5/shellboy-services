@@ -788,6 +788,33 @@ os.execv(core, [core, *argv])
         finish(52, 'end_turn')
 
         if editor:
+            first_plan = [dict(content='Inspect tests', priority='high', status='in_progress'),
+                          dict(content='Write fix', priority='medium', status='pending')]
+            next_plan = [dict(content='Write fix', priority='medium', status='completed')]
+            def publish_plan(thread, entries):
+                reply = subprocess.run([editor, 'plan'], env=dict(env, SHELLBOY_THREAD_ID=thread),
+                                       input=json.dumps(entries).encode(), capture_output=True, timeout=5)
+                return reply.returncode, json.loads(reply.stdout)
+            def plan_update(reader, thread):
+                frame = reader()
+                assert frame['method'] == 'session/update' and frame['params']['sessionId'] == thread, frame
+                return frame['params']['update']
+            def verify_plans(reader, thread, identified):
+                code, reply = publish_plan(thread, [dict(first_plan[0], status='bad')])
+                assert code != 0 and reply['error']['code'] == 'invalid_request', (code, reply)
+                plan_id = None
+                for entries in (first_plan, next_plan, []):
+                    assert publish_plan(thread, entries) == (0, {'ok': True})
+                    update = plan_update(reader, thread)
+                    if identified:
+                        assert update['sessionUpdate'] == 'plan_update', update
+                        plan = update['plan']
+                        assert plan['type'] == 'items' and plan['planId'] and plan['entries'] == entries, plan
+                        if plan_id is not None:
+                            assert plan['planId'] == plan_id, plan
+                        plan_id = plan['planId']
+                    else:
+                        assert update['sessionUpdate'] == 'plan' and update['entries'] == entries, update
             def ping(thread):
                 reply = subprocess.run([editor, 'ping'], env=dict(env, SHELLBOY_THREAD_ID=thread),
                                        capture_output=True, timeout=5)
@@ -820,11 +847,17 @@ os.execv(core, [core, *argv])
                     reply = duplicate_output.get(timeout=10)
                     assert reply['id'] == id and 'result' in reply, reply
                 duplicate_request('initialize', dict(protocolVersion=1, clientCapabilities={
-                    'session': {'notices': {}}}), 1)
+                    'session': {'notices': {}}, 'plan': {}}), 1)
                 duplicate_request('session/resume', attach, 2)
                 notice = duplicate_output.get(timeout=10)['params']
                 assert notice['sessionId'] == session and notice['update']['sessionUpdate'] == 'notice'
                 duplicate_request('session/close', dict(sessionId=session), 3)
+                tx('session/close', dict(sessionId=external_to_project), 36)
+                assert rx() == dict(jsonrpc='2.0', id=36, result={})
+                other = dict(attach, sessionId=external_to_project, cwd=tmp)
+                duplicate_request('session/resume', other, 4)
+                verify_plans(lambda: duplicate_output.get(timeout=10), external_to_project, True)
+                duplicate_request('session/close', dict(sessionId=external_to_project), 5)
                 second.stdin.close()
                 assert second.wait(timeout=10) == 0
             finally:
@@ -843,9 +876,13 @@ os.execv(core, [core, *argv])
                 if chunk:
                     pong += chunk['data']
             assert json.loads(pong) == {'ok': True}, pong
+            verify_plans(rx, session, False)
             tx('session/close', dict(sessionId=session), 35)
             assert rx() == dict(jsonrpc='2.0', id=35, result={})
             check_no_editor(session)
+            code, reply = publish_plan(session, first_plan)
+            assert code != 0 and reply['error']['code'] == 'no_editor', (code, reply)
+            print('ACP plan: 1 passed (complete replacement, clear, capability negotiation, and closed session)')
             print('Editor channel: 1 passed (real Thread shell ping, independent routing, duplicate refusal, and no_editor)')
         acp.stdin.close()
         assert acp.wait(timeout=10) == 0

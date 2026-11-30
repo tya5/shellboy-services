@@ -1,6 +1,9 @@
 //! ACP v1 over stdio, backed only by the local Shellboy CLI.
 #[path = "acp/sessions.rs"]
 mod lifecycle;
+#[cfg(unix)]
+#[path = "acp/plan.rs"]
+mod plan;
 #[path = "acp/prompt.rs"]
 mod prompt;
 #[path = "acp/questions.rs"]
@@ -149,21 +152,42 @@ enum Session {
 }
 
 impl Session {
-    fn open(generation: Arc<u64>, thread: &str) -> (Self, bool) {
+    fn open(
+        generation: Arc<u64>,
+        thread: &str,
+        out: &Output,
+        identified_plan: bool,
+    ) -> (Self, bool) {
         #[cfg(unix)]
-        let editor =
-            shellboy_cgi::editor_channel::SessionSocket::bind(thread, |request| async move {
-                match request["method"].as_str() {
-                    Some("ping") if request["params"] == json!({}) => json!({"ok":true}),
-                    _ => json!({"ok":false,"error":{"code":"invalid_request"}}),
+        let editor = {
+            let scoped = out.scoped(&generation);
+            let session = thread.to_owned();
+            shellboy_cgi::editor_channel::SessionSocket::bind(thread, move |mut request| {
+                let out = scoped.clone();
+                let session = session.clone();
+                async move {
+                    match request["method"].as_str() {
+                        Some("ping") if request["params"] == json!({}) => json!({"ok":true}),
+                        Some("plan") => {
+                            let Ok(entries) = serde_json::from_value(request["params"]["entries"].take()) else {
+                                return json!({"ok":false,"error":{"code":"invalid_request"}});
+                            };
+                            let update = plan::update(identified_plan, entries);
+                            match send(&out, json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session,"update":update}})).await {
+                                Ok(()) => json!({"ok":true}),
+                                Err(_) => json!({"ok":false,"error":{"code":"no_editor"}}),
+                            }
+                        }
+                        _ => json!({"ok":false,"error":{"code":"invalid_request"}}),
+                    }
                 }
-            })
-            .ok();
+            }).ok()
+        };
         #[cfg(unix)]
         let unavailable = editor.is_none();
         #[cfg(not(unix))]
         let unavailable = {
-            let _ = thread;
+            let _ = (thread, out, identified_plan);
             false
         };
         (
@@ -209,7 +233,13 @@ async fn send_frame(
         .map_err(|_| "ACP output closed".into())
 }
 
-type Client = (String, bool, bool, bool);
+struct Client {
+    label: String,
+    terminal: bool,
+    notices: bool,
+    form: bool,
+    identified_plan: bool,
+}
 
 // Core effects that change routing state return here before their ACP reply.
 enum Effect {
@@ -233,16 +263,17 @@ async fn initialize(args: &Args, p: &Value) -> Result<Client> {
         })?;
     let name = p["clientInfo"]["name"].as_str().unwrap_or("ACP editor");
     let label: String = name.chars().filter(|c| !c.is_control()).take(64).collect();
-    Ok((
-        if label.is_empty() {
+    Ok(Client {
+        label: if label.is_empty() {
             "ACP editor".into()
         } else {
             label
         },
-        p["clientCapabilities"]["_meta"]["terminal_output"] == true,
-        p["clientCapabilities"]["session"]["notices"].is_object(),
-        p["clientCapabilities"]["elicitation"]["form"].is_object(),
-    ))
+        terminal: p["clientCapabilities"]["_meta"]["terminal_output"] == true,
+        notices: p["clientCapabilities"]["session"]["notices"].is_object(),
+        form: p["clientCapabilities"]["elicitation"]["form"].is_object(),
+        identified_plan: p["clientCapabilities"]["plan"].is_object(),
+    })
 }
 
 async fn open(args: &Args, p: &Value) -> Result<String> {
@@ -288,7 +319,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                             }))
                         }
                         Effect::Open(id, generation, result) => (id, result.map(|thread| {
-                            let (session, unavailable) = Session::open(generation.clone(), &thread);
+                            let (session, unavailable) = Session::open(generation.clone(), &thread, &out, client.as_ref().expect("initialized").identified_plan);
                             if unavailable { editor_notice = Some((thread.clone(), out.scoped(&generation))); }
                             sessions.insert(thread.clone(), session);
                             json!({"sessionId":thread})
@@ -299,7 +330,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                                     match result {
                                         Ok(()) => {
                                             let generation = generation.clone();
-                                            let (session, unavailable) = Session::open(generation.clone(), &thread);
+                                            let (session, unavailable) = Session::open(generation.clone(), &thread, &out, client.as_ref().expect("initialized").identified_plan);
                                             if unavailable { editor_notice = Some((thread.clone(), out.scoped(&generation))); }
                                             sessions.insert(thread, session);
                                             Ok(json!({}))
@@ -326,7 +357,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                     send(&out, response(id, result)).await?;
                     if let Some((thread, scoped)) = editor_notice {
                         let title = "Shellboy editor channel unavailable for this session";
-                        let update = if client.as_ref().is_some_and(|ready| ready.2) {
+                        let update = if client.as_ref().is_some_and(|ready| ready.notices) {
                             json!({"sessionUpdate":"notice","severity":"warning","title":title})
                         } else {
                             json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":format!("[{title}.]")}})
@@ -440,7 +471,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                     let args = args.clone();
                     let p = p.clone();
                     let load = method == "session/load";
-                    let notices = client.as_ref().expect("initialized").2;
+                    let notices = client.as_ref().expect("initialized").notices;
                     effects.spawn(async move {
                         let result = tokio::select! {
                             _ = detached => Err("ACP session closed".into()),
@@ -503,8 +534,8 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                 })();
                 match start {
                     Ok((thread, g, scoped, text, detached, cancelled, prompt_id)) => {
-                        let (label, terminal, _, form) =
-                            client.as_ref().expect("initialized").clone();
+                        let client = client.as_ref().expect("initialized");
+                        let (label, terminal, form) = (client.label.clone(), client.terminal, client.form);
                         let args = args.clone();
                         let active_thread = thread.clone();
                         let forms = forms.clone();
