@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 use shellboy_cgi::team_directory::{
-    self as directory, Bounds, Edge, Member, Receiver, Result, SCHEMA, View, slug,
+    self as directory, Bounds, Edge, FILE_LIMIT, Member, Receiver, Result, SCHEMA, View, slug,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -22,6 +22,7 @@ struct User {
     id: String,
     user_name: String,
     display_name: String,
+    external_id: Option<String>,
     active: bool,
     #[serde(
         rename = "urn:shellboy:params:scim:schemas:extension:team:2.0:User",
@@ -35,8 +36,11 @@ struct Extension {
     description: String,
 }
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Group {
     id: String,
+    display_name: Option<String>,
+    external_id: Option<String>,
     members: Vec<GroupMember>,
 }
 #[derive(Deserialize)]
@@ -174,14 +178,96 @@ fn clean_text(value: &str, max: usize) -> bool {
     value.len() <= max && !value.chars().any(char::is_control)
 }
 
+pub(super) enum BuildError {
+    InvalidSource,
+    DuplicateSource,
+    Other(&'static str),
+}
+
+impl From<&'static str> for BuildError {
+    fn from(error: &'static str) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl From<BuildError> for &'static str {
+    fn from(error: BuildError) -> Self {
+        match error {
+            BuildError::InvalidSource => "invalid member source",
+            BuildError::DuplicateSource => "duplicate member source identity or name",
+            BuildError::Other(error) => error,
+        }
+    }
+}
+
+type Users<'a> = BTreeMap<&'a str, &'a User>;
+type Groups<'a> = BTreeMap<&'a str, BTreeSet<&'a str>>;
+
+impl Source {
+    fn validate(&self) -> std::result::Result<(Users<'_>, Groups<'_>), BuildError> {
+        use BuildError::{DuplicateSource, InvalidSource};
+        if self.schema != SCHEMA || self.users.len() > 256 || self.groups.len() > 256 {
+            return Err(InvalidSource);
+        }
+        let invalid_name = |name: &str| name.is_empty() || !clean_text(name, 128);
+        let invalid_external = |id: Option<&str>| id.is_some_and(|id| !clean_text(id, 256));
+        let mut users = BTreeMap::new();
+        let mut ids = BTreeMap::new();
+        for user in &self.users {
+            if !slug(&user.user_name)
+                || user.id.is_empty()
+                || !clean_text(&user.id, 256)
+                || invalid_name(&user.display_name)
+                || invalid_external(user.external_id.as_deref())
+                || !clean_text(&user.extension.description, 512)
+            {
+                return Err(InvalidSource);
+            }
+            if ids
+                .insert(user.id.as_str(), user.user_name.as_str())
+                .is_some()
+                || users.insert(user.user_name.as_str(), user).is_some()
+            {
+                return Err(DuplicateSource);
+            }
+        }
+        let mut groups = BTreeMap::new();
+        let mut group_names = BTreeSet::new();
+        for group in &self.groups {
+            if group.id.is_empty()
+                || !clean_text(&group.id, 256)
+                || group.members.len() > 256
+                || invalid_external(group.external_id.as_deref())
+                || group.display_name.as_deref().is_some_and(invalid_name)
+            {
+                return Err(InvalidSource);
+            }
+            let members = group
+                .members
+                .iter()
+                .map(|member| ids.get(member.value.as_str()).copied().ok_or(InvalidSource))
+                .collect::<std::result::Result<BTreeSet<_>, _>>()?;
+            if groups.insert(group.id.as_str(), members).is_some()
+                || group
+                    .display_name
+                    .as_ref()
+                    .is_some_and(|name| !group_names.insert(name.to_ascii_lowercase()))
+            {
+                return Err(DuplicateSource);
+            }
+        }
+        Ok((users, groups))
+    }
+}
+
 pub(super) fn desired(
     source: &Value,
     policy: &Policy,
     deny: &BTreeSet<String>,
     live: Option<&Path>,
-) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
+) -> std::result::Result<BTreeMap<PathBuf, Vec<u8>>, BuildError> {
     let mut source: Source =
-        serde_json::from_value(source.clone()).map_err(|_| "invalid member source")?;
+        serde_json::from_value(source.clone()).map_err(|_| BuildError::InvalidSource)?;
     for user in &mut source.users {
         user.active &= !deny.contains(&user.user_name);
     }
@@ -192,16 +278,12 @@ fn stage(
     source: &Source,
     policy: &Policy,
     live: Option<&Path>,
-) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
-    if source.schema != SCHEMA
-        || policy.schema != SCHEMA
-        || !slug(&policy.team)
-        || policy.revision == 0
-    {
-        return Err("unsupported directory schema or invalid team revision");
+) -> std::result::Result<BTreeMap<PathBuf, Vec<u8>>, BuildError> {
+    if policy.schema != SCHEMA || !slug(&policy.team) || policy.revision == 0 {
+        return Err("unsupported directory schema or invalid team revision".into());
     }
-    if source.users.len() > 256 || source.groups.len() > 256 || policy.tuples.len() > 4096 {
-        return Err("directory exceeds member, group, or tuple bounds");
+    if policy.tuples.len() > 4096 {
+        return Err("directory exceeds tuple bound".into());
     }
     let Relation {
         transport: Transport::RestrictedSsh,
@@ -213,54 +295,25 @@ fn stage(
         answer_bytes,
     };
     if !bounds.valid() {
-        return Err("invalid ask byte bounds");
+        return Err("invalid ask byte bounds".into());
     }
-    let mut users = BTreeMap::new();
-    let mut ids = BTreeMap::new();
-    for user in &source.users {
-        if !slug(&user.user_name)
-            || user.user_name.len() + policy.team.len() + 1 > 64
-            || user.id.is_empty()
-            || !clean_text(&user.id, 256)
-            || user.display_name.is_empty()
-            || !clean_text(&user.display_name, 128)
-            || !clean_text(&user.extension.description, 512)
-            || ids
-                .insert(user.id.as_str(), user.user_name.as_str())
-                .is_some()
-            || users.insert(user.user_name.as_str(), user).is_some()
-        {
-            return Err("invalid or duplicate directory user");
-        }
-    }
-    let mut groups = BTreeMap::new();
-    for group in &source.groups {
-        if group.id.is_empty() || !clean_text(&group.id, 256) || group.members.len() > 256 {
-            return Err("invalid group");
-        }
-        let members = group
-            .members
-            .iter()
-            .map(|member| {
-                ids.get(member.value.as_str())
-                    .copied()
-                    .ok_or("group member is not a user")
-            })
-            .collect::<Result<BTreeSet<_>>>()?;
-        if groups.insert(group.id.as_str(), members).is_some() {
-            return Err("duplicate group ID");
-        }
+    let (users, groups) = source.validate()?;
+    if users
+        .keys()
+        .any(|name| name.len() + policy.team.len() + 1 > 64)
+    {
+        return Err("qualified user name exceeds route label bound".into());
     }
     let mut edges = BTreeSet::new();
     for tuple in &policy.tuples {
         if tuple.relation != "ask" {
-            return Err("unsupported relation");
+            return Err("unsupported relation".into());
         }
         let to = expand(&tuple.to, &users, &groups)?;
         for from in expand(&tuple.from, &users, &groups)? {
             for &to in &to {
                 if from != to && edges.insert((from, to)) && edges.len() > 4096 {
-                    return Err("too many expanded edges");
+                    return Err("too many expanded edges".into());
                 }
             }
         }
@@ -283,7 +336,7 @@ fn stage(
             || !targets.insert(&owner.view)
             || !targets.insert(&owner.activity)
         {
-            return Err("invalid or shared owner binding");
+            return Err("invalid or shared owner binding".into());
         }
     }
     let mut bindings = BTreeMap::new();
@@ -299,7 +352,7 @@ fn stage(
             || !state_dirs.insert(&binding.state_dir)
             || bindings.insert((from, to), binding).is_some()
         {
-            return Err("invalid, shared, unapproved, or duplicate SSH binding");
+            return Err("invalid, shared, unapproved, or duplicate SSH binding".into());
         }
     }
     bindings.retain(|key, _| edges.contains(key));
@@ -403,7 +456,7 @@ fn stage(
             || !sockets.insert(&entry.socket)
             || mode.replace(kind).is_some_and(|previous| previous != kind)
         {
-            return Err("invalid, duplicate or mixed Studio assignment");
+            return Err("invalid, duplicate or mixed Studio assignment".into());
         }
         if users.get(member.as_str()).is_some_and(|user| user.active) {
             studio.push(json!({"identity":entry.identity,"backend":{"socket":entry.socket,"uid":entry.uid}}));
@@ -411,7 +464,7 @@ fn stage(
     }
     add(&mut files, "owners.json".into(), &studio)?;
     if files[Path::new("owners.json")].len() > 256 * 1024 {
-        return Err("Studio identity map exceeds 256 KiB");
+        return Err("Studio identity map exceeds 256 KiB".into());
     }
     Ok(files)
 }
@@ -435,7 +488,7 @@ fn add(
     let mut body =
         serde_json::to_vec_pretty(value).map_err(|_| "cannot encode directory artifact")?;
     body.push(b'\n');
-    if body.len() > 1024 * 1024 {
+    if body.len() > FILE_LIMIT {
         return Err("rendered directory view exceeds 1 MiB");
     }
     files.insert(path, body);

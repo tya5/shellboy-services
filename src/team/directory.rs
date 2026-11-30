@@ -7,14 +7,14 @@ use std::{
 
 pub type Result<T> = std::result::Result<T, &'static str>;
 pub const SCHEMA: u32 = 1;
-const LIMIT: u64 = 1024 * 1024;
+pub const FILE_LIMIT: usize = 1024 * 1024;
 
 pub fn read(path: &Path) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     File::open(path)
-        .and_then(|file| file.take(LIMIT + 1).read_to_end(&mut out))
+        .and_then(|file| file.take(FILE_LIMIT as u64 + 1).read_to_end(&mut out))
         .map_err(|_| "cannot read directory file")?;
-    if out.len() as u64 > LIMIT {
+    if out.len() > FILE_LIMIT {
         return Err("directory file exceeds 1 MiB");
     }
     Ok(out)

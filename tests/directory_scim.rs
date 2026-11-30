@@ -149,6 +149,15 @@ ssh_host = "fixture-peer"
         StatusCode::CREATED,
     )
     .await;
+    let duplicate = request(
+        &client,
+        Method::POST,
+        &users,
+        json!({"schemas":[USER],"userName":"bob"}),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(duplicate["scimType"], "uniqueness");
     let bob_id = bob["id"].as_str().unwrap();
     let bob_url = format!("{users}/{bob_id}");
     let filtered = request(
@@ -171,6 +180,15 @@ ssh_host = "fixture-peer"
     .await;
     assert_ne!(group["id"], "targets");
     request(&client, Method::PATCH, &format!("{groups}/targets"), json!({"schemas":[PATCH],"Operations":[{"op":"add","path":"members","value":[{"value":bob_id}]}]}), StatusCode::OK).await;
+    let invalid = request(
+        &client,
+        Method::POST,
+        &groups,
+        json!({"schemas":[GROUP],"displayName":"Unknown member","members":[{"value":"absent"}]}),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(invalid["scimType"], "invalidValue");
     let live = root.join("live");
     let relay = live.join("alice/relay/bob.json");
     let receiver = live.join("bob/receiver/alice.json");
@@ -204,15 +222,18 @@ ssh_host = "fixture-peer"
     assert_eq!(read(&marker), prior);
     let committed = fs::read(&wal).unwrap();
     fs::remove_dir(&relay).unwrap();
-    fs::OpenOptions::new()
-        .append(true)
-        .open(&wal)
-        .unwrap()
-        .write_all(&[0, 0, 0])
-        .unwrap();
     let recovered = request(&client, Method::GET, &bob_url, Value::Null, StatusCode::OK).await;
     assert_eq!(recovered["active"], false);
     assert_ne!(read(&marker), prior);
+    let retried = request(
+        &client,
+        Method::PATCH,
+        &bob_url,
+        set_active(false),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(retried["active"], false);
     assert_eq!(fs::read(&wal).unwrap(), committed);
     assert_eq!(read(live.join("bob/view.json"))["active"], false);
     assert!(

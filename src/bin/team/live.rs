@@ -1,10 +1,10 @@
-use super::render;
+use super::render::{self, BuildError};
 #[path = "wal.rs"]
 mod wal;
 use clap::Args;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use shellboy_cgi::team_directory::{Result, View, read, slug};
+use shellboy_cgi::team_directory::{FILE_LIMIT, Result, View, read, slug};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
@@ -105,11 +105,18 @@ impl Location {
             .as_ref()
             .filter(|last| last.state.revision > state.revision)
         {
-            apply(
+            let mut policy = render::parse_policy(&record.policy)?;
+            policy.revision = record.state.revision;
+            let after = render::desired(
+                &record.source,
+                &policy,
+                &record.state.deny,
+                Some(&self.output),
+            )?;
+            Publication::encode(record, log.last_offset)?.apply(
                 self,
-                record,
-                log.last_offset,
-                None,
+                &record.source,
+                &after,
                 &installed(&self.output)?,
             )?;
             state = record.state.clone();
@@ -128,7 +135,17 @@ impl Location {
 
 impl Locked<'_> {
     pub fn write(self, changed: Value, actor: &str, action: &str) -> Result<()> {
-        self.publish(changed, None, actor, action)
+        self.publish(changed, None, actor, action, false)
+            .map_err(Into::into)
+    }
+
+    pub fn write_scim(
+        self,
+        changed: Value,
+        actor: &str,
+        action: &str,
+    ) -> std::result::Result<(), BuildError> {
+        self.publish(changed, None, actor, action, true)
     }
 
     pub fn admin(self, member: &str, enabled: bool, actor: &str) -> Result<()> {
@@ -147,7 +164,9 @@ impl Locked<'_> {
             Some((member, enabled)),
             actor,
             if enabled { "enable" } else { "disable" },
+            false,
         )
+        .map_err(Into::into)
     }
 
     fn publish(
@@ -156,12 +175,22 @@ impl Locked<'_> {
         admin: Option<(&str, bool)>,
         actor: &str,
         action: &str,
-    ) -> Result<()> {
+        skip_unchanged: bool,
+    ) -> std::result::Result<(), BuildError> {
         if actor.is_empty() || actor.len() > 128 || actor.chars().any(char::is_control) {
-            return Err("invalid entitlement actor");
+            return Err("invalid entitlement actor".into());
         }
         let frozen =
             String::from_utf8(read(&self.location.policy)?).map_err(|_| "policy is not UTF-8")?;
+        if skip_unchanged
+            && self
+                .log
+                .last
+                .as_ref()
+                .is_some_and(|last| last.source == source && last.policy == frozen)
+        {
+            return Ok(());
+        }
         let mut policy = render::parse_policy(&frozen)?;
         let before = installed(&self.location.output)?;
         let old_deny = self.state.deny.clone();
@@ -206,60 +235,62 @@ impl Locked<'_> {
             after: summary(&after, &record.source, &record.state.deny)?,
             ..record
         };
-        if encode(&record.state)?.len() > 1024 * 1024 || encode(&record.source)?.len() > 1024 * 1024
-        {
-            return Err("directory source exceeds 1 MiB");
-        }
-        let offset = self.log.append(&record, &self.location.state)?;
-        apply(self.location, &record, offset, Some(after), &before)
+        let publication = Publication::encode(&record, self.log.next_offset()?)?;
+        self.log.append(&record, &self.location.state)?;
+        publication
+            .apply(self.location, &record.source, &after, &before)
+            .map_err(Into::into)
     }
 }
 
-fn apply(
-    location: &Location,
-    record: &Record,
-    offset: u64,
-    desired: Option<Files>,
-    before: &Files,
-) -> Result<()> {
-    let after = match desired {
-        Some(files) => files,
-        None => {
-            let mut policy = render::parse_policy(&record.policy)?;
-            policy.revision = record.state.revision;
-            render::desired(
-                &record.source,
-                &policy,
-                &record.state.deny,
-                Some(&location.output),
-            )?
+struct Publication {
+    members: Vec<u8>,
+    checkpoint: Vec<u8>,
+}
+
+impl Publication {
+    fn encode(record: &Record, offset: u64) -> Result<Self> {
+        Ok(Self {
+            members: encode(&record.source)?,
+            checkpoint: encode(&Checkpoint {
+                state: record.state.clone(),
+                offset,
+            })?,
+        })
+    }
+
+    fn apply(
+        self,
+        location: &Location,
+        source: &Value,
+        after: &Files,
+        before: &Files,
+    ) -> Result<()> {
+        let existing = read(&location.members)?;
+        if serde_json::from_slice::<Value>(&existing).ok().as_ref() != Some(source) {
+            replace(&location.members, &self.members, false)?;
+        } else {
+            // The previous rename may have succeeded before its parent sync failed.
+            sync_parent(&location.members)?;
         }
-    };
-    let members = encode(&record.source)?;
-    let existing = read(&location.members)?;
-    if serde_json::from_slice::<Value>(&existing).ok().as_ref() != Some(&record.source) {
-        replace(&location.members, &members, false)?;
+        for (path, body) in after.iter().filter(|(path, _)| !route(path)) {
+            publish_file(&location.output, path, body)?;
+        }
+        for (path, body) in after.iter().filter(|(path, _)| route(path)) {
+            publish_file(&location.output, path, body)?;
+        }
+        for removed in before.keys().filter(|path| !after.contains_key(*path)) {
+            let path = location.output.join(removed);
+            fs::remove_file(&path).map_err(|_| "cannot remove stale directory artifact")?;
+            sync_parent(&path)?;
+        }
+        // The applied revision must not move ahead of any live artifact.
+        replace(
+            &location.state.join("authority.json"),
+            &self.checkpoint,
+            false,
+        )
     }
-    for (path, body) in after.iter().filter(|(path, _)| !route(path)) {
-        publish_file(&location.output, path, body)?;
-    }
-    for (path, body) in after.iter().filter(|(path, _)| route(path)) {
-        publish_file(&location.output, path, body)?;
-    }
-    for removed in before.keys().filter(|path| !after.contains_key(*path)) {
-        let path = location.output.join(removed);
-        fs::remove_file(&path).map_err(|_| "cannot remove stale directory artifact")?;
-        sync_parent(&path)?;
-    }
-    // The applied revision must not move ahead of any live artifact.
-    replace(
-        &location.state.join("authority.json"),
-        &encode(&Checkpoint {
-            state: record.state.clone(),
-            offset,
-        })?,
-        false,
-    )
 }
 
 fn sync_parent(path: &Path) -> Result<()> {
@@ -275,6 +306,9 @@ fn sync_parent(path: &Path) -> Result<()> {
 fn encode(object: &impl Serialize) -> Result<Vec<u8>> {
     let mut bytes = serde_json::to_vec(object).map_err(|_| "cannot encode directory state")?;
     bytes.push(b'\n');
+    if bytes.len() > FILE_LIMIT {
+        return Err("directory state file exceeds 1 MiB");
+    }
     Ok(bytes)
 }
 

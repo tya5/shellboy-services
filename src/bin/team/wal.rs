@@ -61,30 +61,30 @@ impl Log {
             last = Some(record);
             last_offset = checkpoint.offset;
         }
-        let mut recovered = false;
-        loop {
-            let offset = file
-                .stream_position()
-                .map_err(|_| "cannot locate entitlement record")?;
-            if offset == len {
-                break;
-            }
-            // Do not use an unverified header to look for another frame.
-            let Some(record) = read_frame(&mut file, len - offset)? else {
+        let offset = file
+            .stream_position()
+            .map_err(|_| "cannot locate entitlement record")?;
+        if offset < len {
+            // Only one pending append is possible: every writer recovers it before writing.
+            if let Some(record) = read_frame(&mut file, len - offset)? {
+                if record.state.revision <= last.as_ref().map_or(0, |last| last.state.revision) {
+                    return Err("entitlement revisions are not strictly increasing");
+                }
+                let end = file
+                    .stream_position()
+                    .map_err(|_| "cannot locate entitlement record")?;
+                if end < len {
+                    truncate(&mut file, end)?;
+                }
+                // A complete pending frame can remain after an unsuccessful fsync.
+                file.sync_all().map_err(|_| "cannot sync entitlement log")?;
+                sync_parent(&path)?;
+                last_offset = offset;
+                last = Some(record);
+            } else {
+                // An invalid header cannot locate another frame.
                 truncate(&mut file, offset)?;
-                break;
-            };
-            if record.state.revision <= last.as_ref().map_or(0, |last| last.state.revision) {
-                return Err("entitlement revisions are not strictly increasing");
             }
-            recovered = true;
-            last_offset = offset;
-            last = Some(record);
-        }
-        if recovered {
-            // A complete pending frame can remain after an unsuccessful fsync.
-            file.sync_all().map_err(|_| "cannot sync entitlement log")?;
-            sync_parent(&path)?;
         }
         Ok(Self {
             file,
@@ -93,11 +93,14 @@ impl Log {
         })
     }
 
-    pub fn append(&mut self, record: &Record, root: &Path) -> Result<u64> {
-        let offset = self
-            .file
+    pub fn next_offset(&mut self) -> Result<u64> {
+        self.file
             .stream_position()
-            .map_err(|_| "cannot locate entitlement record")?;
+            .map_err(|_| "cannot locate entitlement record")
+    }
+
+    pub fn append(&mut self, record: &Record, root: &Path) -> Result<u64> {
+        let offset = self.next_offset()?;
         let payload = serde_json::to_vec(record).map_err(|_| "cannot encode entitlement record")?;
         let len = u32::try_from(payload.len())
             .ok()

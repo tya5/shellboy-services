@@ -1,4 +1,4 @@
-use super::live::Location;
+use super::{live::Location, render::BuildError};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Method, Request, Response, body::Incoming, service::service_fn};
@@ -81,7 +81,7 @@ fn resource(kind: Kind, saved: &Value) -> Value {
     } else {
         json!([kind.schema()])
     };
-    record["meta"] = json!({"resourceType": if kind == Kind::User {"User"} else {"Group"}, "location": format!("{}/{}",kind.path(),saved["id"].as_str().unwrap_or_default())});
+    record["meta"] = json!({"resourceType": if kind == Kind::User {"User"} else {"Group"}, "location": resource_location(kind, saved)});
     record
 }
 
@@ -395,66 +395,23 @@ fn route(
         }
         _ => return Err(Error(405, "", "Unsupported resource method")),
     };
-    if kind == Kind::User {
-        let slug = next["userName"]
-            .as_str()
-            .filter(|name| shellboy_cgi::team_directory::slug(name))
-            .ok_or(INVALID)?;
-        if rows
-            .iter()
-            .enumerate()
-            .any(|(i, row)| Some(i) != index && row["userName"] == slug)
-        {
-            return Err(DUPLICATE);
-        }
-        if next["displayName"].is_null() {
-            next["displayName"] = json!(slug);
-        }
-    }
-    if !next["displayName"]
-        .as_str()
-        .is_some_and(|s| !s.is_empty() && s.len() <= 128 && !s.contains(char::is_control))
-    {
+    if kind == Kind::User && next["displayName"].is_null() {
+        next["displayName"] = next["userName"].clone();
+    } else if kind == Kind::Group && next["displayName"].is_null() {
         return Err(INVALID);
-    }
-    if next["externalId"]
-        .as_str()
-        .is_some_and(|s| s.len() > 256 || s.contains(char::is_control))
-    {
-        return Err(INVALID);
-    }
-    if kind == Kind::Group
-        && rows.iter().enumerate().any(|(i, row)| {
-            Some(i) != index
-                && row["displayName"].as_str().is_some_and(|s| {
-                    s.eq_ignore_ascii_case(next["displayName"].as_str().unwrap_or_default())
-                })
-        })
-    {
-        return Err(DUPLICATE);
     }
     if let Some(i) = index {
         rows[i] = next.clone();
     } else {
         rows.push(next.clone());
     }
-    if kind == Kind::Group
-        && next["members"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|member| {
-                !source["users"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|user| user["id"] == member["value"])
-            })
-    {
-        return Err(INVALID);
-    }
-    // Even an unchanged request reconciles a prior incomplete publication.
-    locked.write(source, actor, action).map_err(|_| FAILURE)?;
+    locked
+        .write_scim(source, actor, action)
+        .map_err(|error| match error {
+            BuildError::InvalidSource => INVALID,
+            BuildError::DuplicateSource => DUPLICATE,
+            BuildError::Other(_) => FAILURE,
+        })?;
     if method == Method::DELETE {
         return Ok(reply(204, Value::Null));
     }
