@@ -182,10 +182,13 @@ def hold(name, value):
         ready.write(json.dumps(value) + '\\n')
     with open(gates / (name + '.release'), 'rb') as release:
         release.read(1)
+    return True
 def log(op, data):
     with open({str(witnessed)!r}, 'a') as stream:
         stream.write(json.dumps([op, data]) + '\\n')
 if argv[2:4] == ['events', 'wait'] and '--output' not in argv and '--change-cursor' in argv:
+    if hold('watch-failure', True):
+        sys.exit(1)
     hold('watch-resumed', True)
     hold('watch-before-answer', True)
 if argv[2:4] == ['history', 'window']:
@@ -702,6 +705,24 @@ os.execv(core, [core, *argv])
         answer = cli('history', 'read', '--node', saved['reply']['node_id'], '--limit-bytes', '65536')
         assert answer['text'] == 'Already dispatched.', answer
         allow_question_finish.set()
+        form, ask = open_form(49)
+        watch_held, release_terminal_watch = arm('watch-before-answer')
+        cli('thread', 'set', '--thread', session, '--title', 'Hold question watch through Turn end')
+        assert watch_held.get(timeout=10)
+        allow_question_finish.set()
+        dismissal(form)
+        finish(49, 'end_turn')
+        os.write(release_terminal_watch, b'1')
+
+        form, ask = open_form(50)
+        failing_watch, release_failure = arm('watch-failure')
+        cli('thread', 'set', '--thread', session, '--title', 'Fail only the question watch')
+        assert failing_watch.get(timeout=10)
+        os.write(release_failure, b'1')
+        dismissal(form)
+        allow_question_finish.set()
+        finish(50, 'end_turn')
+
         acp.stdin.close()
         assert acp.wait(timeout=10) == 0
         targets = [json.loads(line) for line in interrupts.read_text().splitlines()]
@@ -713,7 +734,7 @@ os.execv(core, [core, *argv])
             (withdrawn, 'cancelled'), (raced, 'already_admitted')], withdrawals
         answers = [value for op, value in writes if op == 'answer']
         assert answers == [settled['message_id'], saved['message_id']], answers
-        print('ACP mock client: 1 passed (project list, bounded load, close, resume, live output, saved History, forms, held-display dismissal, stale discovery, blocked dismissal, queued withdrawal, admission-wins, later page, validation Cancel, dispatched Cancel)')
+        print('ACP mock client: 1 passed (project list, bounded load, close, resume, live output, saved History, forms, held-display dismissal, stale discovery, blocked dismissal, queued withdrawal, admission-wins, later page, validation Cancel, dispatched Cancel, terminal dismissal, local watch failure)')
     finally:
         resume_output.set()
         allow_answer.set()

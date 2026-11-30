@@ -83,6 +83,12 @@ If a reply was already dispatched before Stop, Core may still save it.
 停止は対象の Turn だけを中断し、フォームの終了を待ちません。停止前に送信済みの
 回答は Core に保存されることがあります。
 
+| Event / 操作 | Question stage / 質問処理 |
+| --- | --- |
+| Turn ends / Turn が終了 | Retires the form and queues any dismissal before the prompt returns. / フォームを終了し、必要な終了通知を送信キューに入れてから依頼の結果を返します。 |
+| Question read fails / 質問の読み取りが失敗 | Closes the form without affecting the Turn; a new hint can resume question handling. / Turn に影響を与えずフォームを終了し、新しい変更通知があれば質問処理を再開します。 |
+| Question watch fails / 質問の監視が失敗 | Closes question handling for this prompt without retrying; display and Turn completion continue. Questions are available again on the next prompt. / この依頼の質問処理を終了し、再試行しません。表示と Turn の完了処理は続行し、次の依頼では質問に回答できます。 |
+
 ## Bridge structure / ブリッジの構造
 
 The shared ACP dispatcher only reads, routes, and writes ACP messages; it never

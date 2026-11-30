@@ -140,6 +140,14 @@ impl Discovery {
         self.next = None;
     }
 
+    pub fn suspend(&mut self) {
+        self.generation += 1;
+        self.dirty = false;
+        self.rows.clear();
+        self.cursor = None;
+        self.next = None;
+    }
+
     pub fn step(&mut self) -> Option<(u64, Scan)> {
         if self.active {
             return None;
