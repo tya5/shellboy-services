@@ -368,7 +368,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                             initializing = false;
                             (id, result.map(|ready| {
                                 client = Some(ready);
-                                json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"list":{},"resume":{},"close":{}}},"authMethods":[],"agentInfo":{"name":"shellboy-acp","version":env!("CARGO_PKG_VERSION")}})
+                                json!({"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"embeddedContext":true},"loadSession":true,"sessionCapabilities":{"list":{},"resume":{},"close":{}}},"authMethods":[],"agentInfo":{"name":"shellboy-acp","version":env!("CARGO_PKG_VERSION")}})
                             }))
                         }
                         Effect::Open(id, generation, result) => (id, result.map(|thread| {
@@ -567,7 +567,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                     }
                     let g = **generation;
                     let scoped = out.scoped(generation);
-                    let text = prompt::text(p)?;
+                    let composed = prompt::compose(p)?;
                     let (detach, detached) = oneshot::channel();
                     let (cancel, cancelled) = oneshot::channel();
                     *prompt = Some(ActivePrompt {
@@ -579,14 +579,14 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                         thread,
                         g,
                         scoped,
-                        text,
+                        composed,
                         detached,
                         cancelled,
                         generation_counter,
                     ))
                 })();
                 match start {
-                    Ok((thread, g, scoped, text, detached, cancelled, prompt_id)) => {
+                    Ok((thread, g, scoped, composed, detached, cancelled, prompt_id)) => {
                         let client = client.as_ref().expect("initialized");
                         let (label, terminal, form) =
                             (client.label.clone(), client.terminal, client.form);
@@ -605,7 +605,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                                 prompt_id,
                                 cancelled,
                             );
-                            let _ = finished.send(actor.run(&label, &text).await);
+                            let _ = finished.send(actor.run(&label, composed).await);
                         });
                         effects.spawn(async move {
                             let result = tokio::select! {

@@ -10,21 +10,96 @@ use tokio::{
     task::JoinSet,
 };
 
-pub fn text(params: &Value) -> Result<String> {
-    let mut text = String::new();
+pub struct Prompt {
+    full: String,
+    references: Option<String>,
+}
+
+fn reference_path(uri: &str) -> String {
+    let path = url::Url::parse(uri).ok().and_then(|url| {
+        let mut path = url.to_file_path().ok()?.to_str()?.to_owned();
+        if let Some(query) = url.query() {
+            path.push('?');
+            path.push_str(query);
+        }
+        if let Some(fragment) = url.fragment() {
+            path.push('#');
+            path.push_str(fragment);
+        }
+        Some(path)
+    });
+    path.as_deref()
+        .unwrap_or(uri)
+        .replace('\r', "\\r")
+        .replace('\n', "\\n")
+}
+
+pub fn compose(params: &Value) -> Result<Prompt> {
+    use std::fmt::Write as _;
+    let mut full = String::new();
+    let mut references = String::new();
+    let mut embedded = false;
     for item in params["prompt"]
         .as_array()
-        .ok_or("Expected text prompt blocks")?
+        .ok_or("Expected prompt blocks")?
     {
-        if item["type"] != "text" {
-            return Err("Only text prompt blocks are supported".into());
+        match item["type"].as_str() {
+            Some("text") => {
+                let text = item["text"].as_str().ok_or("Invalid text block")?;
+                full.push_str(text);
+                references.push_str(text);
+            }
+            Some("resource_link") => {
+                let path = reference_path(string(item, "uri")?);
+                let line = format!("\n\nReferenced: {path}\n\n");
+                full.push_str(&line);
+                references.push_str(&line);
+            }
+            Some("resource") => {
+                let resource = &item["resource"];
+                let path = reference_path(string(resource, "uri")?);
+                let text = resource["text"]
+                    .as_str()
+                    .ok_or("Only text resources are supported")?;
+                // A selection can itself contain Markdown fences.
+                let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+                let fence = "`".repeat(3.max(longest + 1));
+                let newline = if text.ends_with('\n') { "" } else { "\n" };
+                write!(full, "\n\n{path}\n{fence}\n{text}{newline}{fence}\n\n")
+                    .expect("write to String");
+                write!(references, "\n\nReferenced: {path}\n\n").expect("write to String");
+                embedded = true;
+            }
+            _ => return Err("Unsupported ACP prompt block".into()),
         }
-        text.push_str(item["text"].as_str().ok_or("Invalid text block")?);
     }
-    if text.trim().is_empty() {
+    if full.trim().is_empty() {
         return Err("Prompt is empty".into());
     }
-    Ok(text)
+    Ok(Prompt {
+        full,
+        references: embedded.then_some(references),
+    })
+}
+
+impl Prompt {
+    async fn for_owner(self, args: &Args) -> Result<String> {
+        let Some(mut references) = self.references else {
+            return Ok(self.full);
+        };
+        let config = args.cli(&["config", "get"], None).await?;
+        let limit = config["loaded"]["values"]["limits"]["draft_bytes"]
+            .as_u64()
+            .ok_or("Missing Shellboy message byte limit")?;
+        if self.full.len() as u64 <= limit {
+            return Ok(self.full);
+        }
+        references.push_str("\n\nEmbedded context was replaced with references because it exceeded Shellboy's message limit.");
+        if references.len() as u64 > limit {
+            return Err("Prompt exceeds Shellboy's message limit even with references only".into());
+        }
+        Ok(references)
+    }
 }
 
 struct Display<'a> {
@@ -1197,7 +1272,8 @@ impl Actor {
         Ok(None)
     }
 
-    pub async fn run(mut self, label: &str, text: &str) -> Result<Value> {
+    pub async fn run(mut self, label: &str, prompt: Prompt) -> Result<Value> {
+        let text = prompt.for_owner(&self.args).await?;
         let mut state = State::new();
         let mut effects = JoinSet::new();
         let (display_progress, mut progress) = watch::channel(0);
@@ -1214,7 +1290,7 @@ impl Actor {
                 match cmd {
                     Cmd::Core(call) => {
                         if let Some(fact) =
-                            self.dispatch(&mut effects, &writes, call, label, text, &progress)?
+                            self.dispatch(&mut effects, &writes, call, label, &text, &progress)?
                         {
                             followup = Some(Input::Effect(fact));
                         }

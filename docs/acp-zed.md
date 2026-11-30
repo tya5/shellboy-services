@@ -59,6 +59,19 @@ explicitly rather than switching data directories. The bridge does not start
 or stop the owner. It does not add a command approval layer or expose editor
 terminals to the owner. It does not forward MCP servers or accept attachments.
 
+Text selections and `@file` context are part of the saved Thread message. A
+text resource includes its content and path (with its line range, when present);
+a file reference includes only the path for the Thread to read. If embedded
+content exceeds the owner's message limit, the bridge replaces embedded blocks
+with references and notes the substitution. Images, audio, and blob resources
+are not supported.
+
+選択したテキストや `@file` のコンテキストは Thread のメッセージに保存されます。
+テキストリソースには内容とパス（指定されていれば行範囲も）が含まれます。
+ファイル参照にはパスだけが含まれ、Thread が必要に応じて読み取ります。
+オーナーのメッセージ上限を超える場合は、埋め込み内容を参照に置き換え、
+その旨を記載します。画像、音声、バイナリリソースには対応していません。
+
 ACP session listing returns unarchived Threads whose saved working directory
 matches the project, including Threads created outside Zed. Reopening with
 `session/load` sends text excerpts from the latest 64 History rows (up to

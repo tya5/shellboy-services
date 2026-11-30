@@ -102,7 +102,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127
     threading.Thread(target=server.serve_forever, daemon=True).start()
     data = root / 'owner'
     config = root / 'config.toml'
-    config.write_text(f"default_connection='fixture'\ndefault_model='fixture'\n[connections.fixture]\nbase_url='http://127.0.0.1:{server.server_port}/v1'\n")
+    config.write_text(f"default_connection='fixture'\ndefault_model='fixture'\n[connections.fixture]\nbase_url='http://127.0.0.1:{server.server_port}/v1'\n[limits]\ndraft_bytes=4096\n")
     env = dict(PATH=os.defpath, HOME=tmp, NO_PROXY='127.0.0.1')
     base = [core, '--data-dir', str(data)]
     owner = subprocess.Popen(base + ['serve', '--config', str(config)], env=env, stdout=subprocess.PIPE)
@@ -323,6 +323,7 @@ os.execv(core, [core, *argv])
         init = rx()
         assert init['id'] == 1 and init['result']['protocolVersion'] == 1
         assert init['result']['agentCapabilities']['loadSession']
+        assert init['result']['agentCapabilities']['promptCapabilities']['embeddedContext'] is True
         tx('session/new', dict(cwd=tmp, mcpServers=[]), 9)
         created = rx()
         assert created['id'] == 9
@@ -389,7 +390,13 @@ os.execv(core, [core, *argv])
         assert 'error' in replies[30], replies[30]
         assert replies[31]['result'] == replies[32]['result'] == {}, replies
         session = existing
-        prompt(3, 'ACP text fixture')
+        selected = project / 'selected file.rs'
+        linked = project / 'linked.rs'
+        selection = dict(type='resource', resource=dict(uri=selected.as_uri() + '#L4-L6', text='fn selected() {}\n```'))
+        link = dict(type='resource_link', uri=linked.as_uri(), name=linked.name)
+        tx('session/prompt', dict(sessionId=session, prompt=[
+            dict(type='text', text='ACP text fixture'), selection, link,
+        ]), 3)
         text = ''
         while True:
             frame = rx()
@@ -403,6 +410,30 @@ os.execv(core, [core, *argv])
                 if text == 'ACP saved ':
                     allow_answer.set()
         assert text == 'ACP saved answer', text
+        def saved_input(marker):
+            cut = cli('history', 'window', '--thread', session, '--before', '32', '--after', '0')
+            matches = [row for row in cut['items'] if marker in (row['excerpt'] or '')]
+            assert len(matches) == 1, matches
+            return cli('history', 'read', '--node', matches[0]['node_id'], '--limit-bytes', '65536')['text']
+        saved = saved_input('ACP text fixture')
+        assert saved.startswith('ACP text fixture'), saved
+        assert f'{selected}#L4-L6\n````\nfn selected() {{}}\n```\n````' in saved, saved
+        assert saved.index(f'{selected}#L4-L6') < saved.index(f'Referenced: {linked}'), saved
+
+        large = dict(type='resource', resource=dict(uri=selected.as_uri() + '#L4-L6', text='é' * 2300))
+        tx('session/prompt', dict(sessionId=session, prompt=[
+            dict(type='text', text='ACP oversized context fixture'), large, link,
+        ]), 33)
+        while True:
+            frame = rx()
+            if frame.get('id') == 33:
+                assert frame['result']['stopReason'] == 'end_turn', frame
+                break
+        saved = saved_input('ACP oversized context fixture')
+        assert saved.startswith('ACP oversized context fixture'), saved
+        assert saved.index(f'Referenced: {selected}#L4-L6') < saved.index(f'Referenced: {linked}'), saved
+        assert 'message limit' in saved and 'é' not in saved, saved
+
         prompt(4, 'ACP run shell fixture')
         execution = None
         received = ''
@@ -898,7 +929,7 @@ os.execv(core, [core, *argv])
             (withdrawn, 'cancelled'), (raced, 'already_admitted')], withdrawals
         answers = [value for op, value in writes if op == 'answer']
         assert answers == [settled['message_id'], saved['message_id']], answers
-        print('ACP mock client: 1 passed (project list, bounded load, close, resume, live output, saved History, forms, held-display dismissal, stale discovery, blocked dismissal, queued withdrawal, admission-wins, later page, validation Cancel, dispatched Cancel, terminal dismissal, watch recovery with display held, offer-read recovery, pre-dispatch validation failure)')
+        print('ACP mock client: 1 passed (project list, bounded load, close, resume, live output, embedded context, saved History, forms, held-display dismissal, stale discovery, blocked dismissal, queued withdrawal, admission-wins, later page, validation Cancel, dispatched Cancel, terminal dismissal, watch recovery with display held, offer-read recovery, pre-dispatch validation failure)')
     finally:
         resume_output.set()
         allow_answer.set()
