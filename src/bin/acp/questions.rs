@@ -76,16 +76,52 @@ pub fn accepted(frame: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-pub async fn eligible(args: &Args, thread: &str, turn: &str, ask: &str) -> Result<bool> {
-    let item = args
-        .cli(&["message", "get", "--message", ask], None)
-        .await?;
-    Ok(item["message_id"] == ask
+pub fn eligible(item: &Value, thread: &str, turn: &str, ask: &str) -> bool {
+    item["message_id"] == ask
         && item["thread_id"] == thread
         && item["sender"]["turn_id"] == turn
         && item["to_human"] == true
         && item["expect_reply"] == true
-        && item["reply"]["state"] == "pending")
+        && item["reply"]["state"] == "pending"
+}
+
+pub enum Scan {
+    Page(Option<String>),
+    Check(String),
+    Body(String),
+    Confirm(String, String),
+}
+
+impl Scan {
+    pub async fn read(&self, args: &Args, thread: &str) -> Result<Value> {
+        match self {
+            Self::Page(cursor) => {
+                let mut query = vec![
+                    "message",
+                    "list",
+                    "--asked-by-thread",
+                    thread,
+                    "--to",
+                    "human",
+                    "--awaiting",
+                ];
+                if let Some(cursor) = cursor {
+                    query.extend(["--cursor", cursor]);
+                }
+                args.cli(&query, None).await
+            }
+            Self::Check(ask) | Self::Confirm(ask, _) => {
+                args.cli(&["message", "get", "--message", ask], None).await
+            }
+            Self::Body(ask) => {
+                args.cli(
+                    &["history", "read", "--node", ask, "--limit-bytes", "65536"],
+                    None,
+                )
+                .await
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -94,73 +130,81 @@ pub struct Discovery {
     rows: VecDeque<String>,
     cursor: Option<String>,
     dirty: bool,
+    generation: u64,
+    active: bool,
+    next: Option<Scan>,
 }
 
 impl Discovery {
     pub fn mark_dirty(&mut self) {
         self.dirty = true;
+        self.generation += 1;
+        // Recheck the front row; the unread page and opaque cursor still belong to this pass.
+        self.next = None;
     }
 
-    pub fn ready(&self) -> bool {
-        self.dirty || !self.rows.is_empty() || self.cursor.is_some()
+    pub fn step(&mut self) -> Option<(u64, Scan)> {
+        if self.active {
+            return None;
+        }
+        while self.rows.front().is_some_and(|id| self.seen.contains(id)) {
+            self.rows.pop_front();
+        }
+        let step = self
+            .next
+            .take()
+            .or_else(|| self.rows.front().cloned().map(Scan::Check))
+            .or_else(|| {
+                (self.dirty || self.cursor.is_some()).then(|| Scan::Page(self.cursor.clone()))
+            })?;
+        self.active = true;
+        Some((self.generation, step))
     }
 
-    pub async fn step(
+    pub fn complete(
         &mut self,
-        args: &Args,
+        generation: u64,
+        step: Scan,
+        result: Result<Value>,
         thread: &str,
         turn: &str,
     ) -> Result<Option<(String, String)>> {
-        if let Some(ask) = self.rows.front() {
-            let candidate = if !self.seen.contains(ask) && eligible(args, thread, turn, ask).await?
-            {
-                let body = args
-                    .cli(
-                        &["history", "read", "--node", ask, "--limit-bytes", "65536"],
-                        None,
-                    )
-                    .await?;
-                if body["next_cursor"].is_null() && eligible(args, thread, turn, ask).await? {
-                    Some(string(&body, "text")?.to_owned())
-                } else {
-                    self.seen.insert(ask.clone());
-                    None
+        self.active = false;
+        if generation != self.generation {
+            return Ok(None);
+        }
+        let item = result?;
+        match step {
+            Scan::Page(cursor) => {
+                if cursor.is_none() {
+                    self.dirty = false;
                 }
-            } else {
-                None
-            };
-            let ask = self.rows.pop_front().expect("candidate is at the front");
-            return Ok(candidate.map(|question| {
+                let next = item["next_cursor"].as_str().map(str::to_owned);
+                if next.is_some() && next == cursor {
+                    return Err("Pending-question cursor did not advance".into());
+                }
+                self.cursor = next;
+                for row in item["items"]
+                    .as_array()
+                    .ok_or("Missing pending questions")?
+                {
+                    self.rows.push_back(string(row, "message_id")?.into());
+                }
+            }
+            Scan::Check(ask) if eligible(&item, thread, turn, &ask) => {
+                self.next = Some(Scan::Body(ask))
+            }
+            Scan::Body(ask) if item["next_cursor"].is_null() => {
+                self.next = Some(Scan::Confirm(ask, string(&item, "text")?.into()))
+            }
+            Scan::Confirm(ask, text) if eligible(&item, thread, turn, &ask) => {
+                self.rows.pop_front();
                 self.seen.insert(ask.clone());
-                (ask, question)
-            }));
-        }
-        let mut query = vec![
-            "message",
-            "list",
-            "--asked-by-thread",
-            thread,
-            "--to",
-            "human",
-            "--awaiting",
-        ];
-        if let Some(cursor) = self.cursor.as_deref() {
-            query.extend(["--cursor", cursor]);
-        }
-        let page = args.cli(&query, None).await?;
-        if self.cursor.is_none() {
-            self.dirty = false;
-        }
-        let next = page["next_cursor"].as_str().map(str::to_owned);
-        if next.is_some() && next == self.cursor {
-            return Err("Pending-question cursor did not advance".into());
-        }
-        self.cursor = next;
-        for item in page["items"]
-            .as_array()
-            .ok_or("Missing pending questions")?
-        {
-            self.rows.push_back(string(item, "message_id")?.to_owned());
+                return Ok(Some((ask, text)));
+            }
+            Scan::Check(_) | Scan::Body(_) | Scan::Confirm(_, _) => {
+                self.rows.pop_front();
+            }
         }
         Ok(None)
     }
