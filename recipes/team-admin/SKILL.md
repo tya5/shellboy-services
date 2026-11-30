@@ -57,16 +57,67 @@ of scope; do not substitute a shared owner or mount a Core socket across users.
    Start with an absent socket; Studio sets mode `0660` and removes its own
    socket on clean shutdown. Omit `--listen`, `--no-auth`, and `--debug`.
    Require a socket owned by the person and the front group, mode `0660`, before assigning it.
-   The admin writes an admin-owned, read-only-to-front `owner_routes` entry
-   from the gateway's verified stable identity to that socket and its numeric
-   owner UID (`{"identity":"alice-example","backend":{"socket":"/run/team/alice/studio.sock","uid":1001}}`
-   for an illustrative UID; verify the actual UID). Do not use
-   browser-supplied names or Core sockets. The gateway has a separate
-   protected socket to the front and replaces the identity header after
-   authentication. The person sets their model connection privately in
-   their own environment. Unix sockets must be reachable in the same
-   filesystem/OS namespace; SSH-only VMs do not gain a Studio route via this
-   recipe. Do not publish a personal backend on TCP to bridge this gap.
+   The person sets their model connection privately. Unix sockets must be
+   reachable in the same filesystem/OS namespace. SSH-only VMs do not gain a
+   Studio route; do not make the personal backend listen on TCP.
+
+   Start the team front as a separate service UID with
+   `shellboy-studio --team-config /etc/studio/team.json`. For a trusted HTTPS
+   gateway, the admin writes this config (example UID; verify the actual UID):
+
+   ```json
+   {
+     "listen_socket": "/run/studio-front/gateway.sock",
+     "public_host": "studio.example.test",
+     "gateway_url": "https://gateway.example.test/",
+     "trusted_proxy": {"uid": 1201, "identity_header": "X-Team-Identity"},
+     "owner_routes": "/etc/studio/owners.json"
+   }
+   ```
+
+   The admin writes `owner_routes` as a JSON array, readable but not writable
+   by the front. Protect the containing directory and use atomic replacement
+   to update the file. Map verified stable principals to personal sockets and
+   the actual backend UID (not the gateway or front UID):
+
+   ```json
+   [
+     {"identity":"alice-example","backend":{"socket":"/run/team/alice/studio.sock","uid":1001}}
+   ]
+   ```
+
+   Use a separate gateway-facing parent directory owned by the front service
+   UID, with a dedicated gateway peer group and mode `2750` on Linux. Start
+   with an absent socket; the front creates it as `0660` and verifies the
+   gateway's peer UID. The gateway preserves the allowed Host, strips incoming
+   copies of the identity header, and sets its own verified identity on each
+   request and upgrade. Do not cache or rewrite owner responses. No front TCP
+   origin listener is needed. Verify that an unassigned principal sees Not
+   ready, and that a disconnected backend shows Unreachable without routing to
+   another owner.
+
+   Once Studio ships the branch-2 OIDC alternative, keep `listen_socket`,
+   `public_host`, and `owner_routes`, but **replace** `gateway_url` and
+   `trusted_proxy` with:
+
+   ```json
+   "oidc": {
+     "peer_uid": 1201,
+     "issuer": "https://identity.example.test",
+     "client_id": "studio",
+     "callback": "https://studio.example.test/_team/callback"
+   }
+   ```
+
+   `peer_uid` is still the HTTPS reverse proxy's UID, not a user's identity.
+   Register the exact HTTPS callback for authorization code with S256 PKCE.
+   For a confidential client, `client_secret_env` names an environment
+   variable set by the service manager; never put the secret in either file.
+   In `owner_routes`, replace the string identity with an object containing
+   the exact `issuer` and `subject`, not an email or forwarded identity
+   header. Exclude callback queries and authentication headers from proxy logs.
+   The hosted trial covers the trusted gateway configuration, not OIDC or
+   a deployed gateway.
 3. Install compatible, pinned `shellboy-team` and Core binaries. For each
    approved route, arrange a dedicated sender key and pin the receiver's SSH
    host key after verifying its fingerprint out of band. Keep keys outside

@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     env:
-      STUDIO_SHA: 6d625fa47273df96b811790d57e69f4eefbef61d
+      STUDIO_SHA: d87691755b0d612d052df3413471e0669d4541fd
     steps:
       - uses: actions/checkout@v4
         with:
@@ -30,7 +30,7 @@ jobs:
           node-version: '22'
           cache: npm
           cache-dependency-path: studio-source/web/package-lock.json
-      - name: Build the pinned Studio backend
+      - name: Build the pinned Studio front and backend
         working-directory: studio-source
         run: |
           set -euo pipefail
@@ -50,6 +50,9 @@ jobs:
           sudo useradd --create-home --shell /bin/bash --password '*' bob
           sudo groupadd team-front
           sudo useradd --no-create-home --gid team-front --shell /usr/sbin/nologin team-front
+          sudo groupadd team-gateway
+          sudo useradd --no-create-home --gid team-gateway --shell /usr/sbin/nologin team-gateway
+          sudo usermod -aG team-gateway team-front
           sudo install -d -m 0755 /run/sshd /opt/team-trial
           cd "$RUNNER_TEMP"
           archive=shellboy-v0.19.0-x86_64-unknown-linux-gnu.tar.gz
@@ -61,5 +64,5 @@ jobs:
           rustup default stable
           cargo build --locked --bin shellboy-team
           sudo install -m 0755 target/debug/shellboy-team /opt/team-trial/shellboy-team
-      - name: Witness Studio socket permissions and restricted SSH
+      - name: Witness Studio routing, socket permissions, and restricted SSH
         run: sudo python3 tests/team-trial.py

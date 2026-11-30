@@ -19,6 +19,8 @@ CORE = '/opt/team-trial/shellboy'
 TEAM = '/opt/team-trial/shellboy-team'
 STUDIO = '/opt/team-trial/shellboy-studio'
 FRONT = 'team-front'
+GATEWAY = 'team-gateway'
+IDENTITY_HEADER = 'X-Team-Identity'
 STUDIO_HOST = 'studio.example.test'
 LOOPBACK = '127.0.0.1'
 
@@ -226,16 +228,8 @@ def verify_studio_socket(path, owner, front, front_group, other_owner):
     assert (refused.returncode, refused.stdout.strip()) == (13, 'permission denied'), refused
 
 
-def start_studio_backend(root, owner, stack):
-    folder = root / f'studio-{owner.user}'
-    gid = grp.getgrnam(FRONT).gr_gid
-    folder.mkdir()
-    os.chown(folder, pwd.getpwnam(owner.user).pw_uid, gid)
-    folder.chmod(0o2750)
-    path = folder / 'studio.sock'
-    argv = [STUDIO, '--team-backend-socket', str(path), '--data-dir', str(owner.data),
-            '--config-dir', str(owner.home / 'studio-config'), '--allow-host', STUDIO_HOST]
-    proc = subprocess.Popen(['runuser', '-u', owner.user, '--', *argv], start_new_session=True,
+def start_studio(argv, user, stack):
+    proc = subprocess.Popen(['runuser', '-u', user, '--', *argv], start_new_session=True,
                             stdin=subprocess.DEVNULL)
 
     def stop():
@@ -249,6 +243,20 @@ def start_studio_backend(root, owner, stack):
 
     stack.callback(stop)
 
+    return proc, stop
+
+
+def start_studio_backend(root, owner, stack):
+    folder = root / f'studio-{owner.user}'
+    gid = grp.getgrnam(FRONT).gr_gid
+    folder.mkdir()
+    os.chown(folder, pwd.getpwnam(owner.user).pw_uid, gid)
+    folder.chmod(0o2750)
+    path = folder / 'studio.sock'
+    argv = [STUDIO, '--team-backend-socket', str(path), '--data-dir', str(owner.data),
+            '--config-dir', str(owner.home / 'studio-config'), '--allow-host', STUDIO_HOST]
+    proc, stop = start_studio(argv, owner.user, stack)
+
     def ready():
         assert proc.poll() is None, f'Studio backend for {owner.user} exited: {proc.returncode}'
         if not path.is_socket():
@@ -257,7 +265,79 @@ def start_studio_backend(root, owner, stack):
         return probe.returncode == 0 and probe.stdout.split()[:2] == ['HTTP/1.1', '204']
 
     until(ready)
-    return path
+    return path, stop
+
+
+def http(path, user, target, *, identity=None, body=None, ok=True):
+    argv = ['curl', '--silent', '--show-error', '--max-time', '4', '--noproxy', '*',
+            '--unix-socket', str(path), '--write-out', '\n%{http_code}']
+    if identity is not None:
+        argv += ['--header', f'{IDENTITY_HEADER}: {identity}']
+    if body is not None:
+        argv += ['--header', 'Content-Type: application/json',
+                 '--header', f'Origin: https://{STUDIO_HOST}', '--data', json.dumps(body)]
+    result = run(argv + [f'http://{STUDIO_HOST}{target}'], user=user, ok=ok)
+    if result.returncode:
+        return None
+    text, code = result.stdout.rsplit('\n', 1)
+    return int(code), text
+
+
+def verify_front(root, alice, bob, backends, stack):
+    folder = root / 'studio-front'
+    folder.mkdir()
+    gateway_gid = grp.getgrnam(GATEWAY).gr_gid
+    front = pwd.getpwnam(FRONT)
+    gateway = pwd.getpwnam(GATEWAY)
+    os.chown(folder, front.pw_uid, gateway_gid)
+    folder.chmod(0o2750)
+    path = folder / 'gateway.sock'
+    routes = root / 'owners.json'
+    config = root / 'team.json'
+    routes.write_text(json.dumps([
+        dict(identity=owner.user, backend=dict(socket=str(backends[owner.user][0]),
+             uid=pwd.getpwnam(owner.user).pw_uid)) for owner in (alice, bob)
+    ]))
+    config.write_text(json.dumps(dict(listen_socket=str(path), public_host=STUDIO_HOST,
+        gateway_url='https://gateway.example.test/', owner_routes=str(routes),
+        trusted_proxy=dict(uid=gateway.pw_uid, identity_header=IDENTITY_HEADER))))
+    for file in (routes, config):
+        file.chmod(0o644)  # root-owned synthetic config; the front cannot edit it
+    proc, _ = start_studio([STUDIO, '--team-config', str(config)], FRONT, stack)
+
+    def routed(identity, target='/', body=None, *, ok=True):
+        # The controlled stub supplies the principal; it never forwards caller headers.
+        return http(path, GATEWAY, target, identity=identity, body=body, ok=ok)
+
+    def ready():
+        assert proc.poll() is None, f'Studio front exited: {proc.returncode}'
+        return path.is_socket() and routed('alice', ok=False)
+
+    assert until(ready)[0] == 200
+    assert routed('bob')[0] == 200
+    info = path.lstat()
+    assert stat.S_IMODE(info.st_mode) == 0o660
+    assert (info.st_uid, info.st_gid) == (front.pw_uid, gateway_gid)
+
+    # Give the disposable backends distinct values for a real per-backend preference.
+    preference = '/guide-preference'
+    values = ((alice, False), (bob, True))
+    for owner, enabled in values:
+        assert http(backends[owner.user][0], FRONT, preference, body={'enabled': enabled})[0] == 204
+    for owner, enabled in values:
+        code, text = routed(owner.user, preference)
+        assert code == 200 and json.loads(text) == {'enabled': enabled}
+    code, body = routed('unassigned')
+    assert code == 503 and 'data-entry-state="not_ready"' in body
+    assert routed('alice', '/_team/backend-status')[0] == 404
+
+    bob_socket, stop_bob = backends['bob']
+    stop_bob()
+    assert not bob_socket.exists(), 'Bob Studio socket was not removed on shutdown'
+    code, body = routed('bob')
+    assert code == 502 and 'data-entry-state="unreachable"' in body
+    assert routed('alice')[0] == 200
+    print('Studio front: Alice and Bob reached their own backends; unknown is Not ready; Bob down is Unreachable', flush=True)
 
 
 def main():
@@ -269,10 +349,13 @@ def main():
         threading.Thread(target=model.serve_forever, daemon=True).start()
         stack.callback(model.shutdown)
         admin, alice, bob = [Owner(u, model.server_port, stack) for u in ('team-admin', 'alice', 'bob')]
+        backends = {}
         for owner, other in ((alice, bob), (bob, alice)):
-            path = start_studio_backend(root, owner, stack)
+            path, stop = start_studio_backend(root, owner, stack)
+            backends[owner.user] = path, stop
             verify_studio_socket(path, owner.user, FRONT, FRONT, other.user)
         print('Studio sockets: front group reaches both owners; different owners denied by the OS', flush=True)
+        verify_front(root, alice, bob, backends, stack)
         bob_ssh = Ingress(root, bob, 22231, stack)
         admin_ssh = Ingress(root, admin, 22232, stack)
         state = bob.home / 'handoffs'
