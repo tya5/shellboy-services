@@ -4,7 +4,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
-    io::{Read, Seek, Write},
+    io::{Read, Seek, SeekFrom, Write},
     path::Path,
 };
 
@@ -25,69 +25,78 @@ pub(super) struct Record {
     pub after: Value,
 }
 
+#[derive(Deserialize, Serialize)]
+pub(super) struct Checkpoint {
+    pub(super) state: State,
+    pub(super) offset: u64,
+}
+
 pub(super) struct Log {
     file: File,
     pub last: Option<Record>,
+    pub last_offset: u64,
 }
 
 impl Log {
-    pub fn open(root: &Path, applied: u64) -> Result<Self> {
+    pub fn open(root: &Path, applied: Option<&Checkpoint>) -> Result<Self> {
         let path = root.join("entitlements.wal");
         let mut file = private_open(&path, true)?;
-        let mut remaining = file
+        let len = file
             .metadata()
             .map_err(|_| "cannot inspect entitlement log")?
             .len();
-        let mut last = None::<Record>;
-        let mut found_applied = applied == 0;
-        while remaining != 0 {
+        let mut last = None;
+        let mut last_offset = 0;
+        if let Some(checkpoint) = applied {
+            file.seek(SeekFrom::Start(checkpoint.offset))
+                .map_err(|_| INCONSISTENT)?;
+            let record = read_frame(
+                &mut file,
+                len.checked_sub(checkpoint.offset).ok_or(INCONSISTENT)?,
+            )?
+            .ok_or(INCONSISTENT)?;
+            if record.state != checkpoint.state {
+                return Err(INCONSISTENT);
+            }
+            last = Some(record);
+            last_offset = checkpoint.offset;
+        }
+        let mut recovered = false;
+        loop {
             let offset = file
                 .stream_position()
                 .map_err(|_| "cannot locate entitlement record")?;
-            if remaining < HEADER {
-                truncate(&mut file, offset, found_applied)?;
+            if offset == len {
                 break;
             }
-            let mut bytes = [0; HEADER as usize];
-            file.read_exact(&mut bytes)
-                .map_err(|_| "cannot read entitlement header")?;
-            let len = u32::from_be_bytes(bytes[..4].try_into().expect("four length bytes"));
-            if len == 0 || len > MAX_RECORD {
-                return Err("invalid entitlement record length");
-            }
-            if remaining < HEADER + u64::from(len) {
-                truncate(&mut file, offset, found_applied)?;
+            let Some(record) = read_frame(&mut file, len - offset)? else {
+                truncate(&mut file, offset)?;
                 break;
-            }
-            let mut payload = vec![0; len as usize];
-            file.read_exact(&mut payload)
-                .map_err(|_| "cannot read entitlement record")?;
-            remaining -= HEADER + u64::from(len);
-            if Sha256::digest(&payload)[..] != bytes[4..] {
-                if remaining != 0 {
-                    return Err("entitlement log checksum error before tail");
-                }
-                truncate(&mut file, offset, found_applied)?;
-                break;
-            }
-            let record: Record =
-                serde_json::from_slice(&payload).map_err(|_| "invalid entitlement record")?;
+            };
             if record.state.revision <= last.as_ref().map_or(0, |last| last.state.revision) {
                 return Err("entitlement revisions are not strictly increasing");
             }
-            found_applied |= record.state.revision == applied;
+            recovered = true;
+            last_offset = offset;
             last = Some(record);
         }
-        if !found_applied {
-            return Err(INCONSISTENT);
+        if recovered {
+            // A complete pending frame can remain after an unsuccessful fsync.
+            file.sync_all().map_err(|_| "cannot sync entitlement log")?;
+            sync_parent(&path)?;
         }
-        // A complete frame may remain from an append whose fsync returned an error.
-        file.sync_all().map_err(|_| "cannot sync entitlement log")?;
-        sync_parent(&path)?;
-        Ok(Self { file, last })
+        Ok(Self {
+            file,
+            last,
+            last_offset,
+        })
     }
 
-    pub fn append(&mut self, record: &Record) -> Result<()> {
+    pub fn append(&mut self, record: &Record, root: &Path) -> Result<u64> {
+        let offset = self
+            .file
+            .stream_position()
+            .map_err(|_| "cannot locate entitlement record")?;
         let payload = serde_json::to_vec(record).map_err(|_| "cannot encode entitlement record")?;
         let len = u32::try_from(payload.len())
             .ok()
@@ -98,19 +107,113 @@ impl Log {
             .and_then(|()| self.file.write_all(&Sha256::digest(&payload)))
             .and_then(|()| self.file.write_all(&payload))
             .and_then(|()| self.file.sync_all())
-            .map_err(|_| "cannot append entitlement record")
+            .map_err(|_| "cannot append entitlement record")?;
+        if offset == 0 {
+            sync_parent(&root.join("entitlements.wal"))?;
+        }
+        Ok(offset)
     }
 }
 
-fn truncate(file: &mut File, offset: u64, found_applied: bool) -> Result<()> {
-    if !found_applied {
-        return Err(INCONSISTENT);
+fn read_frame(file: &mut File, remaining: u64) -> Result<Option<Record>> {
+    if remaining < HEADER {
+        return Ok(None);
     }
+    let mut bytes = [0; HEADER as usize];
+    file.read_exact(&mut bytes)
+        .map_err(|_| "cannot read entitlement header")?;
+    let len = u32::from_be_bytes(bytes[..4].try_into().expect("four length bytes"));
+    if len == 0 || len > MAX_RECORD {
+        return Err("invalid entitlement record length");
+    }
+    let frame = HEADER + u64::from(len);
+    if remaining < frame {
+        return Ok(None);
+    }
+    let mut payload = vec![0; len as usize];
+    file.read_exact(&mut payload)
+        .map_err(|_| "cannot read entitlement record")?;
+    if Sha256::digest(&payload)[..] != bytes[4..] {
+        return if remaining == frame {
+            Ok(None)
+        } else {
+            Err("entitlement log checksum error before tail")
+        };
+    }
+    serde_json::from_slice(&payload)
+        .map(Some)
+        .map_err(|_| "invalid entitlement record")
+}
+
+fn truncate(file: &mut File, offset: u64) -> Result<()> {
     file.set_len(offset)
-        .and_then(|()| file.seek(std::io::SeekFrom::Start(offset)))
+        .and_then(|()| file.seek(SeekFrom::Start(offset)))
         .map_err(|_| "cannot truncate incomplete entitlement tail")?;
     file.sync_all()
         .map_err(|_| "cannot sync entitlement truncation")?;
     eprintln!("Discarded an unacknowledged entitlement log tail at byte {offset}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn checkpoint_recovers_original_pending_transition_and_preserves_history() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let mut log = Log::open(root, None).unwrap();
+        let mut checkpoint = None;
+        for (revision, actor, before, after) in [
+            (1, "initial-admin", false, true),
+            (2, "scim-actor", true, false),
+        ] {
+            let record = Record {
+                state: State {
+                    revision,
+                    ..State::default()
+                },
+                source: json!({"active":after}),
+                policy: "frozen".into(),
+                actor: actor.into(),
+                change: "publish".into(),
+                time: 1,
+                before: json!({"active":before}),
+                after: json!({"active":after}),
+            };
+            let offset = log.append(&record, root).unwrap();
+            if revision == 1 {
+                checkpoint = Some(Checkpoint {
+                    state: record.state,
+                    offset,
+                });
+            }
+        }
+        let path = root.join("entitlements.wal");
+        let original = std::fs::read(&path).unwrap();
+        log.file.write_all(b"torn").unwrap();
+        drop(log);
+        let log = Log::open(root, checkpoint.as_ref()).unwrap();
+        let recovered = log.last.unwrap();
+        assert_eq!(recovered.actor, "scim-actor");
+        assert_eq!(recovered.before, json!({"active":true}));
+        assert_eq!(recovered.after, json!({"active":false}));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let checkpoint = Checkpoint {
+            state: recovered.state,
+            offset: log.last_offset,
+        };
+        let log = Log::open(root, Some(&checkpoint)).unwrap();
+        assert_eq!(log.last.unwrap().actor, "scim-actor");
+        drop(log.file);
+        // The applied checkpoint is enough to reopen even if an older frame
+        // cannot be decoded. Historical validation is not a live-lock read.
+        let mut file = private_open(&path, true).unwrap();
+        file.write_all(&[0; 4]).unwrap();
+        drop(file);
+        assert!(Log::open(root, None).is_err());
+        let log = Log::open(root, Some(&checkpoint)).unwrap();
+        assert_eq!(log.last.unwrap().actor, "scim-actor");
+    }
 }

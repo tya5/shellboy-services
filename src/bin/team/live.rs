@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     time::SystemTime,
 };
-use wal::{Log, Record};
+use wal::{Checkpoint, Log, Record};
 
 type Files = BTreeMap<PathBuf, Vec<u8>>;
 
@@ -28,7 +28,7 @@ pub struct Location {
     pub state: PathBuf,
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
 struct State {
     deny: BTreeSet<String>,
     revision: u64,
@@ -90,21 +90,28 @@ impl Location {
         let lock = private_open(&self.state.join("directory.lock"), false)?;
         lock.lock().map_err(|_| "cannot lock directory")?;
         let path = self.state.join("authority.json");
-        let mut state: State = if path
+        let checkpoint: Option<Checkpoint> = if path
             .try_exists()
             .map_err(|_| "cannot inspect directory authority")?
         {
-            serde_json::from_slice(&read(&path)?).map_err(|_| "invalid directory authority")?
+            Some(serde_json::from_slice(&read(&path)?).map_err(|_| "invalid directory authority")?)
         } else {
-            State::default()
+            None
         };
-        let log = Log::open(&self.state, state.revision)?;
+        let log = Log::open(&self.state, checkpoint.as_ref())?;
+        let mut state = checkpoint.map_or_else(State::default, |applied| applied.state);
         if let Some(record) = log
             .last
             .as_ref()
             .filter(|last| last.state.revision > state.revision)
         {
-            apply(self, record, None, &installed(&self.output)?)?;
+            apply(
+                self,
+                record,
+                log.last_offset,
+                None,
+                &installed(&self.output)?,
+            )?;
             state = record.state.clone();
         }
         let source =
@@ -203,14 +210,15 @@ impl Locked<'_> {
         {
             return Err("directory source exceeds 1 MiB");
         }
-        self.log.append(&record)?;
-        apply(self.location, &record, Some(after), &before)
+        let offset = self.log.append(&record, &self.location.state)?;
+        apply(self.location, &record, offset, Some(after), &before)
     }
 }
 
 fn apply(
     location: &Location,
     record: &Record,
+    offset: u64,
     desired: Option<Files>,
     before: &Files,
 ) -> Result<()> {
@@ -246,7 +254,10 @@ fn apply(
     // The applied revision must not move ahead of any live artifact.
     replace(
         &location.state.join("authority.json"),
-        &encode(&record.state)?,
+        &encode(&Checkpoint {
+            state: record.state.clone(),
+            offset,
+        })?,
         false,
     )
 }

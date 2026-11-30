@@ -212,7 +212,9 @@ atomically replaced individually and obsolete generated routes removed. The priv
 with the source and policy needed to recover it. The directory syncs this
 checksummed record before replacing live files; success means all replacements
 also completed. If I/O interrupts publication, the next directory operation
-finishes the same logged revision before doing new work. It discards and reports
+finishes the same logged revision before doing new work. The applied revision
+includes a checkpoint so this reads only the applied frame and pending tail; it
+retains the earlier audit history. It discards and reports
 an incomplete unacknowledged tail; it does not guess or rewrite an acknowledged
 transition. Keep ingress closed if revocation cannot be confirmed. Back up and
 protect the private state, which includes personal data.
@@ -228,7 +230,8 @@ SCIM の無効化または管理者による拒否で、Studio の割り当て�
 `entitlements.wal` には、操作主体と変更前後の状態、復旧に必要な入力とポリシーを
 記録します。チェックサム付きの記録を同期してから生成物を差し替え、すべて完了
 してから成功を返します。I/O エラーで中断した場合は、次の処理の前に同じ記録を
-使って復旧します。未確認の不完全な末尾は取り除いて報告し、完了した記録は変更
+使って復旧します。適用済みの位置を記録し、適用済みの行とその後の末尾だけを
+確認します。以前の監査履歴は保持します。未確認の不完全な末尾は取り除いて報告し、完了した記録は変更
 しません。アクセス停止を確認できない間は入口を閉じ、個人情報を含む非公開の
 状態ディレクトリは保護してバックアップしてください。
 
