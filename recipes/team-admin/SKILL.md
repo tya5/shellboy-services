@@ -147,3 +147,7 @@ Ask: **“When the member list changes, should Shellboy prepare an environment, 
 ## Before making changes
 
 Summarize the choices, defaults accepted or changed, who approved each security-sensitive item, and what is **[EXISTS]**, **[PROPOSED]**, or **[STANDARD]**. Stop for unanswered identity, network exposure, isolation, admin-power, secret, or audit questions. Start with the approved first slice from #2: two members on one host, a local SCIM-shaped input imported into the directory, individual token-link sign-in, and a visible peer relation. The transactional directory, live checks, renderer, and team discovery CLI remain **[PROPOSED]**; do not try to install or invoke them as if implemented. Rendered files are never the live authorization authority.
+
+For a standalone inbound route, keep one private `state_dir` per route. Managed
+routes omit `state_dir`; use the [transactional directory setup](../../docs/team-directory.md)
+and its dedicated submission lock directory instead.

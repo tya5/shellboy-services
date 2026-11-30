@@ -466,14 +466,14 @@ async fn transactional_directory_recovers_the_three_core_boundaries() {
     )
     .unwrap();
     let policy = root.join("policy.toml");
-    let publish = |edge: bool| {
+    let publish = |edge: bool, bound: usize| {
         let base = "schema = 1\nteam = 'fixture'\n";
         let tuples = if edge {
             "[[tuples]]\nfrom = 'group:crew'\nto = 'member:b'\nrelation = 'ask'\n"
         } else {
             ""
         };
-        fs::write(&policy, format!("{base}{tuples}[relations.ask]\ntransport = 'restricted-ssh'\nrequest_bytes = 128\nanswer_bytes = 64\n")).unwrap();
+        fs::write(&policy, format!("{base}{tuples}[relations.ask]\ntransport = 'restricted-ssh'\nrequest_bytes = 128\nanswer_bytes = {bound}\n")).unwrap();
         let out = Command::new(DIRECTORY)
             .args(["publish", "--socket"])
             .arg(&admin)
@@ -496,7 +496,7 @@ async fn transactional_directory_recovers_the_three_core_boundaries() {
             .output()
             .unwrap()
     };
-    let rev = publish(true)["revision"].clone();
+    let rev = publish(true, 8)["revision"].clone();
     assert_eq!(
         decoded(reach(&member)),
         json!({"revision":rev,"edges":[{"peer":"fixture/b","relation":"ask","recipient":"bridge-b"}]})
@@ -530,6 +530,7 @@ case " $* " in
     printf '%s\n' "$4" >> "$root/attempts"
     case "$mode" in
       absent) exit 1;;
+      held) printf ready > "$root/held"; read -r _ < "$root/resume"; exit 1;;
       admitted) "$core" "$@" >/dev/null; exit 1;;
     esac;;
   *' operation get '*)
@@ -544,7 +545,7 @@ exec "$core" "$@"
     .unwrap();
     fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).unwrap();
     let receiver = b.config("receiver.json",json!({"shellboy":shim,"thread":bt,
-        "route":"fixture/a","directory_socket":receiver_socket,"request_bytes":128,"answer_bytes":64}));
+        "route":"fixture/a","directory_socket":receiver_socket,"submission_lock_dir":root,"request_bytes":128,"answer_bytes":64}));
     let sender = a.config(
         "bridge-directory.json",
         json!({"recipient":"bridge-b",
@@ -574,8 +575,47 @@ exec "$core" "$@"
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
             .collect::<Vec<_>>()
     };
-    mode("absent");
-    check(a.relay("bridge", &sender));
+    let start_receive = |frame: Value| {
+        use std::io::Write;
+        let mut child = b
+            .command(TEAM)
+            .args(["receive-ask", &receiver])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&serde_json::to_vec(&frame).unwrap())
+            .unwrap();
+        child
+    };
+    let receive_direct = |frame| decoded(start_receive(frame).wait_with_output().unwrap());
+    assert!(
+        Command::new("mkfifo")
+            .arg(root.join("resume"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    mode("held");
+    let live = start_receive(json!({"kind":"ask","ask":key,"text":"first attempt"}));
+    until(|| {
+        fs::read_to_string(root.join("held"))
+            .ok()
+            .filter(|s| s == "ready")
+    });
+    publish(false, 8);
+    let overlapping = receive_direct(json!({"kind":"observe","ask":key}));
+    fs::write(root.join("resume"), "resume\n").unwrap();
+    assert_eq!(
+        decoded(live.wait_with_output().unwrap())["state"],
+        "pending"
+    );
+    assert_eq!(overlapping["state"], "pending");
+    publish(true, 64);
     let attempts = || {
         fs::read_to_string(root.join("attempts"))
             .unwrap()
@@ -609,30 +649,13 @@ exec "$core" "$@"
         id
     );
     let saved_unadmitted = "d914701a-da42-4230-a371-3e983d816479";
-    let receive_direct = |frame: Value| {
-        use std::io::Write;
-        let mut child = b
-            .command(TEAM)
-            .args(["receive-ask", &receiver])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(&serde_json::to_vec(&frame).unwrap())
-            .unwrap();
-        decoded(child.wait_with_output().unwrap())
-    };
     mode("absent");
     let resend = || json!({"kind":"ask","ask":saved_unadmitted,"text":"not admitted"});
     assert_eq!(receive_direct(resend())["state"], "pending");
     let before_revoke = attempts();
     assert_eq!(before_revoke[..2], [first[0].clone(), first[0].clone()]);
     assert!(before_revoke[2].contains(saved_unadmitted));
-    let rev = publish(false)["revision"].clone();
+    let rev = publish(false, 8)["revision"].clone();
     assert_eq!(decoded(reach(&member)), json!({"revision":rev,"edges":[]}));
 
     mode("normal");
@@ -670,6 +693,7 @@ exec "$core" "$@"
     assert_eq!(matching.len(), 1);
     assert_eq!(matching[0]["from"], "fixture/a");
     assert_eq!(matching[0]["to"], "fixture/b");
+    assert_eq!(matching[0]["bytes"], "remote_fixture_one".len());
     assert!(
         !rows
             .iter()

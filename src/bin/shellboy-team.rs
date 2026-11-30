@@ -1,7 +1,9 @@
 //! One invocation of a locally configured team route.
 #[path = "team/directory_wire.rs"]
 mod directory_wire;
-use directory_wire::{Admission, Check, Request as DirectoryRequest, Submission};
+use directory_wire::Request as DirectoryRequest;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use directory_wire::{Admission, Check, Submission};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -45,6 +47,8 @@ struct Config {
     recipient: Option<String>,
     state_dir: Option<PathBuf>,
     directory_socket: Option<PathBuf>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    submission_lock_dir: Option<PathBuf>,
     request_bytes: Option<usize>,
     answer_bytes: Option<usize>,
 }
@@ -140,12 +144,20 @@ fn encode(value: &Value) -> Result<Vec<u8>> {
 }
 
 async fn cli(c: &Config, args: &[&str], text: &str, op: Option<&str>) -> Result<Value> {
+    cli_exchange(core_command(c, args, op), text).await
+}
+
+fn core_command(c: &Config, args: &[&str], op: Option<&str>) -> Command {
     let mut cmd = Command::new(&c.shellboy);
     cmd.arg("--data-dir").arg(&c.data_dir);
     if let Some(op) = op {
         cmd.args(["--operation-id", op]);
     }
     cmd.args(args);
+    cmd
+}
+
+async fn cli_exchange(cmd: Command, text: &str) -> Result<Value> {
     let value = decode(&exchange(cmd, text.as_bytes(), 8 * FRAME).await?)?;
     if value["ok"] != true {
         return Err("local owner did not confirm operation");
@@ -293,13 +305,21 @@ async fn receive_ask(c: &Config, m: Value) -> Result<Value> {
         Some("observe") if fields(&m, &["kind", "ask"]) => false,
         _ => return Err("invalid bridge request"),
     };
-    if let Some(socket) = &c.directory_socket {
-        let text = if submitting {
-            Some(m["text"].as_str().ok_or("invalid bridge request")?)
-        } else {
-            None
-        };
-        return receive_directory_ask(c, socket, key, text).await;
+    if c.directory_socket.is_some() {
+        directory_wire::live_platform()?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let socket = c
+                .directory_socket
+                .as_deref()
+                .ok_or("directory_unavailable")?;
+            let text = if submitting {
+                Some(m["text"].as_str().ok_or("invalid bridge request")?)
+            } else {
+                None
+            };
+            return receive_directory_ask(c, socket, key, text).await;
+        }
     }
     let state = c
         .state_dir
@@ -398,12 +418,14 @@ async fn read_reply(c: &Config, id: &str, bound: usize) -> Result<Value> {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 enum Receipt {
     Admitted(String),
     Absent,
     Unknown,
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn receipt(c: &Config, operation: &str) -> Receipt {
     let mut cmd = Command::new(&c.shellboy);
     cmd.arg("--data-dir")
@@ -439,11 +461,13 @@ async fn receipt(c: &Config, operation: &str) -> Receipt {
     Receipt::Unknown
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn saved_reply(c: &Config, admission: Admission) -> Result<Value> {
     let message = exact(admission.message.as_deref()).ok_or("directory_unavailable")?;
     read_reply(c, message, Config::bound(Some(admission.answer_bytes))?).await
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn confirm(
     c: &Config,
     socket: &Path,
@@ -466,6 +490,45 @@ async fn confirm(
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn lock_submission(c: &Config, key: &str) -> Result<Option<fs::File>> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let path = c
+        .submission_lock_dir
+        .as_deref()
+        .filter(|path| path.is_absolute())
+        .ok_or("invalid_directory_input")?;
+    let meta = fs::symlink_metadata(path).map_err(|_| "directory_unavailable")?;
+    if !meta.is_dir()
+        || meta.mode() & 0o077 != 0
+        || meta.uid() != unsafe { libc::geteuid() }
+        || c.state_dir.is_some()
+    {
+        return Err("invalid_directory_input");
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path.join(key))
+        .map_err(|_| "directory_unavailable")?;
+    if !file
+        .metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.nlink() == 1)
+    {
+        return Err("directory_unavailable");
+    }
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(_)) => Err("directory_unavailable"),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn receive_directory_ask(
     c: &Config,
     socket: &Path,
@@ -473,6 +536,10 @@ async fn receive_directory_ask(
     text: Option<&str>,
 ) -> Result<Value> {
     let pending = || Ok(json!({"state":"pending"}));
+    // Keep this descriptor across receipt recovery, policy admission, and Core submission.
+    let Some(submission_lock) = lock_submission(c, key)? else {
+        return pending();
+    };
     let state = directory_wire::call(socket, DirectoryRequest::Lookup { key: key.into() }).await?;
     let saved_operation = match state {
         Check::Confirmed { admission } => return saved_reply(c, admission).await,
@@ -484,7 +551,6 @@ async fn receive_directory_ask(
             Receipt::Absent => Some(admission.operation),
         },
         Check::Absent => None,
-        Check::Pending => return pending(),
     };
     let submission =
         if let Some(text) = text {
@@ -513,11 +579,11 @@ async fn receive_directory_ask(
     .await?;
     match checked {
         Check::Absent => Ok(json!({"state":"absent"})),
-        Check::Pending => pending(),
         Check::Confirmed { admission } => saved_reply(c, admission).await,
         Check::Prepared { admission } => {
             let text = text.ok_or("directory_unavailable")?;
-            let result = cli(
+            use std::os::fd::AsRawFd;
+            let mut cmd = core_command(
                 c,
                 &[
                     "message",
@@ -528,10 +594,19 @@ async fn receive_directory_ask(
                     c.route()?,
                     "--text-stdin",
                 ],
-                text,
                 Some(&admission.operation),
-            )
-            .await;
+            );
+            let lock_fd = submission_lock.as_raw_fd();
+            // If the receiver dies first, its still-running Core CLI owns the same lock.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::fcntl(lock_fd, libc::F_SETFD, 0) == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let result = cli_exchange(cmd, text).await;
             if result.is_err() {
                 return pending();
             }
@@ -620,7 +695,8 @@ CONFIG is a JSON file. All modes require absolute shellboy and data_dir paths.
   receive-health CONFIG   Receiver: admin thread and sender route label.
   bridge CONFIG           Sender: bridge-* recipient, transport argv, and byte bounds.
   receive-ask CONFIG      Receiver: destination thread, sender route label,
-                          directory_socket (or standalone state_dir), and byte bounds.
+                          directory_socket with submission_lock_dir (or standalone state_dir),
+                          and byte bounds.
   reach --socket PATH [--incoming]  Live directory discovery (JSON).
 
 Byte bounds are request_bytes and answer_bytes (1 through 8192).

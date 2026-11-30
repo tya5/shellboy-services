@@ -30,6 +30,18 @@ return `unsupported_platform`.
 | `shellboy-directory activity-export --socket ADMIN` | Emits committed metadata rows as JSONL, with no request or answer text. / 確定済みのメタデータを JSONL で出力し、依頼・回答本文は出力しません。 |
 | `shellboy-directory render --members FILE --policy FILE --output DIR` | Offline inspection only; no live reads, writes, or gate configuration. / オフライン確認専用で、稼働中の状態や許可判定には使いません。 |
 
+A managed request transitions as follows. The directory row stores the operation
+and authorized metadata; the receiver's OS lock is the only live submission
+owner. / ディレクトリは操作 ID と許可されたメタデータを保存し、実行中の送信は
+受信側の OS ロックだけが所有します。
+
+| State / 状態 | Transition / 遷移 |
+|---|---|
+| Prepared / 準備済み | The directory saved one operation ID and the authorized bounds. / ディレクトリが操作 ID と上限を保存済み。 |
+| Submitting / 送信中 | The owner holds the request-key lock across the Core call. A second receiver returns pending without reading a receipt or rechecking policy. / Core 呼び出し中は操作ごとのロックを保持し、別の受信処理は照会せず保留を返します。 |
+| Admitted / 受理済み | Exact Core receipt; commit admission and activity before replying. Recovery keeps the saved bounds. / Core の正確な記録から受理と活動を一緒に確定し、元の上限を維持します。 |
+| Refused / 拒否 | With the lock held and exact absence established, current policy may refuse. If it allows the new submission, replace the prepared metadata but keep the operation ID. / ロックを取得し未受理と確定した依頼は現在の許可で判定します。許可された場合は ID を維持し上限などを更新します。 |
+
 The pinned receiver config and its restricted-SSH binding determine the route;
 the Unix listener selects that binding and validates the connecting process UID
 using Linux `SO_PEERCRED` or macOS `getpeereid`. A request cannot supply a
@@ -102,7 +114,12 @@ answer_bytes = 1024
 In the pinned receiver config, set `directory_socket` to the directional
 socket, `route` to the fixed sender label, and `thread` to the recipient's
 exact Thread ID. Keep `shellboy`, `data_dir`, `request_bytes` and `answer_bytes`
-as in the [bridge guide](team-bridge.md); omit `state_dir`. Keep the existing
+as in the [bridge guide](team-bridge.md); omit `state_dir`. Set
+`submission_lock_dir` to one fixed absolute, receiver-owned `0700` directory
+per directional binding. All invocations of that binding must use the same
+lock directory. The lock files do not hold request data; do not remove them
+while any receiver for that binding can run, since that would create two lock
+identities. Keep the existing
 sender transport argv and forced receiver binding. A separate standalone route
 without `directory_socket` is unchanged; it is not a fallback. Stop the service
 before removing its socket files; after an unclean stop, verify the old process
@@ -111,6 +128,8 @@ is gone before removing stale socket files for restart. Do not remove the DB.
 固定の受信設定では `directory_socket` に方向別ソケット、`route` に固定の送信元ラベル、
 `thread` に受信先の正確な Thread ID を指定します。`shellboy`、`data_dir`、
 `request_bytes`、`answer_bytes` は既存の設定と同じで、`state_dir` は省きます。
+`submission_lock_dir` は方向別に固定した受信者所有の `0700` ディレクトリを絶対パスで
+指定します。その経路の受信処理が動き得る間はロックファイルを削除しません。
 送信側のコマンドと受信側の強制コマンドは変更しません。`directory_socket` のない
 独立経路は従来どおりで、代替経路にはなりません。ソケットを削除する前にサービスを停止し、
 異常終了後は古いプロセスがいないことを確認してから再起動用にソケットを削除します。

@@ -42,6 +42,7 @@ pub(super) struct Submission {
     pub answer_limit: usize,
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Deserialize, Serialize)]
 pub(super) struct Admission {
     pub operation: String,
@@ -49,11 +50,11 @@ pub(super) struct Admission {
     pub message: Option<String>,
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub(super) enum Check {
     Absent,
-    Pending,
     Prepared { admission: Admission },
     Confirmed { admission: Admission },
 }

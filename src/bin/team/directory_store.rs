@@ -201,7 +201,7 @@ impl Store {
         let operation = match previous {
             Check::Prepared { admission } => {
                 if submission.saved_operation.as_deref() != Some(&admission.operation) {
-                    return Ok(Check::Pending);
+                    return Err(INVALID);
                 }
                 if admission.operation.split_once(':').map(|(epoch, _)| epoch)
                     != Some(&submission.epoch)
@@ -218,10 +218,16 @@ impl Store {
         };
         sql(self.db.execute(
             "INSERT INTO admission VALUES(?1,?2,?3,?4,?5,?6,NULL)
-            ON CONFLICT(src,dst,request) DO NOTHING",
+            ON CONFLICT(src,dst,request) DO UPDATE SET bytes=excluded.bytes,answer=excluded.answer",
             params![from, to, key, operation, bytes as i64, answer as i64],
         ))?;
-        self.lookup(from, to, key)
+        Ok(Check::Prepared {
+            admission: Admission {
+                operation,
+                answer_bytes: answer,
+                message: None,
+            },
+        })
     }
 
     fn confirm(

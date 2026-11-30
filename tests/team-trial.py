@@ -407,7 +407,10 @@ def main():
         receiver_sock, publish, activity = directory_trial(root, alice, bob, stack)
         publish(True)
         limits = dict(request_bytes=128, answer_bytes=128)
-        receive = bob.config('receive', thread=bob.thread, route='trial/alice', directory_socket=str(receiver_sock), **limits)
+        locks = bob.home / 'directory-locks'
+        run(['mkdir', '-m', '0700', str(locks)], user=bob.user)
+        receive = bob.config('receive', thread=bob.thread, route='trial/alice',
+                             directory_socket=str(receiver_sock), submission_lock_dir=str(locks), **limits)
         transport = bob_ssh.route(alice, 'receive-ask', receive)
         bridge = alice.config('bridge', recipient='bridge-bob', transport=transport, **limits)
         collect = admin.config('collector', thread=admin.thread, route='bob')
