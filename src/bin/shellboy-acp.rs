@@ -22,7 +22,7 @@ use tokio::{
 };
 
 const FRAME: usize = 1024 * 1024;
-const IPC: u64 = 61;
+const IPC: u64 = 71;
 type Result<T> = std::result::Result<T, String>;
 struct Outbound {
     generation: Option<Weak<u64>>,
@@ -99,7 +99,7 @@ impl Args {
         let value: Value =
             serde_json::from_slice(&bytes).map_err(|_| "Invalid Shellboy CLI response")?;
         if value["protocol_version"] != IPC {
-            return Err("Expected Shellboy IPC 61 (Core v0.19.0)".into());
+            return Err(format!("Expected Shellboy IPC {IPC} (Core v0.20.0)"));
         }
         if !status.success() && value["ok"] == true {
             return Err("Shellboy CLI exited unsuccessfully after reporting success".into());

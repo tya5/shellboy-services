@@ -26,6 +26,22 @@ jobs:
       - name: Run locked tests
         if: ${{ !cancelled() }}
         run: cargo +"$RUST_TOOLCHAIN" test --locked
+      - name: Run scripted ACP suite against released Core v0.20.0
+        if: runner.os == 'Linux'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          core_dir=$(mktemp -d)
+          trap 'rm -rf "$core_dir"' EXIT
+          archive=shellboy-v0.20.0-x86_64-unknown-linux-gnu.tar.gz
+          gh release download v0.20.0 -R tya5/shellboy -p "$archive" -p SHA256SUMS -D "$core_dir"
+          (
+            cd "$core_dir"
+            awk -v name="$archive" '$2 == name {print; n++} END {if (n != 1) exit 1}' SHA256SUMS | sha256sum --strict -c -
+            tar -xzf "$archive"
+          )
+          cargo +"$RUST_TOOLCHAIN" build --locked --bin shellboy-acp
+          python3 -B tests/acp-client.py "$core_dir/${archive%.tar.gz}/shellboy" target/debug/shellboy-acp
       - name: Check POSIX recipes
         if: runner.os != 'Windows' # Requires POSIX shell and executable permissions.
         run: |
