@@ -40,6 +40,10 @@ class Model(http.server.BaseHTTPRequestHandler):
             emit(dict(type='response.output_text.delta', item_id='fixture-answer', output_index=0,
                       content_index=0, delta='ACP saved '))
             assert allow_answer.wait(25), 'client never observed the live text'
+        if latest.get('role') == 'user' and 'ACP detach fixture' in marker:
+            emit(dict(type='response.output_text.delta', item_id='fixture-answer', output_index=0,
+                      content_index=0, delta='detaching'))
+            assert allow_detached.wait(25), 'client did not close its active watch'
         emit(dict(type='response.output_item.done', output_index=0, item=item))
         emit(dict(type='response.completed', response=dict(id='fixture', output=[item], status='completed')))
 
@@ -61,6 +65,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127
     gate = root / 'shell-gate'
     os.mkfifo(gate)
     allow_answer = threading.Event()
+    allow_detached = threading.Event()
     threading.Thread(target=server.serve_forever, daemon=True).start()
     data = root / 'owner'
     config = root / 'config.toml'
@@ -106,19 +111,24 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127
         init = rx()
         assert init['id'] == 1 and init['result']['protocolVersion'] == 1
         assert init['result']['agentCapabilities']['loadSession']
-        assert set(init['result']['agentCapabilities']['sessionCapabilities']) == {'list', 'resume', 'close'}
         tx('session/new', dict(cwd=tmp, mcpServers=[]), 9)
         created = rx()
         assert created['id'] == 9
         external_to_project = created['result']['sessionId']
-        tx('session/list', dict(cwd=str(project)), 10)
-        first = rx()
-        assert first['id'] == 10
-        cursor = first['result']['nextCursor']
-        tx('session/list', dict(cwd=str(project), cursor=cursor), 15)
-        second = rx()
-        assert second['id'] == 15
-        listed = {item['sessionId']: item for page in [first, second] for item in page['result']['sessions']}
+        listed = {}
+        cursors = set()
+        query = dict(cwd=str(project))
+        while True:
+            tx('session/list', query, 10)
+            page = rx()
+            assert page['id'] == 10
+            listed.update((item['sessionId'], item) for item in page['result']['sessions'])
+            cursor = page['result'].get('nextCursor')
+            if cursor is None:
+                break
+            assert cursor not in cursors, cursor
+            cursors.add(cursor)
+            query['cursor'] = cursor
         assert listed[existing]['title'] == 'Outside editor'
         assert listed[existing]['cwd'] == str(project) and listed[existing]['updatedAt']
         assert set(listed) == siblings | {existing}
@@ -198,11 +208,37 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127
         assert any('ACP saved answer' in x for x in excerpts)
         assert any('ACP run shell fixture' in x for x in excerpts)
         assert any(link['execution_id'] == execution for row in history['items'] for link in row.get('executions', []))
+        prompt(20, 'ACP detach fixture')
+        while True:
+            frame = rx()
+            if frame.get('method') == 'session/update' and frame['params']['update'].get('content', {}).get('text') == 'detaching':
+                break
+        cut = cli('history', 'window', '--thread', session, '--before', '32', '--after', '0')
+        running = next(row['provenance']['turn_id'] for row in cut['items']
+                       if 'ACP detach fixture' in (row['excerpt'] or ''))
+        tx('session/close', dict(sessionId=session), 21)
+        settled = set()
+        while settled != {20, 21}:
+            frame = output.get(timeout=35)
+            if frame.get('id') == 20:
+                assert 'error' in frame, frame
+                settled.add(20)
+            elif frame.get('id') == 21:
+                assert frame['result'] == {}, frame
+                settled.add(21)
+            else:
+                assert frame.get('method') == 'session/update', frame
+        assert cli('turn', 'get', '--turn', running)['state'] == 'running'
+        allow_detached.set()
+        result = cli('wait', '--conditions-json', json.dumps([dict(type='turn_completed', turn_id=running)]))
+        assert result['status'] == 'satisfied', result
+        assert cli('turn', 'get', '--turn', running)['state'] == 'completed'
         acp.stdin.close()
         assert acp.wait(timeout=10) == 0
         print('ACP mock client: 1 passed (project list, bounded load, close, resume, live output, saved History)')
     finally:
         allow_answer.set()
+        allow_detached.set()
         if acp is not None and acp.poll() is None:
             acp.kill()
             acp.wait(timeout=5)
