@@ -1,3 +1,4 @@
+use super::directory_wire::ExecEndpoint;
 use super::{INPUT_LIMIT, directory_wire::Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -63,6 +64,8 @@ struct Policy {
     relations: Registry,
     #[serde(default)]
     studio_owners: Vec<Assignment>,
+    #[serde(default)]
+    bindings: Vec<Binding>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -82,6 +85,18 @@ struct Relation {
 enum Transport {
     RestrictedSsh,
 }
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "transport", rename_all = "kebab-case", deny_unknown_fields)]
+pub(crate) enum Binding {
+    Exec {
+        from: String,
+        to: String,
+        runtime: PathBuf,
+        sender: ExecEndpoint,
+        receiver: ExecEndpoint,
+    },
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Tuple {
@@ -250,6 +265,8 @@ pub(super) struct Directory {
     pub request_bytes: usize,
     pub answer_bytes: usize,
     pub studio_owners: Vec<Assignment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bindings: Vec<Binding>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -271,6 +288,26 @@ pub(super) fn audit_source(source: &serde_json::Value) -> Result<serde_json::Val
 pub(super) fn audit_policy(policy: &str) -> Result<serde_json::Value> {
     let policy: Policy = toml::from_str(policy).map_err(|_| "invalid_directory_input")?;
     serde_json::to_value(policy).map_err(|_| "invalid_directory_input")
+}
+
+fn exec_path(path: &std::path::Path) -> bool {
+    path.is_absolute()
+        && path
+            .to_str()
+            .is_some_and(|s| s != "/" && clean_text(s, 4096))
+        && !path
+            .components()
+            .any(|p| matches!(p, std::path::Component::ParentDir))
+}
+
+fn exec_endpoint(endpoint: &ExecEndpoint) -> bool {
+    endpoint.container.len() == 64
+        && endpoint
+            .container
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && exec_path(&endpoint.binary)
+        && exec_path(&endpoint.config)
 }
 
 pub(super) fn validate(members: &str, policy: &str) -> Result<Directory> {
@@ -314,6 +351,28 @@ pub(super) fn validate(members: &str, policy: &str) -> Result<Directory> {
             }
         }
     }
+    let mut bound = BTreeSet::new();
+    if policy.bindings.len() > 256
+        || policy.bindings.iter().any(|binding| {
+            let Binding::Exec {
+                from,
+                to,
+                runtime,
+                sender,
+                receiver,
+            } = binding;
+            !slug(from)
+                || !slug(to)
+                || from == to
+                || !bound.insert((from, to))
+                || !exec_path(runtime)
+                || sender.container == receiver.container
+                || !exec_endpoint(sender)
+                || !exec_endpoint(receiver)
+        })
+    {
+        return Err("invalid_directory_input");
+    }
     let mut identities = BTreeSet::new();
     let mut member_backends = BTreeMap::new();
     let mut socket_owners = BTreeMap::new();
@@ -349,6 +408,7 @@ pub(super) fn validate(members: &str, policy: &str) -> Result<Directory> {
     Ok(Directory {
         team: policy.team,
         studio_owners: policy.studio_owners,
+        bindings: policy.bindings,
         request_bytes,
         answer_bytes,
         edges,

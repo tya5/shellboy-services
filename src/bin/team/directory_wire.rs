@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(super) type Result<T> = std::result::Result<T, &'static str>;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -13,6 +13,7 @@ pub(super) enum Request {
         members: Option<String>,
         policy: String,
     },
+    ExecBinding,
     Reach {
         incoming: bool,
     },
@@ -38,6 +39,14 @@ pub(super) enum Request {
     Activity {
         after: i64,
     },
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ExecEndpoint {
+    pub container: String,
+    pub binary: PathBuf,
+    pub config: PathBuf,
 }
 
 #[derive(Deserialize, Serialize)]

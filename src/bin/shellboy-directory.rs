@@ -7,6 +7,10 @@ mod directory_store;
 #[path = "team/directory_wire.rs"]
 mod directory_wire;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "team/exec_route.rs"]
+mod exec_route;
+
 use clap::{Parser, Subcommand};
 use directory_wire::{Request, Result, call, live_platform};
 use serde::Deserialize;

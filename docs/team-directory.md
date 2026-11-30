@@ -227,7 +227,7 @@ reads only the committed directory revision. This is not a member runtime API.
 
 | State | Command and result |
 |---|---|
-| Binding published with matching directory sockets | The admin host service runs `shellboy-team exec-bridge RELAY_SOCKET` for the fixed direction. A dedicated `exec_relay` socket role pins `from`, `to`, and the admin service's peer UID. |
+| Binding published with matching directory sockets | The admin host service runs `shellboy-team exec-bridge RELAY_SOCKET` for the fixed direction. A dedicated `exec_relay` socket role pins `from`, `to`, and the admin service's peer UID, which must match the admin socket's configured UID. |
 | Exact named ask is pending | Sender helper checks the current `message get` receipt before reading or replying; discovery only enumerates candidates. |
 | Fresh ask or accepted reply | Fixed receiver helper uses the directional directory socket and the same admission path as SSH. Revoking the edge or member blocks the next fresh admission; it does not retract accepted work. |
 | Binding missing, directory unavailable, or exact recipient not confirmed | No fallback; the bridge does not authorize a read or a reply from discovery. |
@@ -237,7 +237,8 @@ mount. Mount the directional receiver socket read-only in the destination
 container and configure its expected host-side peer UID. Use the existing
 private receiver submission lock directory. Do not mount the relay socket or
 container runtime socket into member containers. The relay invokes only
-`exec -i -- CONTAINER BINARY MODE CONFIG` with framed stdin: no shell, PTY,
+`exec -i -- CONTAINER BINARY MODE CONFIG` with framed stdin. `MODE` is
+`exec-sender` in the source and `receive-exec-ask` in the destination: no shell, PTY,
 or caller-supplied argv. Use Core v0.20.0 for `message get` named recipients;
 there is no compatibility fallback. Real rootless Podman and Docker were not run.
 

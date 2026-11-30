@@ -50,6 +50,7 @@ enum Role {
     Resolver,
     Member { member: String },
     Receiver { from: String, to: String },
+    ExecRelay { from: String, to: String },
 }
 
 struct Store {
@@ -149,6 +150,33 @@ impl Store {
             }
         }
         Ok(json!({"revision":revision,"edges":edges}))
+    }
+
+    fn exec_binding(&self, source: &str, destination: &str) -> Result<Value> {
+        use super::{directory_policy::Binding, exec_route::ExecRoute};
+        if !self.bindings.contains(&(source.into(), destination.into())) {
+            return Err(FORBIDDEN);
+        }
+        let (_, current) = self.directory()?;
+        for Binding::Exec {
+            from,
+            to,
+            runtime,
+            sender,
+            receiver,
+        } in current.bindings
+        {
+            if from == source && to == destination {
+                return serde_json::to_value(ExecRoute {
+                    runtime,
+                    sender,
+                    receiver,
+                    recipient: format!("bridge-{to}"),
+                })
+                .map_err(|_| UNAVAILABLE);
+            }
+        }
+        Err("exec_binding_unavailable")
     }
 
     fn lookup(&self, from: &str, to: &str, key: &str) -> Result<Check> {
@@ -300,6 +328,7 @@ impl Store {
             (Role::Admin, Request::Publish { members, policy }) => self.publish(members, policy),
             (Role::Admin, Request::SetDeny { member, deny }) => self.set_deny(&member, deny),
             (Role::Admin, Request::Entitlements { after }) => self.entitlements(after),
+            (Role::ExecRelay { from, to }, Request::ExecBinding) => self.exec_binding(from, to),
             (Role::Admin, Request::Activity { after }) => self.activity(after),
             (Role::Member { member }, Request::Reach { incoming }) => self.reach(member, incoming),
             (Role::Receiver { from, to }, Request::Lookup { key }) => {
@@ -369,16 +398,22 @@ pub(super) async fn serve(path: &Path) -> Result<()> {
         return Err(INVALID);
     }
     let mut bindings = BTreeSet::new();
+    let mut relays = BTreeSet::new();
     let mut paths = BTreeSet::new();
-    let mut admin = false;
+    let mut admin = None;
     for endpoint in &config.sockets {
         if !endpoint.path.is_absolute() || !paths.insert(&endpoint.path) {
             return Err(INVALID);
         }
         match &endpoint.role {
-            Role::Admin if !admin => admin = true,
+            Role::Admin if admin.is_none() => admin = Some(endpoint.uid),
             Role::Member { member } if slug(member) => (),
             Role::Resolver => (),
+            Role::ExecRelay { from, to }
+                if from != to
+                    && slug(from)
+                    && slug(to)
+                    && relays.insert((from.clone(), to.clone())) => {}
             Role::Receiver { from, to }
                 if from != to
                     && slug(from)
@@ -387,7 +422,12 @@ pub(super) async fn serve(path: &Path) -> Result<()> {
             _ => return Err(INVALID),
         }
     }
-    if !admin {
+    if admin.is_none()
+        || !relays.is_subset(&bindings)
+        || config.sockets.iter().any(|endpoint| {
+            matches!(endpoint.role, Role::ExecRelay { .. }) && Some(endpoint.uid) != admin
+        })
+    {
         return Err(INVALID);
     }
     let store = Arc::new(Mutex::new(Store::open(

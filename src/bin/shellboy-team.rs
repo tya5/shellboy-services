@@ -1,6 +1,10 @@
 //! One invocation of a locally configured team route.
 #[path = "team/directory_wire.rs"]
 mod directory_wire;
+#[path = "team/exec_bridge.rs"]
+mod exec_bridge;
+#[path = "team/exec_route.rs"]
+mod exec_route;
 use directory_wire::Request as DirectoryRequest;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use directory_wire::{Admission, Check, Submission};
@@ -57,6 +61,18 @@ impl Config {
     fn bound(n: Option<usize>) -> Result<usize> {
         n.filter(|n| (1..=8192).contains(n))
             .ok_or("route byte bounds must be integers from 1 to 8192")
+    }
+    fn bridge_recipient(&self) -> Result<&str> {
+        self.recipient
+            .as_deref()
+            .filter(|s| {
+                s.strip_prefix("bridge-").is_some_and(|s| {
+                    !s.is_empty()
+                        && s.bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                })
+            })
+            .ok_or("use a dedicated bridge-* recipient, never human")
     }
     fn thread(&self) -> Result<&str> {
         exact(self.thread.as_deref()).ok_or("configure an exact destination Thread ID")
@@ -648,17 +664,7 @@ async fn relay_ask(c: &Config, ask: &str) -> Result<()> {
 }
 
 async fn bridge(c: &Config) -> Result<()> {
-    let name = c
-        .recipient
-        .as_deref()
-        .filter(|s| {
-            s.strip_prefix("bridge-").is_some_and(|s| {
-                !s.is_empty()
-                    && s.bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-            })
-        })
-        .ok_or("use a dedicated bridge-* recipient, never human")?;
+    let name = c.bridge_recipient()?;
     let mut cursor = None::<String>;
     let mut blocked = false;
     loop {
@@ -694,6 +700,7 @@ CONFIG is a JSON file. All modes require absolute shellboy and data_dir paths.
   report CONFIG           Sender: transport argv and optional service_threads.
   receive-health CONFIG   Receiver: admin thread and sender route label.
   bridge CONFIG           Sender: bridge-* recipient, transport argv, and byte bounds.
+  exec-bridge SOCKET      Admin: run the committed, fixed container binding.
   receive-ask CONFIG      Receiver: destination thread, sender route label,
                           directory_socket with submission_lock_dir (or standalone state_dir),
                           and byte bounds.
@@ -731,9 +738,15 @@ async fn run() -> Result<()> {
         println!("{reach}");
         return Ok(());
     }
+    if mode == "exec-bridge" || mode == "exec-sender" || mode == "receive-exec-ask" {
+        directory_wire::live_platform()?;
+    }
     let path = args.next().ok_or("missing route config")?;
     if args.next().is_some() {
         return Err("unexpected command arguments");
+    }
+    if mode == "exec-bridge" {
+        return exec_bridge::run(Path::new(&path)).await;
     }
     let c: Config =
         serde_json::from_slice(&fs::read(path).map_err(|_| "cannot read route config")?)
@@ -742,7 +755,10 @@ async fn run() -> Result<()> {
         return Err("CLI and owner data paths must be absolute");
     }
     let mode = mode.to_str().ok_or("invalid mode")?;
-    if matches!(mode, "bridge" | "receive-ask") {
+    if matches!(
+        mode,
+        "bridge" | "receive-ask" | "receive-exec-ask" | "exec-sender"
+    ) {
         Config::bound(c.request_bytes)?;
         Config::bound(c.answer_bytes)?;
     }
@@ -750,7 +766,7 @@ async fn run() -> Result<()> {
         "report" if remote(&c, collect(&c).await?).await? == json!({"accepted":true}) => Ok(()),
         "report" => Err("health report was not accepted"),
         "bridge" => bridge(&c).await,
-        "receive-health" | "receive-ask" => {
+        "receive-health" | "receive-ask" | "receive-exec-ask" | "exec-sender" => {
             let mut input = Vec::new();
             io::stdin()
                 .take(FRAME as u64 + 1)
@@ -758,7 +774,13 @@ async fn run() -> Result<()> {
                 .map_err(|_| "cannot read request")?;
             let result = match decode(&input) {
                 _ if input.len() > FRAME => Err("transport frame too large"),
-                Ok(body) if mode == "receive-ask" => receive_ask(&c, body).await,
+                Ok(body) if mode == "exec-sender" => exec_bridge::sender(&c, body).await,
+                Ok(_) if mode == "receive-exec-ask" && c.directory_socket.is_none() => {
+                    Err("directory_unavailable")
+                }
+                Ok(body) if matches!(mode, "receive-ask" | "receive-exec-ask") => {
+                    receive_ask(&c, body).await
+                }
                 Ok(body) => receive_health(&c, body).await,
                 Err(e) => Err(e),
             };
