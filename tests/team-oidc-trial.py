@@ -32,10 +32,18 @@ def b64(data):
 
 def fixture_issuer(root, stack):
     # Short-lived, job-local TLS and signing keys. Trust only this fixture for discovery.
-    tls_key, ca, signing = [root / name for name in ('tls.key', 'issuer.crt', 'signing.key')]
+    ca_key, ca, tls_key, leaf, csr, extensions, signing = [root / name for name in (
+        'ca.key', 'issuer.crt', 'tls.key', 'server.crt', 'server.csr', 'server.ext', 'signing.key',
+    )]
+    extensions.write_text('basicConstraints=critical,CA:FALSE\nsubjectAltName=IP:127.0.0.1\n'
+                          'extendedKeyUsage=serverAuth\nkeyUsage=critical,digitalSignature,keyEncipherment\n')
     for command in (
-        ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', '/CN=127.0.0.1',
-         '-addext', 'subjectAltName=IP:127.0.0.1', '-keyout', tls_key, '-out', ca],
+        ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', '/CN=OIDC Fixture CA',
+         '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'keyUsage=critical,keyCertSign,cRLSign',
+         '-keyout', ca_key, '-out', ca],
+        ['req', '-new', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=127.0.0.1', '-keyout', tls_key, '-out', csr],
+        ['x509', '-req', '-in', csr, '-CA', ca, '-CAkey', ca_key, '-CAcreateserial', '-days', '1',
+         '-extfile', extensions, '-out', leaf],
         ['genpkey', '-algorithm', 'RSA', '-pkeyopt', 'rsa_keygen_bits:2048', '-out', signing],
     ):
         subprocess.run(['openssl', *command], check=True, capture_output=True, timeout=10)
@@ -101,7 +109,7 @@ def fixture_issuer(root, stack):
     server = stack.enter_context(ThreadingHTTPServer(('127.0.0.1', 0), Issuer))
     base = f'https://127.0.0.1:{server.server_port}'
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.load_cert_chain(ca, tls_key)
+    context.load_cert_chain(leaf, tls_key)
     server.socket = context.wrap_socket(server.socket, server_side=True)
     Thread(target=server.serve_forever, daemon=True).start()
     stack.callback(server.shutdown)
