@@ -89,7 +89,6 @@ pub enum Scan {
     Page(Option<String>),
     Check(String),
     Body(String),
-    Confirm(String, String),
 }
 
 impl Scan {
@@ -110,9 +109,7 @@ impl Scan {
                 }
                 args.cli(&query, None).await
             }
-            Self::Check(ask) | Self::Confirm(ask, _) => {
-                args.cli(&["message", "get", "--message", ask], None).await
-            }
+            Self::Check(ask) => args.cli(&["message", "get", "--message", ask], None).await,
             Self::Body(ask) => {
                 args.cli(
                     &["history", "read", "--node", ask, "--limit-bytes", "65536"],
@@ -195,14 +192,12 @@ impl Discovery {
                 self.next = Some(Scan::Body(ask))
             }
             Scan::Body(ask) if item["next_cursor"].is_null() => {
-                self.next = Some(Scan::Confirm(ask, string(&item, "text")?.into()))
-            }
-            Scan::Confirm(ask, text) if eligible(&item, thread, turn, &ask) => {
+                let text = string(&item, "text")?.into();
                 self.rows.pop_front();
                 self.seen.insert(ask.clone());
                 return Ok(Some((ask, text)));
             }
-            Scan::Check(_) | Scan::Body(_) | Scan::Confirm(_, _) => {
+            Scan::Check(_) | Scan::Body(_) => {
                 self.rows.pop_front();
             }
         }

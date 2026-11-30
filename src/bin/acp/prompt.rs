@@ -24,6 +24,50 @@ pub fn text(params: &Value) -> Result<String> {
     Ok(text)
 }
 
+// Events carry transient previews as well as dirty hints. Bound the preview
+// backlog separately from observation; the saved cut and shell cursors remain
+// authoritative if a consumer stalls past the retained preview window.
+const DISPLAY_EVENT_WINDOW: usize = 32;
+
+#[derive(Default)]
+struct DisplayEvents(VecDeque<Value>);
+
+impl DisplayEvents {
+    fn push(&mut self, mut event: Value) {
+        let mut preview = json!({});
+        for key in ["live_text", "attempt_ends", "output"] {
+            if let Some(items) = event.get_mut(key).filter(|items| items.is_array()) {
+                preview[key] = items.take();
+            }
+        }
+        if self.0.len() == DISPLAY_EVENT_WINDOW {
+            self.0.pop_front();
+        }
+        self.0.push_back(preview);
+    }
+
+    fn initial_cut(&mut self) {
+        if self.0.is_empty() {
+            self.0.push_back(Value::Null);
+        }
+    }
+
+    fn take(&mut self) -> Value {
+        let mut batch = json!({"live_text":[],"attempt_ends":[],"output":[]});
+        for mut event in self.0.drain(..) {
+            for key in ["live_text", "attempt_ends", "output"] {
+                if let Some(items) = event.get_mut(key).and_then(Value::as_array_mut) {
+                    batch[key]
+                        .as_array_mut()
+                        .expect("display array")
+                        .append(items);
+                }
+            }
+        }
+        batch
+    }
+}
+
 struct Display {
     frames: VecDeque<Value>,
     work: VecDeque<DisplayRead>,
@@ -529,7 +573,7 @@ struct State {
     resolving: bool,
     watch: bool,
     cursor: Option<String>,
-    event: Option<Value>,
+    display_events: DisplayEvents,
     dirty: bool,
     reconciling: bool,
     saved_turn: Option<Value>,
@@ -555,7 +599,7 @@ impl State {
             resolving: false,
             watch: false,
             cursor: None,
-            event: None,
+            display_events: DisplayEvents::default(),
             dirty: false,
             reconciling: false,
             saved_turn: None,
@@ -678,7 +722,9 @@ impl State {
                             self.phase = Phase::Sending;
                             cmds.push(Cmd::Core(Call::Send));
                         } else if self.phase != Phase::Done {
-                            self.event = Some(event);
+                            if matches!(self.phase, Phase::Following(_) | Phase::Queued(_)) {
+                                self.display_events.push(event);
+                            }
                             self.dirty = true;
                             self.discovery.mark_dirty();
                         }
@@ -691,7 +737,7 @@ impl State {
                             Some(turn) => Phase::Following(turn.into()),
                             None => Phase::Queued(string(&receipt, "message_id")?.into()),
                         };
-                        self.event.get_or_insert(Value::Null);
+                        self.display_events.initial_cut();
                         self.dirty = true;
                         self.discovery.mark_dirty();
                     }
@@ -703,7 +749,7 @@ impl State {
                             }
                             if let Some(turn) = exact["turn_id"].as_str() {
                                 self.phase = Phase::Following(turn.into());
-                                self.event.get_or_insert(Value::Null);
+                                self.display_events.initial_cut();
                                 self.dirty = true;
                                 self.discovery.mark_dirty();
                             }
@@ -734,6 +780,7 @@ impl State {
                         if !live(&state) {
                             self.retire(&mut cmds);
                         } else if let Some(offer) = &self.offer {
+                            self.reconciling = true;
                             cmds.push(Cmd::Core(Call::CheckOffer(
                                 offer.id.clone(),
                                 offer.ask.clone(),
@@ -743,6 +790,7 @@ impl State {
                         self.saved_turn = Some(state);
                     }
                     Fact::OfferChecked(id, eligible) => {
+                        self.reconciling = false;
                         if !eligible && self.offer.as_ref().is_some_and(|offer| offer.id == id) {
                             self.retire(&mut cmds);
                         }
@@ -835,7 +883,6 @@ impl State {
             Phase::Queued(message) if self.dirty && !self.resolving => {
                 self.resolving = true;
                 self.dirty = false;
-                self.event = None;
                 cmds.push(Cmd::Core(Call::Resolve(message.clone())));
             }
             Phase::Following(turn) => {
@@ -856,12 +903,9 @@ impl State {
                     && let Some(saved) = &self.saved_turn
                 {
                     let terminal = !live(saved);
-                    if !self.display.busy() && (self.event.is_some() || terminal) {
-                        self.display.start(
-                            self.event.take().unwrap_or(Value::Null),
-                            turn.clone(),
-                            saved,
-                        );
+                    if !self.display.busy() && (!self.display_events.0.is_empty() || terminal) {
+                        self.display
+                            .start(self.display_events.take(), turn.clone(), saved);
                         if terminal {
                             self.phase = Phase::Done;
                             self.completion = Some(terminal_response(saved));
@@ -885,8 +929,6 @@ impl State {
             cmds.push(Cmd::Core(Call::Display(step)));
         }
         if !self.watch
-            && self.event.is_none()
-            && !self.reconciling
             && (matches!(self.phase, Phase::Following(_))
                 || matches!(self.phase, Phase::Queued(_)) && !self.resolving && !self.dirty)
         {
