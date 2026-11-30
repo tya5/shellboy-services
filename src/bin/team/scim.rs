@@ -1,4 +1,7 @@
-use super::{live::Location, render::BuildError};
+use super::{
+    live::{Location, OpenResult},
+    render::BuildError,
+};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Method, Request, Response, body::Incoming, service::service_fn};
@@ -433,12 +436,12 @@ pub async fn serve(
     file: Option<&Path>,
     env: Option<&str>,
     actor: String,
-) -> shellboy_cgi::team_directory::Result<()> {
+) -> OpenResult<()> {
     if !listen.ip().is_loopback() {
-        return Err("SCIM must listen on loopback behind an HTTPS proxy");
+        return Err("SCIM must listen on loopback behind an HTTPS proxy".into());
     }
     if actor.is_empty() || actor.len() > 128 || actor.contains(char::is_control) {
-        return Err("invalid SCIM actor label");
+        return Err("invalid SCIM actor label".into());
     }
     let token = match (file, env) {
         (Some(path), None) => String::from_utf8(shellboy_cgi::team_directory::read(path)?)
@@ -446,7 +449,7 @@ pub async fn serve(
         (None, Some(key)) => {
             std::env::var(key).map_err(|_| "cannot read SCIM token environment variable")?
         }
-        _ => return Err("select exactly one SCIM token source"),
+        _ => return Err("select exactly one SCIM token source".into()),
     };
     let trimmed = token.trim_end_matches(['\r', '\n']);
     if !(32..=512).contains(&trimmed.len())
@@ -454,7 +457,7 @@ pub async fn serve(
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-._~+/=".contains(&b))
     {
-        return Err("invalid SCIM bearer token");
+        return Err("invalid SCIM bearer token".into());
     }
     drop(location.lock()?);
     let state = Arc::new((location, actor, trimmed.to_owned()));

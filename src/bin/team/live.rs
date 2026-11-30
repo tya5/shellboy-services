@@ -14,6 +14,31 @@ use std::{
 };
 use wal::{Checkpoint, Log, Record};
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum OpenError {
+    Other(&'static str),
+    Corrupt { file: PathBuf, offset: u64 },
+}
+
+impl From<&'static str> for OpenError {
+    fn from(message: &'static str) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl std::fmt::Display for OpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Other(message) => f.write_str(message),
+            Self::Corrupt { file, offset } => {
+                write!(f, "directory_corrupt: {} at byte {offset}", file.display())
+            }
+        }
+    }
+}
+
+pub type OpenResult<T> = std::result::Result<T, OpenError>;
+
 type Files = BTreeMap<PathBuf, Vec<u8>>;
 
 #[derive(Args, Clone)]
@@ -65,11 +90,14 @@ fn private_open(path: &Path, read: bool) -> Result<File> {
 }
 
 impl Location {
-    pub fn lock(&self) -> Result<Locked<'_>> {
+    pub fn lock(&self) -> OpenResult<Locked<'_>> {
         self.lock_with_sync(sync_parent)
     }
 
-    fn lock_with_sync(&self, sync: impl Fn(&Path) -> Result<()>) -> Result<Locked<'_>> {
+    pub(super) fn lock_with_sync(
+        &self,
+        sync: impl Fn(&Path) -> Result<()>,
+    ) -> OpenResult<Locked<'_>> {
         if !self.output.is_absolute()
             || !self.state.is_absolute()
             || self.state.starts_with(&self.output)
@@ -86,7 +114,7 @@ impl Location {
                 })
         {
             return Err(
-                "absolute live paths required; keep private inputs and state outside the output root",
+                "absolute live paths required; keep private inputs and state outside the output root".into(),
             );
         }
         real_dir(&self.state)?;
@@ -94,14 +122,18 @@ impl Location {
         let lock = private_open(&self.state.join("directory.lock"), false)?;
         lock.lock().map_err(|_| "cannot lock directory")?;
         let path = self.state.join("authority.json");
-        let checkpoint: Option<Checkpoint> = if path
-            .try_exists()
-            .map_err(|_| "cannot inspect directory authority")?
-        {
-            sync(&path)?;
-            Some(serde_json::from_slice(&read(&path)?).map_err(|_| "invalid directory authority")?)
-        } else {
-            None
+        let corrupt = || OpenError::Corrupt {
+            file: path.clone(),
+            offset: 0,
+        };
+        let checkpoint: Option<Checkpoint> = match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() => {
+                sync(&path)?;
+                let bytes = read(&path).map_err(|_| corrupt())?;
+                Some(serde_json::from_slice(&bytes).map_err(|_| corrupt())?)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            _ => return Err(corrupt()),
         };
         let mut log = Log::open(&self.state, checkpoint.as_ref())?;
         log.replay(&self.state, |record, offset| {
@@ -294,7 +326,7 @@ impl Publication {
     }
 }
 
-fn sync_parent(path: &Path) -> Result<()> {
+pub(super) fn sync_parent(path: &Path) -> Result<()> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         File::open(path.parent().ok_or("missing directory parent")?)
@@ -477,8 +509,8 @@ fn replace(
 mod tests {
     use super::*;
 
-    #[test]
-    fn recovery_resyncs_created_and_removed_entries_before_checkpointing() {
+    #[tokio::test]
+    async fn recovery_resyncs_created_and_removed_entries_before_checkpointing() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let location = Location {
@@ -553,69 +585,83 @@ answer_bytes = 4096
         let saved_log = read(&journal).unwrap();
         drop(locked);
 
-        let fail_sync = |target: &Path| {
-            assert_eq!(
-                location
-                    .lock_with_sync(|path| {
-                        if path == target {
-                            Err("injected parent sync failure")
-                        } else {
-                            sync_parent(path)
-                        }
-                    })
-                    .err(),
-                Some("injected parent sync failure")
-            );
-            assert_eq!(read(&marker).unwrap(), prior);
+        let command = || {
+            use clap::Parser;
+            crate::Args::try_parse_from([
+                std::ffi::OsStr::new("shellboy-directory"),
+                "publish".as_ref(),
+                "--actor".as_ref(),
+                "fixture".as_ref(),
+                "--members".as_ref(),
+                location.members.as_os_str(),
+                "--policy".as_ref(),
+                location.policy.as_os_str(),
+                "--state".as_ref(),
+                location.state.as_os_str(),
+                "--output".as_ref(),
+                location.output.as_os_str(),
+            ])
+            .unwrap()
+            .command
         };
-        fail_sync(&created);
-        assert!(created.is_dir());
-        fail_sync(&created); // Visibility does not make the new directory durable.
-        fail_sync(&retired);
-        assert!(!retired.exists());
-        fail_sync(&retired); // An already-unlinked file still owes its parent sync.
-
-        // Fail after the first replayed checkpoint is renamed, then fail its
-        // adoption too. The second transition must not publish in either case.
-        let checkpoint_failure = || {
-            let seen = std::cell::Cell::new(false);
-            location
-                .lock_with_sync(|path| {
-                    if path == marker && seen.replace(true) {
-                        Err("injected checkpoint sync failure")
+        async fn fail_sync(action: crate::Action, target: &Path, prior: &[u8], marker: &Path) {
+            assert_eq!(
+                crate::run(action, &|path| {
+                    if path == target {
+                        Err("injected parent sync failure")
                     } else {
                         sync_parent(path)
                     }
                 })
-                .err()
-        };
+                .await,
+                Err(OpenError::Other("injected parent sync failure"))
+            );
+            assert_eq!(read(marker).unwrap(), prior);
+        }
+        fail_sync(command(), &created, &prior, &marker).await;
+        assert!(created.is_dir());
+        fail_sync(command(), &created, &prior, &marker).await;
+        fail_sync(command(), &retired, &prior, &marker).await;
+        assert!(!retired.exists());
+        fail_sync(command(), &retired, &prior, &marker).await;
+
+        // The first replayed checkpoint can be visible but not durable yet.
+        let seen = std::cell::Cell::new(false);
         assert_eq!(
-            checkpoint_failure(),
-            Some("injected checkpoint sync failure")
+            crate::run(command(), &|path| {
+                if path == marker && seen.replace(true) {
+                    Err("injected checkpoint sync failure")
+                } else {
+                    sync_parent(path)
+                }
+            })
+            .await,
+            Err(OpenError::Other("injected checkpoint sync failure"))
         );
         assert!(created.join("view.json").is_file());
         assert!(!location.output.join("final").exists());
         assert_ne!(read(&marker).unwrap(), prior);
         assert_eq!(
-            location
-                .lock_with_sync(|path| {
-                    if path == marker {
-                        Err("injected checkpoint adoption failure")
-                    } else {
-                        sync_parent(path)
-                    }
-                })
-                .err(),
-            Some("injected checkpoint adoption failure")
+            crate::run(command(), &|path| {
+                if path == marker {
+                    Err("injected checkpoint adoption failure")
+                } else {
+                    sync_parent(path)
+                }
+            })
+            .await,
+            Err(OpenError::Other("injected checkpoint adoption failure"))
         );
         assert!(!location.output.join("final").exists());
-
-        let recovered = location.lock().unwrap();
-        assert_eq!(recovered.state.revision, policy.revision);
-        assert_eq!(recovered.source, source("final"));
+        assert_eq!(read(&journal).unwrap(), saved_log);
+        crate::run(command(), &sync_parent).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&read(&location.members).unwrap()).unwrap(),
+            source("final")
+        );
         assert!(location.output.join("final/view.json").is_file());
         assert!(!created.join("view.json").exists());
         assert!(!retired.exists());
-        assert_eq!(read(&journal).unwrap(), saved_log);
+        assert!(read(&journal).unwrap().starts_with(&saved_log));
     }
 }

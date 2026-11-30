@@ -1,4 +1,4 @@
-use super::{Result, State, private_open, sync_parent};
+use super::{OpenError, OpenResult, Result, State, private_open, replace, sync_parent};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -11,7 +11,7 @@ use std::{
 // Big-endian payload length, then the SHA-256 of the payload, then JSON.
 const HEADER: u64 = 36;
 const MAX_RECORD: u32 = 8 * 1024 * 1024;
-const INCONSISTENT: &str = "entitlement log does not contain the applied revision";
+const MAX_FRAME: u64 = HEADER + MAX_RECORD as u64;
 
 #[derive(Deserialize, Serialize)]
 pub(super) struct Record {
@@ -39,7 +39,7 @@ pub(super) struct Log {
 }
 
 impl Log {
-    pub fn open(root: &Path, applied: Option<&Checkpoint>) -> Result<Self> {
+    pub fn open(root: &Path, applied: Option<&Checkpoint>) -> OpenResult<Self> {
         let path = root.join("entitlements.wal");
         let mut file = private_open(&path, true)?;
         let len = file
@@ -48,15 +48,13 @@ impl Log {
             .len();
         let mut last = None;
         if let Some(checkpoint) = applied {
+            let corrupt = || corruption(&path, checkpoint.offset);
             file.seek(SeekFrom::Start(checkpoint.offset))
-                .map_err(|_| INCONSISTENT)?;
-            let record = read_frame(
-                &mut file,
-                len.checked_sub(checkpoint.offset).ok_or(INCONSISTENT)?,
-            )?
-            .ok_or(INCONSISTENT)?;
+                .map_err(|_| "cannot locate applied entitlement record")?;
+            let record =
+                read_frame(&mut file, &path, checkpoint.offset, len)?.ok_or_else(corrupt)?;
             if record.state != checkpoint.state {
-                return Err(INCONSISTENT);
+                return Err(corrupt());
             }
             last = Some(record);
         }
@@ -67,7 +65,8 @@ impl Log {
         &mut self,
         root: &Path,
         mut apply: impl FnMut(&Record, u64) -> Result<()>,
-    ) -> Result<()> {
+    ) -> OpenResult<()> {
+        let path = root.join("entitlements.wal");
         let len = self
             .file
             .metadata()
@@ -79,19 +78,23 @@ impl Log {
             if offset == len {
                 return Ok(());
             }
-            let Some(record) = read_frame(&mut self.file, len - offset)? else {
-                // An invalid header cannot locate another frame.
-                return truncate(&mut self.file, offset);
+            let Some(record) = read_frame(&mut self.file, &path, offset, len)? else {
+                let remaining = len - offset;
+                if remaining > MAX_FRAME {
+                    return Err(corruption(&path, offset));
+                }
+                preserve_tail(&mut self.file, root, offset, remaining)?;
+                return Ok(());
             };
             if record.state.revision <= self.last.as_ref().map_or(0, |last| last.state.revision) {
-                return Err("entitlement revisions are not strictly increasing");
+                return Err(corruption(&path, offset));
             }
             if !synced {
                 // A complete pending frame can remain after an unsuccessful fsync.
                 self.file
                     .sync_all()
                     .map_err(|_| "cannot sync entitlement log")?;
-                sync_parent(&root.join("entitlements.wal"))?;
+                sync_parent(&path)?;
                 synced = true;
             }
             apply(&record, offset)?;
@@ -125,7 +128,17 @@ impl Log {
     }
 }
 
-fn read_frame(file: &mut File, remaining: u64) -> Result<Option<Record>> {
+fn corruption(path: &Path, offset: u64) -> OpenError {
+    OpenError::Corrupt {
+        file: path.into(),
+        offset,
+    }
+}
+
+fn read_frame(file: &mut File, path: &Path, offset: u64, end: u64) -> OpenResult<Option<Record>> {
+    let remaining = end
+        .checked_sub(offset)
+        .ok_or_else(|| corruption(path, offset))?;
     if remaining < HEADER {
         return Ok(None);
     }
@@ -148,16 +161,26 @@ fn read_frame(file: &mut File, remaining: u64) -> Result<Option<Record>> {
     }
     serde_json::from_slice(&payload)
         .map(Some)
-        .map_err(|_| "invalid checksummed entitlement record")
+        .map_err(|_| corruption(path, offset))
 }
 
-fn truncate(file: &mut File, offset: u64) -> Result<()> {
+fn preserve_tail(file: &mut File, root: &Path, offset: u64, remaining: u64) -> Result<()> {
+    let mut tail = vec![0; remaining as usize];
+    file.seek(SeekFrom::Start(offset))
+        .and_then(|_| file.read_exact(&mut tail))
+        .map_err(|_| "cannot read incomplete entitlement tail")?;
+    let digest = Sha256::digest(&tail);
+    let backup = root.join(format!("entitlements.wal.tail-{offset}-{digest:x}"));
+    replace(&backup, &tail, false, &sync_parent)?;
     file.set_len(offset)
         .and_then(|()| file.seek(SeekFrom::Start(offset)))
         .map_err(|_| "cannot truncate incomplete entitlement tail")?;
     file.sync_all()
         .map_err(|_| "cannot sync entitlement truncation")?;
-    eprintln!("Discarded an unacknowledged entitlement log tail at byte {offset}");
+    eprintln!(
+        "Truncated unacknowledged entitlement log tail at byte {offset}; saved to {}",
+        backup.display()
+    );
     Ok(())
 }
 

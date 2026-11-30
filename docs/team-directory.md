@@ -222,9 +222,12 @@ also completed. If I/O interrupts publication, the next directory operation
 syncs the checkpoint directory before adopting the checkpoint, then replays
 every complete pending record in order before doing new work. It reads only the
 applied frame and pending tail and retains the earlier audit history. It
-discards and reports an incomplete or bad-checksum unacknowledged tail; it does not guess or rewrite an acknowledged
-transition. Keep ingress closed if revocation cannot be confirmed. Back up and
-protect the private state, which includes personal data.
+copies a malformed suffix no larger than one maximum-sized record to a private
+side file named with the log offset, then truncates and reports it. A larger
+malformed suffix or an unreadable checkpoint returns `directory_corrupt` with
+the file and byte offset. Keep ingress closed and restore the private directory
+state from backup before restarting. Back up and protect the private state,
+which includes personal data.
 
 SCIM の無効化または管理者による拒否で、Studio の割り当てと双方向の経路を
 削除します。古い設定を持つ受信側も、Core に渡す前に更新されたビューを検査
@@ -239,10 +242,11 @@ SCIM の無効化または管理者による拒否で、Studio の割り当て�
 してから成功を返します。I/O エラーで中断した場合は、チェックポイントの親
 ディレクトリを同期してから適用済みの位置を採用し、未適用の完全な記録を
 順に適用してから新しい処理を行います。適用済みの行とその後の末尾だけを
-確認し、以前の監査履歴は保持します。未確認の不完全な末尾やチェックサムが
-一致しない末尾は取り除いて報告し、完了した記録は変更
-しません。アクセス停止を確認できない間は入口を閉じ、個人情報を含む非公開の
-状態ディレクトリは保護してバックアップしてください。
+確認し、以前の監査履歴は保持します。最大レコード一件分以下の不正な末尾は、
+オフセットを名前に含む非公開ファイルに保存してから切り詰め、その場所を報告します。
+それより長い不正な末尾や読み取れないチェックポイントは、ファイル名とバイト位置を
+含む `directory_corrupt` エラーになります。入口を閉じたまま、再起動前に非公開の
+状態をバックアップから復元してください。状態には個人情報が含まれるため保護してください。
 
 ### SCIM interoperability / SCIM 相互運用性
 

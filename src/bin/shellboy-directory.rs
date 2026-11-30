@@ -89,15 +89,25 @@ async fn main() {
         eprintln!("{error}");
         std::process::exit(1);
     }
-    let result = match action {
+    if let Err(error) = run(action, &live::sync_parent).await {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
+}
+
+async fn run(
+    action: Action,
+    sync: &impl Fn(&std::path::Path) -> shellboy_cgi::team_directory::Result<()>,
+) -> live::OpenResult<()> {
+    match action {
         Action::Render {
             members,
             policy,
             output,
-        } => render::render(&members, &policy, &output),
-        Action::Publish { location, actor } => location.lock().and_then(|locked| {
+        } => render::render(&members, &policy, &output).map_err(Into::into),
+        Action::Publish { location, actor } => location.lock_with_sync(sync).and_then(|locked| {
             let source = locked.source.clone();
-            locked.write(source, &actor, "publish")
+            locked.write(source, &actor, "publish").map_err(Into::into)
         }),
         Action::Disable {
             ref member,
@@ -108,8 +118,10 @@ async fn main() {
             ref member,
             ref location,
             ref actor,
-        } => location.lock().and_then(|locked| {
-            locked.admin(member, matches!(action, Action::Enable { .. }), actor)
+        } => location.lock_with_sync(sync).and_then(|locked| {
+            locked
+                .admin(member, matches!(action, Action::Enable { .. }), actor)
+                .map_err(Into::into)
         }),
         Action::Serve {
             location,
@@ -127,9 +139,5 @@ async fn main() {
             )
             .await
         }
-    };
-    if let Err(error) = result {
-        eprintln!("{error}");
-        std::process::exit(1);
     }
 }

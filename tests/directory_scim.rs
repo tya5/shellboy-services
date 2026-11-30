@@ -314,3 +314,108 @@ ssh_host = "fixture-peer"
             .any(|bytes| bytes == TOKEN.as_bytes())
     );
 }
+
+#[test]
+fn publish_recovers_pending_records_and_distinguishes_tail_from_corruption() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    for dir in ["live", "private"] {
+        fs::create_dir(root.join(dir)).unwrap();
+    }
+    fs::write(
+        root.join("team.toml"),
+        r#"schema = 1
+team = "fixture"
+revision = 1
+owners = {}
+[relations.ask]
+transport = "restricted-ssh"
+request_bytes = 4096
+answer_bytes = 4096
+"#,
+    )
+    .unwrap();
+    let members = root.join("members.json");
+    let set_member = |name| {
+        fs::write(
+            &members,
+            json!({"schema":1,"users":[{
+        "id":name,"userName":name,"displayName":name,"active":true
+    }],"groups":[]})
+            .to_string(),
+        )
+        .unwrap()
+    };
+    let publish = || {
+        let mut command = Command::new(DIRECTORY);
+        command.args(["publish", "--actor", "test-admin"]);
+        location(&mut command, &root);
+        command.output().unwrap()
+    };
+    let state = root.join("private");
+    let marker = state.join("authority.json");
+    let wal = state.join("entitlements.wal");
+    let views = root.join("live");
+    set_member("first");
+    assert!(publish().status.success());
+    let old_checkpoint = fs::read(&marker).unwrap();
+    for member in ["middle", "last"] {
+        set_member(member);
+        assert!(publish().status.success());
+    }
+    let complete = fs::read(&wal).unwrap();
+    // Restore the first checkpoint and its outputs, leaving two complete records.
+    fs::write(&marker, old_checkpoint).unwrap();
+    let last_view = views.join("last/view.json");
+    fs::rename(&last_view, views.join("first/view.json")).unwrap();
+    let torn = [0, 0, 0];
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&wal)
+        .unwrap()
+        .write_all(&torn)
+        .unwrap();
+    let recovered = publish();
+    assert!(recovered.status.success(), "{recovered:?}");
+    assert!(last_view.is_file());
+    assert!(!views.join("first/view.json").exists());
+    assert!(!views.join("middle/view.json").exists());
+    let backup_prefix = format!("entitlements.wal.tail-{}-", complete.len());
+    let backup = fs::read_dir(&state)
+        .unwrap()
+        .map(Result::unwrap)
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(&backup_prefix)
+        })
+        .unwrap();
+    assert_eq!(fs::read(backup.path()).unwrap(), torn);
+    assert!(String::from_utf8_lossy(&recovered.stderr).contains(&backup_prefix));
+    let recovered_log = fs::read(&wal).unwrap();
+    assert!(recovered_log.starts_with(&complete));
+
+    let mut malformed = recovered_log.clone();
+    malformed.resize(malformed.len() + 8 * 1024 * 1024 + 37, 0);
+    fs::write(&wal, &malformed).unwrap();
+    let refusal = publish();
+    assert!(!refusal.status.success());
+    assert!(String::from_utf8_lossy(&refusal.stderr).contains(&format!(
+        "directory_corrupt: {} at byte {}",
+        wal.display(),
+        recovered_log.len()
+    )));
+    assert_eq!(fs::read(&wal).unwrap(), malformed);
+
+    fs::write(&wal, &recovered_log).unwrap();
+    fs::write(&marker, b"broken checkpoint").unwrap();
+    let refusal = publish();
+    assert!(!refusal.status.success());
+    assert!(String::from_utf8_lossy(&refusal.stderr).contains(&format!(
+        "directory_corrupt: {} at byte 0",
+        marker.display()
+    )));
+    assert_eq!(fs::read(&wal).unwrap(), recovered_log);
+    assert_eq!(fs::read(&marker).unwrap(), b"broken checkpoint");
+}
