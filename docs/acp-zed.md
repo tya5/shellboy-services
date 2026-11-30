@@ -18,14 +18,27 @@ Build `shellboy-acp` from this repository with
 (IPC 71), or start the intended one explicitly:
 
 ```sh
-/absolute/path/to/shellboy serve --data-dir /absolute/path/to/owner
+/absolute/path/to/shellboy serve --data-dir "/absolute/path/to/owner data"
 ```
 
-In Zed's settings, merge this entry into `agent_servers`. Use absolute paths;
-Zed's non-interactive launcher may not see your terminal's `PATH`.
+Edit Zed's `settings.json` directly and merge this entry into `agent_servers`.
+In the reported Zed 1.30.2 setup, the **Add Custom Agent** form split the data
+directory path at a space and kept literal quote characters. Put each argument
+in its own JSON string, keeping the whole path in one string without extra
+quotes inside it. Use absolute paths; Zed may not see your terminal's `PATH`.
+Set `command` to `shellboy-acp`, not `shellboy`; the Core binary goes after
+`--shellboy` in `args`. If `"disable_ai": true` hides the Agent Panel, change
+it to `"disable_ai": false`.
 
-Core v0.20.0 (IPC 71) のオーナーを先に起動してください。Zed の設定の
-`agent_servers` に次の項目を追加し、実際の絶対パスに置き換えてください。
+Core v0.20.0 (IPC 71) のオーナーを先に起動してください。Zed の
+`settings.json` を直接編集し、`agent_servers` に次の項目を追加して、実際の
+絶対パスに置き換えてください。Zed 1.30.2 での報告では、**Add Custom Agent**
+フォームがデータディレクトリのパスを空白で分割し、引用符も文字として残しました。
+引数は 1 つずつ別の JSON 文字列にし、空白を含むパス全体を 1 つの文字列に
+収めてください。文字列の中に引用符を追加しないでください。`command` に指定する
+のは `shellboy` ではなく `shellboy-acp` です。Core の実行ファイルは `args` の
+`--shellboy` の直後に指定してください。`"disable_ai": true` でエージェントパネルが
+表示されない場合は、`"disable_ai": false` に変更してください。
 
 ```json
 {
@@ -33,7 +46,7 @@ Core v0.20.0 (IPC 71) のオーナーを先に起動してください。Zed の
     "Shellboy": {
       "type": "custom",
       "command": "/absolute/path/to/shellboy-acp",
-      "args": ["--shellboy", "/absolute/path/to/shellboy", "--data-dir", "/absolute/path/to/owner"]
+      "args": ["--shellboy", "/absolute/path/to/shellboy", "--data-dir", "/absolute/path/to/owner data"]
     }
   }
 }
