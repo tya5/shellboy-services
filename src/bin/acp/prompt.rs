@@ -326,7 +326,7 @@ async fn observe(
     thread: &str,
     terminal: bool,
     admission: Admission,
-    progress: watch::Sender<()>,
+    progress: watch::Sender<u64>,
 ) -> Result<Value> {
     let Admission {
         turn,
@@ -383,13 +383,13 @@ async fn observe(
             Some("preparing" | "running" | "waiting") => (),
             _ => return Err("Unknown Shellboy Turn state".into()),
         }
+        event = events(args, thread, Some(&cursor)).await?;
         if matches!(
             event["status"].as_str(),
             Some("changed" | "text" | "resync_required")
         ) {
-            progress.send_replace(());
+            progress.send_modify(|seq| *seq += 1);
         }
-        event = events(args, thread, Some(&cursor)).await?;
         cursor = string(&event, "change_cursor")?.into();
     }
 }
@@ -463,7 +463,7 @@ enum Input {
     Effect(Fact),
     OutputReady,
     Retired(Option<Frame>),
-    DisplayProgress,
+    ObserverEvent(u64),
 }
 
 enum Call {
@@ -482,7 +482,7 @@ enum Call {
 
 enum Fact {
     Watch(Value),
-    QuestionHint(Result<Value>),
+    QuestionHint(Result<Value>, u64),
     Sent(Value),
     Resolved(String, Value),
     Withdrawn(String, Value),
@@ -492,6 +492,7 @@ enum Fact {
     DisplayDone(Result<Value>),
     Discovered(u64, questions::Scan, Result<Value>),
     Validated(String, Validation, Result<Value>),
+    ReplyStarted(String, bool),
     Replied(String, Result<Value>),
 }
 
@@ -511,6 +512,10 @@ enum Answer {
         id: String,
         ask: String,
         text: String,
+    },
+    Dispatching {
+        id: String,
+        ask: String,
     },
     Dispatched {
         id: String,
@@ -534,7 +539,8 @@ struct State {
     cursor: Option<String>,
     admission_dirty: bool,
     questions_active: bool,
-    question_watch_paused: bool,
+    question_watch_paused_at: Option<u64>,
+    observer_event: u64,
     retiring: bool,
     turn_dirty: bool,
     turn_reading: bool,
@@ -566,7 +572,8 @@ impl State {
             cursor: None,
             admission_dirty: false,
             questions_active: false,
-            question_watch_paused: false,
+            question_watch_paused_at: None,
+            observer_event: 0,
             retiring: false,
             turn_dirty: false,
             turn_reading: false,
@@ -660,7 +667,15 @@ impl State {
         let mut cmds = Vec::new();
         match input {
             Input::Start => (),
-            Input::DisplayProgress => self.question_watch_paused = false,
+            Input::ObserverEvent(seq) => {
+                self.observer_event = seq;
+                if self
+                    .question_watch_paused_at
+                    .is_some_and(|failed_at| seq > failed_at)
+                {
+                    self.question_watch_paused_at = None;
+                }
+            }
             Input::Detached | Input::Cancel if self.phase == Phase::Done => (),
             Input::Detached => return Err("ACP session closed".into()),
             Input::Cancel if self.phase == Phase::Baseline => {
@@ -694,10 +709,9 @@ impl State {
                 };
                 self.opening = None;
                 let answer = response.as_ref().and_then(questions::accepted);
-                if answer.is_some()
-                    || response
-                        .as_ref()
-                        .is_some_and(|value| value["result"]["action"] == "decline")
+                if response
+                    .as_ref()
+                    .is_some_and(|value| value["result"]["action"] == "decline")
                 {
                     self.discovery.handled(&offer.ask);
                 }
@@ -735,7 +749,7 @@ impl State {
                         _ => (),
                     }
                 }
-                Fact::QuestionHint(result) => {
+                Fact::QuestionHint(result, observer_event) => {
                     self.watch = false;
                     if matches!(self.phase, Phase::Following(_)) {
                         match result.and_then(|event| {
@@ -751,7 +765,9 @@ impl State {
                                 }
                             }
                             Err(_) => {
-                                self.question_watch_paused = true;
+                                self.question_watch_paused_at = (self.observer_event
+                                    <= observer_event)
+                                    .then_some(observer_event);
                                 self.close_questions(&mut cmds);
                             }
                         }
@@ -877,7 +893,7 @@ impl State {
                                     operation,
                                     text.clone(),
                                 )));
-                                self.answer = Some(Answer::Dispatched {
+                                self.answer = Some(Answer::Dispatching {
                                     id,
                                     ask: ask.clone(),
                                 });
@@ -892,6 +908,23 @@ impl State {
                                     "No reply was sent. Check the question in Shellboy.",
                                 );
                             }
+                        }
+                    }
+                }
+                Fact::ReplyStarted(id, started) => {
+                    if matches!(&self.answer, Some(Answer::Dispatching { id: current, .. }) if *current == id)
+                        && let Some(Answer::Dispatching { ask, .. }) = self.answer.take()
+                    {
+                        if started {
+                            self.discovery.handled(&ask);
+                            self.answer = Some(Answer::Dispatched { id, ask });
+                        } else {
+                            self.close_questions(&mut cmds);
+                            self.notice(
+                                thread,
+                                &ask,
+                                "No reply was sent. Check the question in Shellboy.",
+                            );
                         }
                     }
                 }
@@ -968,7 +1001,7 @@ impl State {
         if !self.watch {
             let watch = match self.phase {
                 Phase::Following(_)
-                    if !self.question_watch_paused
+                    if self.question_watch_paused_at.is_none()
                         && !self.cancel
                         && self.saved_turn.as_ref().is_none_or(live) =>
                 {
@@ -1089,7 +1122,8 @@ impl Actor {
         call: Call,
         label: &str,
         text: &str,
-    ) -> Result<()> {
+        progress: &watch::Receiver<u64>,
+    ) -> Result<Option<Fact>> {
         // Hand off mutations here, in the same mailbox turn that admitted them.
         // Reads can be started by their effect; they cannot mutate Core.
         let args = self.args.clone();
@@ -1137,7 +1171,7 @@ impl Actor {
                 });
             }
             Call::Reply(id, ask, op, text) => {
-                let child = args.dispatch(&[
+                let Ok(child) = args.dispatch(&[
                     "--operation-id",
                     &op,
                     "message",
@@ -1145,24 +1179,28 @@ impl Actor {
                     "--message",
                     &ask,
                     "--text-stdin",
-                ])?;
+                ]) else {
+                    return Ok(Some(Fact::ReplyStarted(id, false)));
+                };
                 let writes = writes.clone();
+                let reply_id = id.clone();
                 tokio::spawn(async move {
                     let outcome = Args::receipt(child, Some(&text)).await;
-                    let _ = writes.send(Ok(Fact::Replied(id, outcome))).await;
+                    let _ = writes.send(Ok(Fact::Replied(reply_id, outcome))).await;
                 });
+                return Ok(Some(Fact::ReplyStarted(id, true)));
             }
             read => {
-                effects.spawn(read.run(args, thread));
+                effects.spawn(read.run(args, thread, progress.clone()));
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     pub async fn run(mut self, label: &str, text: &str) -> Result<Value> {
         let mut state = State::new();
         let mut effects = JoinSet::new();
-        let (display_progress, mut progress) = watch::channel(());
+        let (display_progress, mut progress) = watch::channel(0);
         let (writes, mut receipts) = tokio::sync::mpsc::channel(2);
         let mut form: Option<questions::Form> = None;
         let mut cancel_open = true;
@@ -1170,16 +1208,17 @@ impl Actor {
         let tx = self.out.tx.clone();
         let mut permit: Option<tokio::sync::mpsc::Permit<Outbound>> = None;
         loop {
-            let was_paused = state.question_watch_paused;
             let commands = state.transition(input, &self.thread, self.prompt_id, self.can_form)?;
-            if state.question_watch_paused && !was_paused {
-                // Discard progress already reported before processing the failure.
-                progress.borrow_and_update();
-            }
-            let mut retired = None;
+            let mut followup = None;
             for cmd in commands {
                 match cmd {
-                    Cmd::Core(call) => self.dispatch(&mut effects, &writes, call, label, text)?,
+                    Cmd::Core(call) => {
+                        if let Some(fact) =
+                            self.dispatch(&mut effects, &writes, call, label, text, &progress)?
+                        {
+                            followup = Some(Input::Effect(fact));
+                        }
+                    }
                     Cmd::Observe(admission) => {
                         let (args, out, thread, terminal) = (
                             self.args.clone(),
@@ -1201,7 +1240,7 @@ impl Actor {
                         state.opening = Some(Frame(frame, Some(token)));
                     }
                     Cmd::Retire => {
-                        retired = Some(Input::Retired(
+                        followup = Some(Input::Retired(
                             form.take()
                                 .and_then(questions::Form::retire)
                                 .map(|frame| Frame(frame, None)),
@@ -1220,14 +1259,14 @@ impl Actor {
                                 message,
                             });
                         if dismissal {
-                            retired = Some(Input::Retired(None));
+                            followup = Some(Input::Retired(None));
                         }
                     }
                     Cmd::Done(value) => return value,
                 }
             }
-            if let Some(retired) = retired {
-                input = retired;
+            if let Some(followup) = followup {
+                input = followup;
                 continue;
             }
             input = tokio::select! {
@@ -1241,7 +1280,7 @@ impl Actor {
                     form.take();
                     Input::Form(answer)
                 }
-                Ok(()) = progress.changed(), if state.question_watch_paused => Input::DisplayProgress,
+                Ok(()) = progress.changed() => Input::ObserverEvent(*progress.borrow_and_update()),
                 Some(receipt) = receipts.recv() => Input::Effect(receipt?),
                 Some(fact) = effects.join_next() => Input::Effect(fact.map_err(|_| "ACP prompt effect failed")??),
                 // Wait for capacity as another input, never from a transition.
@@ -1262,13 +1301,14 @@ async fn receive_form(form: &mut Option<questions::Form>) -> Option<Value> {
 }
 
 impl Call {
-    async fn run(self, args: Args, thread: String) -> Result<Fact> {
+    async fn run(self, args: Args, thread: String, progress: watch::Receiver<u64>) -> Result<Fact> {
         Ok(match self {
             Self::AdmissionWatch(cursor) => {
                 Fact::Watch(events(&args, &thread, cursor.as_deref()).await?)
             }
             Self::QuestionWatch(cursor) => {
-                Fact::QuestionHint(question_hints(&args, &thread, &cursor).await)
+                let result = question_hints(&args, &thread, &cursor).await;
+                Fact::QuestionHint(result, *progress.borrow())
             }
             Self::Resolve(message) => {
                 let exact = args

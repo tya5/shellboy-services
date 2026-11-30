@@ -192,10 +192,13 @@ if argv[2:4] == ['events', 'wait'] and '--output' not in argv and '--change-curs
     hold('watch-resumed', True)
     hold('watch-before-answer', True)
     hold('watch-before-turn-end', True)
+if argv[2:4] == ['events', 'wait'] and '--output' in argv and '--change-cursor' in argv:
+    hold('observer-before-recovery', True)
 if argv[2:5] == ['message', 'get', '--message'] and hold('offer-read-failure', argv[5]):
     sys.exit(1)
 if argv[2:4] == ['history', 'window']:
     hold('display-cut', True)
+    hold('recovery-display-cut', True)
 if argv[2:4] == ['history', 'read'] and (gates / 'candidate-body').exists():
     result = subprocess.run([core, *argv], stdout=subprocess.PIPE)
     body = json.loads(result.stdout)
@@ -205,6 +208,8 @@ if argv[2:4] == ['history', 'read'] and (gates / 'candidate-body').exists():
     sys.exit(result.returncode)
 if argv[2:4] == ['status', '--limit']:
     hold('validation', True)
+    if hold('validation-failure', True):
+        sys.exit(1)
 if argv[2:4] == ['message', 'cancel']:
     result = subprocess.run([core, *argv], stdout=subprocess.PIPE)
     log('withdraw', json.loads(result.stdout))
@@ -727,13 +732,19 @@ os.execv(core, [core, *argv])
         os.write(release_terminal_watch, b'1')
 
         form, ask = open_form(50)
+        observer_held, release_observer = arm('observer-before-recovery')
         failing_watch, release_failure = arm('watch-failure')
         cli('thread', 'set', '--thread', session, '--title', 'Fail only the question watch')
+        assert observer_held.get(timeout=10)
         assert failing_watch.get(timeout=10)
         os.write(release_failure, b'1')
         dismissal(form)
-        cli('thread', 'set', '--thread', session, '--title', 'Display progress after watch failure')
+        cut_held, release_recovery_cut = arm('recovery-display-cut')
+        cli('thread', 'set', '--thread', session, '--title', 'Core event after watch failure')
+        os.write(release_observer, b'1')
+        assert cut_held.get(timeout=10)
         new_form = reopened_form(form, 50)
+        os.write(release_recovery_cut, b'1')
         cli('message', 'reply', '--message', ask['message_id'], '--text', 'Settled after watch recovery.')
         dismissal(new_form)
         allow_question_finish.set()
@@ -753,6 +764,24 @@ os.execv(core, [core, *argv])
         allow_question_finish.set()
         finish(51, 'end_turn')
 
+        form, ask = open_form(52)
+        failed_validation, release_failed_validation = arm('validation-failure')
+        answer_form(form, 'Must not be dispatched.')
+        assert failed_validation.get(timeout=10)
+        os.write(release_failed_validation, b'1')
+        while True:
+            frame = rx()
+            assert frame.get('method') == 'session/update', frame
+            if frame['params']['update'].get('messageId') == ask['message_id']:
+                break
+        assert cli('message', 'get', '--message', ask['message_id'])['reply']['state'] == 'pending'
+        cli('thread', 'set', '--thread', session, '--title', 'Reconsider after validation failure')
+        new_form = reopened_form(form, 52)
+        cli('message', 'reply', '--message', ask['message_id'], '--text', 'Settled after validation recovery.')
+        dismissal(new_form)
+        allow_question_finish.set()
+        finish(52, 'end_turn')
+
         acp.stdin.close()
         assert acp.wait(timeout=10) == 0
         targets = [json.loads(line) for line in interrupts.read_text().splitlines()]
@@ -764,7 +793,7 @@ os.execv(core, [core, *argv])
             (withdrawn, 'cancelled'), (raced, 'already_admitted')], withdrawals
         answers = [value for op, value in writes if op == 'answer']
         assert answers == [settled['message_id'], saved['message_id']], answers
-        print('ACP mock client: 1 passed (project list, bounded load, close, resume, live output, saved History, forms, held-display dismissal, stale discovery, blocked dismissal, queued withdrawal, admission-wins, later page, validation Cancel, dispatched Cancel, terminal dismissal, watch recovery, offer-read recovery)')
+        print('ACP mock client: 1 passed (project list, bounded load, close, resume, live output, saved History, forms, held-display dismissal, stale discovery, blocked dismissal, queued withdrawal, admission-wins, later page, validation Cancel, dispatched Cancel, terminal dismissal, watch recovery with display held, offer-read recovery, pre-dispatch validation failure)')
     finally:
         resume_output.set()
         allow_answer.set()
