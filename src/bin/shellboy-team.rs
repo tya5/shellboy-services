@@ -3,9 +3,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use shellboy_cgi::team_directory::{Receiver, View};
 use std::{
+    collections::BTreeMap,
     env,
     fs::{self, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -351,6 +352,62 @@ fn open_activity(path: &Path) -> Result<fs::File> {
     Ok(file)
 }
 
+#[derive(Deserialize, Serialize)]
+struct Activity {
+    time: u64,
+    request_id: String,
+    from: String,
+    to: String,
+    relation: String,
+    bytes: usize,
+    outcome: String,
+}
+
+fn export_activity(path: &Path) -> Result<()> {
+    let file = fs::File::open(path).map_err(|_| "cannot open activity export input")?;
+    if !file
+        .metadata()
+        .map_err(|_| "cannot inspect activity export input")?
+        .is_file()
+    {
+        return Err("activity export input must be a regular file");
+    }
+    let mut rows = BTreeMap::<String, Activity>::new();
+    let mut skipped = false;
+    for line in BufReader::new(file).split(b'\n') {
+        let line = line.map_err(|_| "cannot read activity export input")?;
+        let Ok(row) = serde_json::from_slice::<Activity>(&line) else {
+            skipped = true;
+            continue;
+        };
+        if exact(Some(&row.request_id)).is_none() {
+            skipped = true;
+            continue;
+        }
+        match rows.entry(row.request_id.clone()) {
+            std::collections::btree_map::Entry::Occupied(mut previous) => {
+                if previous.get().outcome != "accepted" {
+                    previous.insert(row);
+                }
+            }
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(row);
+            }
+        }
+    }
+    if skipped {
+        eprintln!("Skipped malformed activity rows");
+    }
+    let mut output = io::stdout().lock();
+    for row in rows.into_values() {
+        serde_json::to_writer(&mut output, &row).map_err(|_| "cannot write activity export")?;
+        output
+            .write_all(b"\n")
+            .map_err(|_| "cannot write activity export")?;
+    }
+    output.flush().map_err(|_| "cannot write activity export")
+}
+
 fn append_activity(route: &Receiver, request_id: &str, bytes: usize, outcome: &str) -> Result<()> {
     use std::time::{SystemTime, UNIX_EPOCH};
     let time = SystemTime::now()
@@ -359,9 +416,16 @@ fn append_activity(route: &Receiver, request_id: &str, bytes: usize, outcome: &s
         .as_millis() as u64;
     let from = format!("{}/{}", route.team, route.from);
     let to = format!("{}/{}", route.team, route.to);
-    let data = json!({"time": time, "request_id": request_id, "from": from, "to": to,
-        "relation": "ask", "bytes": bytes, "outcome": outcome});
-    let mut row = encode(&data)?;
+    let mut row = serde_json::to_vec(&Activity {
+        time,
+        request_id: request_id.into(),
+        from,
+        to,
+        relation: "ask".into(),
+        bytes,
+        outcome: outcome.into(),
+    })
+    .map_err(|_| "cannot encode activity row")?;
     row.push(b'\n');
     let mut file = open_activity(&route.activity)?;
     file.lock().map_err(|_| "cannot lock activity log")?;
@@ -383,15 +447,18 @@ fn account_admission(
     id: &str,
     bytes: usize,
 ) -> Result<()> {
-    match fs::read_to_string(path) {
-        Ok(saved) if saved == id => Ok(()),
-        Ok(_) => Err("activity confirmation does not match admission"),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            append_activity(route, key, bytes, "accepted")?;
-            save_new(path, id)
-        }
-        Err(_) => Err("cannot read activity confirmation"),
+    if fs::read_to_string(path).is_ok_and(|saved| saved == id) {
+        return Ok(());
     }
+    append_activity(route, key, bytes, "accepted")?;
+    // This marker only suppresses duplicate output. Failure cannot revoke admission.
+    let _ = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
+        .and_then(|mut file| file.write_all(id.as_bytes()).and_then(|()| file.sync_all()));
+    Ok(())
 }
 
 #[derive(Deserialize, Serialize)]
@@ -720,6 +787,7 @@ Byte bounds are request_bytes and answer_bytes (1 through 8192).
   members --view PATH [--json]
   show TEAM/MEMBER --view PATH [--json]
   reach --view PATH [--relation ask] [--incoming] [--json]
+  activity-export PATH    Local: export one JSONL row per request ID.
 ";
 
 async fn run() -> Result<()> {
@@ -744,6 +812,9 @@ async fn run() -> Result<()> {
     let path = args.next().ok_or("missing route config")?;
     if args.next().is_some() {
         return Err("unexpected command arguments");
+    }
+    if mode == "activity-export" {
+        return export_activity(Path::new(&path));
     }
     let c: Config =
         serde_json::from_slice(&fs::read(path).map_err(|_| "cannot read route config")?)

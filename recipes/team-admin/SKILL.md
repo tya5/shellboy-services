@@ -198,6 +198,8 @@ member views and pair-specific routes, then ask the operator to approve
 placement. Use the existing restricted SSH boundary and each person's own
 Studio token link; do not expose links in the directory. The receiver checks
 its installed view, so never treat a roster entry or a stale outgoing view as
-permission. Review the metadata-only activity with the operator, not message
-content. SCIM sync, OIDC, container exec and account revocation workflows are
+permission. Use `shellboy-team activity-export PATH` locally to review one
+metadata row per request ID with the operator. Raw activity can repeat an
+admission after recovery; neither view contains message content. SCIM sync,
+OIDC, container exec and account revocation workflows are
 outside this recipe step.

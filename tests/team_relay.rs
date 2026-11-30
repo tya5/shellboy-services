@@ -487,20 +487,12 @@ async fn health_and_exact_reply_across_two_disposable_owners() {
     let activity_path = root.join("b/activity.jsonl");
     let record = state.join(format!("{key}.message"));
     let before_replay = fs::read_to_string(&activity_path).unwrap();
-    // Simulate a lost activity append and mapping after confirmed admission.
-    // The receipt must win even after the route is revoked.
+    // The append survived, but the confirmation tore before mapping publication.
     fs::remove_file(&record).unwrap();
-    fs::remove_file(state.join(format!("{key}.accounted"))).unwrap();
+    fs::write(state.join(format!("{key}.accounted")), &bid[..8]).unwrap();
     let malformed = "invalid historical activity row";
-    let retained = before_replay
-        .split_inclusive('\n')
-        .filter(|line| {
-            let row: Value = serde_json::from_str(line).unwrap();
-            !(row["request_id"] == key && row["outcome"] == "accepted")
-        })
-        .collect::<String>();
-    assert_ne!(retained, before_replay);
-    fs::write(&activity_path, format!("{malformed}\n{retained}")).unwrap();
+    let original = format!("{malformed}\n{before_replay}");
+    fs::write(&activity_path, &original).unwrap();
     let revoked = render_directory(
         &root,
         "recovery-no-edge",
@@ -513,14 +505,25 @@ async fn health_and_exact_reply_across_two_disposable_owners() {
     assert!(receive(observe())["blocked"].is_string());
     assert_eq!(fs::read_to_string(&record).unwrap(), bid);
     let recovered = fs::read_to_string(&activity_path).unwrap();
-    assert!(recovered.starts_with(&format!("{malformed}\n")));
-    assert!(
-        recovered
-            .lines()
-            .filter(|line| *line != malformed)
-            .map(|line| serde_json::from_str::<Value>(line).unwrap())
-            .any(|row| row["request_id"] == key && row["outcome"] == "accepted")
-    );
+    let repeated: Value =
+        serde_json::from_str(recovered.strip_prefix(&original).unwrap().trim()).unwrap();
+    assert_eq!(repeated["request_id"], key);
+    assert_eq!(repeated["outcome"], "accepted");
+    let export = b
+        .command(TEAM)
+        .arg("activity-export")
+        .arg(&activity_path)
+        .output()
+        .unwrap();
+    assert!(export.status.success());
+    let logical = String::from_utf8(export.stdout).unwrap();
+    let admissions: Vec<Value> = logical
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|row| row["request_id"] == key)
+        .collect();
+    assert_eq!(admissions.len(), 1);
+    assert_eq!(admissions[0]["outcome"], "accepted");
     // Simulate a lost mapping alone: a saved activity row must not duplicate.
     fs::remove_file(&record).unwrap();
     assert!(receive(observe())["blocked"].is_string());

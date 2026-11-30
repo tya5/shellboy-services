@@ -150,17 +150,22 @@ Studio のログインは検証していません。
 
 Current directory checks apply to new work. An already-confirmed Core
 admission can finish under its saved answer bound even after the edge changes.
-A fresh response or recovered receipt records the same accepted activity before
-reply lookup. The receiver uses its private per-request confirmation to avoid
-appending again when restoring a mapping; it never reads the activity log. Core
-admission, activity append, and saving the confirmation are not atomic. An
-interruption after append and before confirmation can leave a duplicate on
-recovery. If Core no longer has a usable receipt and the mapping is missing,
-the receiver refuses to guess.
+A fresh response or recovered receipt records accepted activity before reply
+lookup. The JSONL log is at-least-once: a missing or incomplete confirmation
+can cause another accepted row for the same request ID, but cannot refuse an
+already-confirmed ask. The receiver never reads the log for decisions. Run
+`shellboy-team activity-export PATH` locally against a private activity JSONL
+file to get one row per request ID: the first accepted row wins, otherwise the
+last recorded outcome wins. The export reports malformed rows and skips them
+without changing the raw log. Use the raw log to inspect individual refusals,
+not to count logical admissions. If neither a usable receipt nor a mapping
+remains, the receiver refuses to guess.
 
 現在のディレクトリは新しい依頼に適用します。Core がすでに受理した依頼は、経路が
 変わっても受理時の回答上限で処理します。新しい受理応答でも受理記録からの復旧でも、
-回答の取得前に活動を記録します。対応関係の復旧時には、活動ログを読まず、
-依頼ごとの非公開の確認記録で重複を防ぎます。Core の受理、ログへの追記、確認記録
-の保存は別々です。追記後、確認記録の保存前に中断すると、復旧時に重複する場合が
-あります。対応関係がなく、Core の受理記録も取得できない場合は、推測せず拒否します。
+回答の取得前に活動を記録します。確認記録がないか途中で切れた場合、同じ依頼 ID の
+受理行を再度追記しますが、受理済みの依頼は拒否しません。受信側は判定のために
+ログを読みません。非公開の活動ログに対してローカルで `shellboy-team activity-export PATH`
+を実行すると、依頼 ID ごとに一行を出力します。最初の受理行を優先し、受理がなければ
+最後の結果を返します。不正な行は報告して除外し、元のログは変更しません。個々の拒否は
+元のログで確認できます。対応関係も Core の受理記録も取得できない場合は、推測せず拒否します。
