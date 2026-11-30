@@ -10,7 +10,7 @@ const UNAVAILABLE: &str = "directory_unavailable";
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Request {
     Publish {
-        members: String,
+        members: Option<String>,
         policy: String,
     },
     Reach {
@@ -28,6 +28,8 @@ pub(super) enum Request {
         operation: String,
         message: String,
     },
+    SetDeny { member: String, deny: bool },
+    Entitlements { after: i64 },
     Activity {
         after: i64,
     },
@@ -86,6 +88,9 @@ pub(super) async fn call<T: serde::de::DeserializeOwned>(
             "invalid_directory_input" => "invalid_directory_input",
             "rejected-no-edge" => "rejected-no-edge",
             "rejected-inactive" => "rejected-inactive",
+            "source_owned_by_scim" => "source_owned_by_scim",
+            "unknown_member" => "unknown_member",
+            "member_inactive" => "member_inactive",
             "too-large" => "too-large",
             _ => UNAVAILABLE,
         }),

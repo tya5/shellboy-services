@@ -41,11 +41,14 @@ enum Action {
         #[arg(long)]
         config: PathBuf,
     },
+    Disable { member: String, #[arg(long)] socket: PathBuf },
+    Enable { member: String, #[arg(long)] socket: PathBuf },
+    EntitlementExport { #[arg(long)] socket: PathBuf },
     Publish {
         #[arg(long)]
         socket: PathBuf,
         #[arg(long)]
-        members: PathBuf,
+        members: Option<PathBuf>,
         #[arg(long)]
         policy: PathBuf,
     },
@@ -91,7 +94,7 @@ async fn run(action: Action) -> Result<()> {
             let reply: serde_json::Value = call(
                 &socket,
                 Request::Publish {
-                    members: read(&members)?,
+                    members: members.as_deref().map(read).transpose()?,
                     policy: read(&policy)?,
                 },
             )
@@ -99,21 +102,21 @@ async fn run(action: Action) -> Result<()> {
             println!("{reply}");
             Ok(())
         }
-        Action::ActivityExport { socket } => {
+        Action::Disable {ref member, ref socket} | Action::Enable {ref member, ref socket} => {
+            let reply: serde_json::Value = call(socket, Request::SetDeny{member:member.clone(), deny:matches!(action,Action::Disable{..})}).await?;
+            println!("{reply}");
+            Ok(())
+        }
+        Action::ActivityExport {ref socket} | Action::EntitlementExport {ref socket} => {
             live_platform()?;
             let mut after = 0;
             loop {
-                let page: Page = call(&socket, Request::Activity { after }).await?;
-                for row in page.entries {
-                    println!("{row}");
-                }
-                let Some(last) = page.last else {
-                    return Ok(());
-                };
-                if last <= after {
-                    return Err("directory_unavailable");
-                }
-                after = last;
+                let request = if matches!(action,Action::EntitlementExport{..}) { Request::Entitlements{after} } else { Request::Activity{after} };
+                let page: Page = call(socket,request).await?;
+                for row in page.entries { println!("{row}"); }
+                let Some(last)=page.last else { return Ok(()); };
+                if last <= after { return Err("directory_unavailable"); }
+                after=last;
             }
         }
         Action::Render {
