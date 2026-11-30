@@ -147,3 +147,13 @@ tested.
 一時オーナー 2 つ、ループバックの模擬モデル、固定受信コマンドの直接起動を使い、
 `team_relay` の 2 件が成功しました。実際の SSH、稼働中のオーナー、実モデル、
 Studio のログインは検証していません。
+
+A confirmed fresh Core admission is logged before reply lookup. Replaying or
+reconciling a saved handoff does not log a second admission. If the admission
+response or activity write is lost, the log is not proof that Core did not
+admit the ask; those operations are not atomic.
+
+Core が新しい依頼を受理したと確認できた時点で、回答を取得する前に記録します。
+保存済みの引き渡しを照会・復旧しても、受理は再記録しません。受理の応答や
+活動ログへの書き込みが失われた場合、ログに記録がなくても未受理とは限りません。
+Core の受理とログへの書き込みは不可分ではありません。

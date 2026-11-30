@@ -286,48 +286,50 @@ async fn receive_ask(c: &Config, m: Value) -> Result<Value> {
     };
     let request_bytes = Config::bound(c.request_bytes)?;
     let answer_bytes = Config::bound(c.answer_bytes)?;
+    let text = submitting
+        .then(|| m["text"].as_str().ok_or("invalid bridge request"))
+        .transpose()?;
     let Some(route) = &c.directory else {
-        return exchange_ask(c, &m, key, submitting, request_bytes, answer_bytes).await;
+        return exchange_ask(c, key, text, request_bytes, answer_bytes, None).await;
     };
-    let bytes = if submitting {
-        m["text"].as_str().ok_or("invalid bridge request")?.len()
-    } else {
-        0
-    };
-    let current = route.authorize();
-    if let (false, Ok(bounds)) = (submitting, current) {
-        return exchange_ask(
-            c,
-            &m,
-            key,
-            false,
-            request_bytes,
-            answer_bytes.min(bounds.answer_bytes),
-        )
-        .await;
-    }
-    let mut audit = open_activity(&route.activity)?;
-    let (outcome, result) = match current {
-        Err(reason @ ("rejected-no-edge" | "rejected-inactive")) => (reason, Err(reason)),
-        Err(reason) => ("failed", Err(reason)),
+    let bytes = text.map_or(0, str::len);
+    match route.authorize() {
+        Err(reason) => {
+            let outcome = match reason {
+                "rejected-no-edge" | "rejected-inactive" => reason,
+                _ => "failed",
+            };
+            append_activity(
+                &mut open_activity(&route.activity)?,
+                route,
+                key,
+                bytes,
+                outcome,
+            )?;
+            Err(reason)
+        }
         Ok(bounds) if bytes > request_bytes.min(bounds.request_bytes) => {
-            ("too-large", Err("request exceeds the route byte bound"))
+            append_activity(
+                &mut open_activity(&route.activity)?,
+                route,
+                key,
+                bytes,
+                "too-large",
+            )?;
+            Err("request exceeds the route byte bound")
         }
         Ok(bounds) => {
-            let result = exchange_ask(
+            exchange_ask(
                 c,
-                &m,
                 key,
-                true,
+                text,
                 request_bytes.min(bounds.request_bytes),
                 answer_bytes.min(bounds.answer_bytes),
+                Some(route),
             )
-            .await;
-            (if result.is_ok() { "accepted" } else { "failed" }, result)
+            .await
         }
-    };
-    append_activity(&mut audit, route, key, bytes, outcome)?;
-    result
+    }
 }
 
 fn open_activity(path: &Path) -> Result<fs::File> {
@@ -335,7 +337,12 @@ fn open_activity(path: &Path) -> Result<fs::File> {
         return Err("activity path must be absolute");
     }
     let mut options = OpenOptions::new();
-    options.create(true).append(true);
+    options.create(true);
+    // Windows append-only handles cannot take the whole-file lock.
+    #[cfg(windows)]
+    options.write(true).truncate(false);
+    #[cfg(not(windows))]
+    options.append(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -375,18 +382,25 @@ fn append_activity(
     let mut row = encode(&data)?;
     row.push(b'\n');
     file.lock()
-        .and_then(|()| file.write_all(&row))
+        .and_then(|()| {
+            #[cfg(windows)]
+            {
+                use std::io::{Seek, SeekFrom};
+                file.seek(SeekFrom::End(0))?;
+            }
+            file.write_all(&row)
+        })
         .and_then(|()| file.sync_data())
         .map_err(|_| "cannot append activity record")
 }
 
 async fn exchange_ask(
     c: &Config,
-    m: &Value,
     key: &str,
-    submitting: bool,
+    submission: Option<&str>,
     request_bytes: usize,
     answer_bytes: usize,
+    route: Option<&Receiver>,
 ) -> Result<Value> {
     let state = c
         .state_dir
@@ -405,7 +419,7 @@ async fn exchange_ask(
     let mapped = state.join(format!("{key}.message"));
     let op = match fs::read_to_string(&intent) {
         Ok(op) => op,
-        Err(e) if e.kind() == io::ErrorKind::NotFound && !submitting => {
+        Err(e) if e.kind() == io::ErrorKind::NotFound && submission.is_none() => {
             if mapped
                 .try_exists()
                 .map_err(|_| "cannot inspect handoff mapping")?
@@ -421,10 +435,12 @@ async fn exchange_ask(
             {
                 return Err("handoff intent is missing");
             }
-            let text = m["text"]
-                .as_str()
+            let text = submission
                 .filter(|s| s.len() <= request_bytes)
                 .ok_or("request exceeds the route byte bound")?;
+            let mut audit = route
+                .map(|route| open_activity(&route.activity))
+                .transpose()?;
             // A read supplies a fresh same-instance operation ID. No mutation occurs before recording it.
             let observed = cli(c, &["status", "--limit", "1"], "", None).await?;
             let op = observed["operation_id"]
@@ -448,6 +464,11 @@ async fn exchange_ask(
             .await?;
             let id =
                 exact(accepted["result"]["message_id"].as_str()).ok_or("missing admission ID")?;
+            // Record the fresh confirmed admission, not the message/reply lookup.
+            // An existing intent is reconciled below without another delivery row.
+            if let (Some(route), Some(audit)) = (route, &mut audit) {
+                append_activity(audit, route, key, text.len(), "accepted")?;
+            }
             save_new(&mapped, id)?;
             op.into()
         }

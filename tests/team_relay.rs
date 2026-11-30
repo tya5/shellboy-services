@@ -465,6 +465,37 @@ async fn health_and_exact_reply_across_two_disposable_owners() {
     assert!(String::from_utf8_lossy(&blocked.stderr).contains("byte bound"));
     assert_eq!(a.message(&key)["reply"]["state"], "pending");
 
+    // Re-submit the same admitted ask while its reply is still over the bound.
+    // A lookup error is visible to the caller but cannot add a delivery row.
+    let activity_path = root.join("b/activity.jsonl");
+    let before_replay = fs::read(&activity_path).unwrap();
+    let mut replay = b
+        .command(TEAM)
+        .arg("receive-ask")
+        .arg(&receiver)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    replay
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            json!({"kind":"ask", "ask":key, "text":"remote_fixture_two"})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+    let replay = replay.wait_with_output().unwrap();
+    assert!(replay.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&replay.stdout).unwrap()["blocked"],
+        "saved message exceeds the route byte bound"
+    );
+    assert_eq!(fs::read(&activity_path).unwrap(), before_replay);
+    assert_eq!(b.message(&bid)["reply"]["state"], "replied");
+
     let denied_key = "00000000-0000-0000-0000-000000000003";
     let pending =
         || b.cli(&["message", "list", "--awaiting", "--owed-by-thread", &bt])["items"].clone();
