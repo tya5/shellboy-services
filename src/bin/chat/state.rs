@@ -131,11 +131,6 @@ impl Store {
         self.save(next, self.retired_through)
     }
 
-    #[cfg(test)]
-    pub fn seed_fixture(&mut self, entries: BTreeMap<String, Entry>) -> Result<()> {
-        self.save(entries, 0)
-    }
-
     fn save(&mut self, entries: BTreeMap<String, Entry>, retired_through: u64) -> Result<()> {
         if entries.len() > MAX_ENTRIES {
             return Err("Chat state is full; stop and reconcile before accepting more events");
@@ -185,4 +180,61 @@ fn options() -> OpenOptions {
         opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     opts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expires_completed_work_at_capacity_without_reopening_old_deliveries() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let hours = MIN_REPLAY_WINDOW_HOURS;
+        let now = 200_000;
+        let old = cutoff(now, hours);
+        let entry = |created, phase| Entry {
+            created,
+            thread: "fixture-thread".into(),
+            operation: "fixture.0:ask".into(),
+            channel: "fixture-channel".into(),
+            parent: "fixture-parent".into(),
+            phase,
+        };
+        let mut entries: BTreeMap<_, _> = (0..MAX_ENTRIES - 1)
+            .map(|index| {
+                let phase = match index % 3 {
+                    0 => Phase::Admitting,
+                    1 => Phase::Waiting {
+                        message: "fixture-message".into(),
+                    },
+                    _ => Phase::Posting {
+                        message: "fixture-message".into(),
+                    },
+                };
+                (index.to_string(), entry(old, phase))
+            })
+            .collect();
+        entries.insert("completed".into(), entry(old, Phase::Finished));
+        store.save(entries, 0).unwrap();
+
+        assert!(
+            store
+                .admit("fresh".into(), entry(now, Phase::Admitting), now - 1, hours)
+                .is_err()
+        );
+        store
+            .admit("fresh".into(), entry(now, Phase::Admitting), now, hours)
+            .unwrap();
+        assert!(
+            store
+                .admit("extra".into(), entry(now, Phase::Admitting), now, hours)
+                .is_err()
+        );
+        drop(store);
+
+        let reopened = Store::open(dir.path()).unwrap();
+        assert!(!reopened.allows_new(old, now, hours + 1));
+        assert!(reopened.allows_new(now, now, hours + 1));
+    }
 }
