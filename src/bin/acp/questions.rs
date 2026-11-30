@@ -1,18 +1,37 @@
 //! The prompt owns its one active form, discovery continuation, and answer admission.
-use super::{Args, Output, Result, send, string};
+use super::{Args, Result, string};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicU8, Ordering},
+    },
 };
 use tokio::sync::oneshot;
 
 pub type Responses = Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>;
 
+#[derive(Default)]
+pub struct Publication(AtomicU8);
+
+impl Publication {
+    pub fn begin(&self) -> bool {
+        self.0
+            .compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    fn retire(&self) -> bool {
+        self.0.swap(2, Ordering::Relaxed) == 1
+    }
+}
+
 pub struct Form {
-    id: String,
+    pub id: String,
     pub ask: String,
     responses: Responses,
+    published: Arc<Publication>,
     pub answer: oneshot::Receiver<Value>,
 }
 
@@ -23,33 +42,32 @@ impl Drop for Form {
 }
 
 impl Form {
-    pub fn cancel_frame(&self) -> Value {
-        json!({"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":self.id}})
+    pub fn open(responses: &Responses, id: String, ask: String) -> Self {
+        let (route, answer) = oneshot::channel();
+        responses.lock().unwrap().insert(id.clone(), route);
+        Self {
+            id,
+            ask,
+            responses: responses.clone(),
+            published: Arc::new(Publication::default()),
+            answer,
+        }
     }
-}
 
-pub async fn present(
-    out: &Output,
-    responses: &Responses,
-    id: String,
-    thread: &str,
-    ask: String,
-    question: String,
-) -> Result<Form> {
-    let (route, answer) = oneshot::channel();
-    responses.lock().unwrap().insert(id.clone(), route);
-    let form = Form {
-        id,
-        ask,
-        responses: responses.clone(),
-        answer,
-    };
-    send(out, json!({
-        "jsonrpc":"2.0", "id":form.id, "method":"elicitation/create",
-        "params":{"sessionId":thread,"mode":"form","message":question,
-            "requestedSchema":{"type":"object","properties":{"reply":{"type":"string"}},"required":["reply"]}}
-    })).await?;
-    Ok(form)
+    pub fn presentation(&self, thread: &str, question: String) -> (Value, Weak<Publication>) {
+        let message = json!({
+            "jsonrpc":"2.0", "id":self.id, "method":"elicitation/create",
+            "params":{"sessionId":thread,"mode":"form","message":question,
+                "requestedSchema":{"type":"object","properties":{"reply":{"type":"string"}},"required":["reply"]}}
+        });
+        (message, Arc::downgrade(&self.published))
+    }
+
+    pub fn retire(self) -> Option<Value> {
+        self.published.retire().then(
+            || json!({"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":self.id}}),
+        )
+    }
 }
 
 pub fn accepted(frame: &Value) -> Option<String> {
