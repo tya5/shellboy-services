@@ -452,6 +452,7 @@ enum Input {
     Form(Option<Value>),
     Effect(Fact),
     OutputReady,
+    Retired(Option<Frame>),
 }
 
 enum Call {
@@ -470,12 +471,13 @@ enum Call {
 
 enum Fact {
     Watch(Value),
+    QuestionHint(Result<Value>),
     Sent(Value),
     Resolved(String, Value),
     Withdrawn(String, Value),
     Interrupted,
-    TurnObserved(Value),
-    OfferChecked(String, bool),
+    TurnObserved(Result<Value>),
+    OfferChecked(String, Result<bool>),
     DisplayDone(Result<Value>),
     Discovered(u64, questions::Scan, Result<Value>),
     Validated(String, Validation, Result<Value>),
@@ -489,7 +491,7 @@ enum Cmd {
     Observe(Admission),
     Register { id: String, text: String },
     Retire,
-    Output(Frame),
+    Output { frame: Frame, dismissal: bool },
     Done(Result<Value>),
 }
 
@@ -520,6 +522,9 @@ struct State {
     watch: bool,
     cursor: Option<String>,
     admission_dirty: bool,
+    questions_active: bool,
+    question_watch_failed: bool,
+    retiring: bool,
     turn_dirty: bool,
     turn_reading: bool,
     offer_dirty: bool,
@@ -548,6 +553,9 @@ impl State {
             watch: false,
             cursor: None,
             admission_dirty: false,
+            questions_active: false,
+            question_watch_failed: false,
+            retiring: false,
             turn_dirty: false,
             turn_reading: false,
             offer_dirty: false,
@@ -578,6 +586,7 @@ impl State {
     }
 
     fn saved_hint(&mut self) {
+        self.questions_active = !self.cancel && self.saved_turn.as_ref().is_none_or(live);
         self.turn_dirty = true;
         self.offer_dirty = true;
         self.discovery.mark_dirty();
@@ -586,6 +595,7 @@ impl State {
     fn retire(&mut self, cmds: &mut Vec<Cmd>) {
         self.opening = None;
         if self.offer.take().is_some() {
+            self.retiring = true;
             cmds.push(Cmd::Retire);
         }
         if matches!(self.answer, Some(Answer::Validating { .. })) {
@@ -593,8 +603,21 @@ impl State {
         }
     }
 
+    fn close_questions(&mut self, cmds: &mut Vec<Cmd>) {
+        self.questions_active = false;
+        self.turn_dirty = false;
+        self.offer_dirty = false;
+        self.discovery.suspend();
+        self.retire(cmds);
+    }
+
+    fn questions_closed(&self) -> bool {
+        !self.questions_active && !self.retiring && self.offer.is_none() && self.dismissal.is_none()
+    }
+
     fn accepting(&self) -> bool {
-        !self.cancel
+        self.questions_active
+            && !self.retiring
             && matches!(self.phase, Phase::Following(_))
             && self.saved_turn.as_ref().is_some_and(live)
     }
@@ -632,16 +655,23 @@ impl State {
             }
             Input::Cancel => {
                 self.cancel = true;
-                self.retire(&mut cmds);
+                self.close_questions(&mut cmds);
+            }
+            Input::Retired(dismissal) => {
+                self.retiring = dismissal.is_some();
+                self.dismissal = dismissal;
             }
             Input::OutputReady => {
-                let frame = self
-                    .dismissal
-                    .take()
-                    .or_else(|| self.opening.take())
-                    .or_else(|| self.notice.take());
-                if let Some(frame) = frame {
-                    cmds.push(Cmd::Output(frame));
+                if let Some(frame) = self.dismissal.take() {
+                    cmds.push(Cmd::Output {
+                        frame,
+                        dismissal: true,
+                    });
+                } else if let Some(frame) = self.opening.take().or_else(|| self.notice.take()) {
+                    cmds.push(Cmd::Output {
+                        frame,
+                        dismissal: false,
+                    });
                 }
             }
             Input::Form(response) => {
@@ -649,7 +679,6 @@ impl State {
                     return Ok(cmds);
                 };
                 self.opening = None;
-                cmds.push(Cmd::Retire);
                 if self.accepting()
                     && let Phase::Following(turn) = &self.phase
                     && let Some(text) = response.and_then(|v| questions::accepted(&v))
@@ -667,163 +696,191 @@ impl State {
                     });
                 }
             }
-            Input::Effect(fact) => {
-                match fact {
-                    Fact::Watch(event) => {
-                        self.watch = false;
-                        let cursor = string(&event, "change_cursor")?.to_owned();
-                        self.cursor = Some(cursor);
-                        match self.phase {
-                            Phase::Baseline => {
-                                self.phase = Phase::Sending;
-                                cmds.push(Cmd::Core(Call::Send));
-                            }
-                            Phase::Queued(_) | Phase::Withdrawing(_) => {
-                                self.admission_event = event;
-                                self.admission_dirty = true;
-                            }
-                            Phase::Following(_)
+            Input::Effect(fact) => match fact {
+                Fact::Watch(event) => {
+                    self.watch = false;
+                    let cursor = string(&event, "change_cursor")?.to_owned();
+                    self.cursor = Some(cursor);
+                    match self.phase {
+                        Phase::Baseline => {
+                            self.phase = Phase::Sending;
+                            cmds.push(Cmd::Core(Call::Send));
+                        }
+                        Phase::Queued(_) | Phase::Withdrawing(_) => {
+                            self.admission_event = event;
+                            self.admission_dirty = true;
+                        }
+                        _ => (),
+                    }
+                }
+                Fact::QuestionHint(result) => {
+                    self.watch = false;
+                    if matches!(self.phase, Phase::Following(_)) {
+                        match result.and_then(|event| {
+                            Ok((string(&event, "change_cursor")?.to_owned(), event))
+                        }) {
+                            Ok((cursor, event)) => {
+                                self.cursor = Some(cursor);
                                 if matches!(
                                     event["status"].as_str(),
                                     Some("changed" | "resync_required")
-                                ) =>
-                            {
-                                self.saved_hint()
+                                ) {
+                                    self.saved_hint();
+                                }
                             }
-                            _ => (),
+                            Err(_) => {
+                                self.question_watch_failed = true;
+                                self.close_questions(&mut cmds);
+                            }
                         }
                     }
-                    Fact::Sent(receipt) => {
-                        if receipt["thread_id"] != thread {
-                            return Err("Shellboy did not confirm the requested Thread".into());
+                }
+                Fact::Sent(receipt) => {
+                    if receipt["thread_id"] != thread {
+                        return Err("Shellboy did not confirm the requested Thread".into());
+                    }
+                    if let Some(turn) = receipt["turn_id"].as_str() {
+                        self.follow(turn, &mut cmds)?;
+                    } else {
+                        self.phase = Phase::Queued(string(&receipt, "message_id")?.into());
+                        self.admission_dirty = true;
+                    }
+                }
+                Fact::Resolved(message, exact) => {
+                    self.resolving = false;
+                    if self.phase == Phase::Queued(message.clone()) {
+                        if exact["message_id"] != message || exact["thread_id"] != thread {
+                            return Err("Queued message ownership changed".into());
                         }
-                        if let Some(turn) = receipt["turn_id"].as_str() {
+                        if let Some(turn) = exact["turn_id"].as_str() {
                             self.follow(turn, &mut cmds)?;
-                        } else {
-                            self.phase = Phase::Queued(string(&receipt, "message_id")?.into());
+                        }
+                    }
+                }
+                Fact::Withdrawn(message, receipt) => {
+                    match receipt["items"][0]["outcome"].as_str() {
+                        Some("cancelled") => {
+                            self.phase = Phase::Done;
+                            self.completion = Some(Ok(cancelled()));
+                        }
+                        Some("already_admitted") => {
+                            self.phase = Phase::Queued(message);
+                            self.withdrew = true;
                             self.admission_dirty = true;
                         }
-                    }
-                    Fact::Resolved(message, exact) => {
-                        self.resolving = false;
-                        if self.phase == Phase::Queued(message.clone()) {
-                            if exact["message_id"] != message || exact["thread_id"] != thread {
-                                return Err("Queued message ownership changed".into());
-                            }
-                            if let Some(turn) = exact["turn_id"].as_str() {
-                                self.follow(turn, &mut cmds)?;
-                            }
+                        _ => {
+                            return Err(
+                                "Shellboy did not confirm withdrawal of the queued prompt".into()
+                            );
                         }
                     }
-                    Fact::Withdrawn(message, receipt) => {
-                        match receipt["items"][0]["outcome"].as_str() {
-                            Some("cancelled") => {
-                                self.phase = Phase::Done;
-                                self.completion = Some(Ok(cancelled()));
+                }
+                Fact::Interrupted => self.interrupting = false,
+                Fact::TurnObserved(result) => {
+                    self.turn_reading = false;
+                    match result {
+                        Ok(state) => {
+                            if !live(&state) {
+                                self.close_questions(&mut cmds);
                             }
-                            Some("already_admitted") => {
-                                self.phase = Phase::Queued(message);
-                                self.withdrew = true;
-                                self.admission_dirty = true;
+                            self.saved_turn = Some(state);
+                        }
+                        Err(_) if self.questions_active => self.close_questions(&mut cmds),
+                        Err(_) => (),
+                    }
+                }
+                Fact::OfferChecked(id, result) => {
+                    self.offer_reading = false;
+                    if self.offer.as_ref().is_some_and(|offer| offer.id == id) {
+                        match result {
+                            Ok(false) => self.retire(&mut cmds),
+                            Ok(true) => (),
+                            Err(_) => self.close_questions(&mut cmds),
+                        }
+                    }
+                }
+                Fact::DisplayDone(result) => {
+                    self.close_questions(&mut cmds);
+                    self.phase = Phase::Done;
+                    self.completion = Some(result);
+                }
+                Fact::Discovered(generation, step, value) => {
+                    if let Phase::Following(turn) = &self.phase {
+                        match self
+                            .discovery
+                            .complete(generation, step, value, thread, turn)
+                        {
+                            Err(_) => self.close_questions(&mut cmds),
+                            Ok(Some((ask, text))) if self.accepting() => {
+                                if can_form {
+                                    self.next_offer += 1;
+                                    let id = format!("shellboy-form-{prompt}-{}", self.next_offer);
+                                    self.offer = Some(Offer {
+                                        id: id.clone(),
+                                        ask: ask.clone(),
+                                    });
+                                    self.offer_dirty = false;
+                                    cmds.push(Cmd::Register { id, text });
+                                } else {
+                                    self.notice(thread, &ask, &format!("Question for you: {text}\n\nReply to this question in Shellboy."));
+                                }
                             }
-                            _ => {
-                                return Err(
-                                    "Shellboy did not confirm withdrawal of the queued prompt"
-                                        .into(),
+                            Ok(_) => (),
+                        }
+                    }
+                }
+                Fact::Validated(id, stage, result) => {
+                    if self.accepting()
+                        && let Phase::Following(turn) = &self.phase
+                        && let Some(Answer::Validating {
+                            id: current,
+                            ask,
+                            text,
+                        }) = &self.answer
+                        && *current == id
+                    {
+                        let next =
+                            result.and_then(|value| stage.advance(&value, thread, turn, ask));
+                        match next {
+                            Ok(ValidationNext::Read(step)) => cmds.push(Cmd::Core(Call::Validate(
+                                id,
+                                turn.clone(),
+                                ask.clone(),
+                                step,
+                            ))),
+                            Ok(ValidationNext::Dispatch(operation)) => {
+                                cmds.push(Cmd::Core(Call::Reply(
+                                    id.clone(),
+                                    ask.clone(),
+                                    operation,
+                                    text.clone(),
+                                )));
+                                self.answer = Some(Answer::Dispatched {
+                                    id,
+                                    ask: ask.clone(),
+                                });
+                            }
+                            Ok(ValidationNext::Settled) => self.answer = None,
+                            Err(_) => {
+                                let ask = ask.clone();
+                                self.close_questions(&mut cmds);
+                                self.notice(
+                                    thread,
+                                    &ask,
+                                    "No reply was sent. Check the question in Shellboy.",
                                 );
                             }
                         }
                     }
-                    Fact::Interrupted => self.interrupting = false,
-                    Fact::TurnObserved(state) => {
-                        self.turn_reading = false;
-                        if !live(&state) {
-                            self.retire(&mut cmds);
-                        }
-                        self.saved_turn = Some(state);
-                    }
-                    Fact::OfferChecked(id, eligible) => {
-                        self.offer_reading = false;
-                        if !eligible && self.offer.as_ref().is_some_and(|offer| offer.id == id) {
-                            self.retire(&mut cmds);
-                        }
-                    }
-                    Fact::DisplayDone(result) => {
-                        self.retire(&mut cmds);
-                        self.phase = Phase::Done;
-                        self.completion = Some(result);
-                    }
-                    Fact::Discovered(generation, step, value) => {
-                        if self.accepting()
-                            && let Phase::Following(turn) = &self.phase
-                            && let Some((ask, text)) = self
-                                .discovery
-                                .complete(generation, step, value, thread, turn)?
-                        {
-                            if can_form {
-                                self.next_offer += 1;
-                                let id = format!("shellboy-form-{prompt}-{}", self.next_offer);
-                                self.offer = Some(Offer {
-                                    id: id.clone(),
-                                    ask: ask.clone(),
-                                });
-                                self.offer_dirty = false;
-                                cmds.push(Cmd::Register { id, text });
-                            } else {
-                                self.notice(thread, &ask, &format!("Question for you: {text}\n\nReply to this question in Shellboy."));
-                            }
-                        }
-                    }
-                    Fact::Validated(id, stage, result) => {
-                        if self.accepting()
-                            && let Phase::Following(turn) = &self.phase
-                            && let Some(Answer::Validating {
-                                id: current,
-                                ask,
-                                text,
-                            }) = &self.answer
-                            && *current == id
-                        {
-                            let next =
-                                result.and_then(|value| stage.advance(&value, thread, turn, ask));
-                            match next {
-                                Ok(ValidationNext::Read(step)) => cmds.push(Cmd::Core(
-                                    Call::Validate(id, turn.clone(), ask.clone(), step),
-                                )),
-                                Ok(ValidationNext::Dispatch(operation)) => {
-                                    cmds.push(Cmd::Core(Call::Reply(
-                                        id.clone(),
-                                        ask.clone(),
-                                        operation,
-                                        text.clone(),
-                                    )));
-                                    self.answer = Some(Answer::Dispatched {
-                                        id,
-                                        ask: ask.clone(),
-                                    });
-                                }
-                                Ok(ValidationNext::Settled) => self.answer = None,
-                                Err(_) => {
-                                    let ask = ask.clone();
-                                    self.answer = None;
-                                    self.notice(
-                                        thread,
-                                        &ask,
-                                        "No reply was sent. Check the question in Shellboy.",
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    Fact::Replied(id, outcome) => {
-                        if matches!(&self.answer, Some(Answer::Dispatched { id: current, .. }) if *current == id)
-                            && let Some(Answer::Dispatched { ask, .. }) = self.answer.take()
-                        {
-                            self.notice(thread, &ask, reply_notice(outcome));
-                        }
+                }
+                Fact::Replied(id, outcome) => {
+                    if matches!(&self.answer, Some(Answer::Dispatched { id: current, .. }) if *current == id)
+                        && let Some(Answer::Dispatched { ask, .. }) = self.answer.take()
+                    {
+                        self.notice(thread, &ask, reply_notice(outcome));
                     }
                 }
-            }
+            },
         }
 
         match &self.phase {
@@ -852,7 +909,8 @@ impl State {
                     // Deliver the admitted interrupt before planning any fallible observation.
                     return Ok(cmds);
                 }
-                if self.turn_dirty
+                if self.questions_active
+                    && self.turn_dirty
                     && !self.turn_reading
                     && self.saved_turn.as_ref().is_none_or(live)
                 {
@@ -887,9 +945,15 @@ impl State {
         }
         if !self.watch {
             let watch = match self.phase {
-                Phase::Following(_) => Some(Call::QuestionWatch(
-                    self.cursor.clone().ok_or("Missing watch cursor")?,
-                )),
+                Phase::Following(_)
+                    if !self.question_watch_failed
+                        && !self.cancel
+                        && self.saved_turn.as_ref().is_none_or(live) =>
+                {
+                    Some(Call::QuestionWatch(
+                        self.cursor.clone().ok_or("Missing watch cursor")?,
+                    ))
+                }
                 Phase::Queued(_) if !self.resolving && !self.admission_dirty => {
                     Some(Call::AdmissionWatch(self.cursor.clone()))
                 }
@@ -900,7 +964,8 @@ impl State {
                 cmds.push(Cmd::Core(watch));
             }
         }
-        if !self.output_ready()
+        if self.questions_closed()
+            && !self.output_ready()
             && !self.interrupting
             && let Some(done) = self.completion.take()
         {
@@ -1083,6 +1148,7 @@ impl Actor {
         let mut permit: Option<tokio::sync::mpsc::Permit<Outbound>> = None;
         loop {
             let commands = state.transition(input, &self.thread, self.prompt_id, self.can_form)?;
+            let mut retired = None;
             for cmd in commands {
                 match cmd {
                     Cmd::Core(call) => self.dispatch(&mut effects, &writes, call, label, text)?,
@@ -1106,11 +1172,16 @@ impl Actor {
                         state.opening = Some(Frame(frame, Some(token)));
                     }
                     Cmd::Retire => {
-                        if let Some(frame) = form.take().and_then(questions::Form::retire) {
-                            state.dismissal = Some(Frame(frame, None));
-                        }
+                        retired = Some(Input::Retired(
+                            form.take()
+                                .and_then(questions::Form::retire)
+                                .map(|frame| Frame(frame, None)),
+                        ));
                     }
-                    Cmd::Output(Frame(message, offer)) => {
+                    Cmd::Output {
+                        frame: Frame(message, offer),
+                        dismissal,
+                    } => {
                         permit
                             .take()
                             .expect("output command has a slot")
@@ -1119,9 +1190,16 @@ impl Actor {
                                 offer,
                                 message,
                             });
+                        if dismissal {
+                            retired = Some(Input::Retired(None));
+                        }
                     }
                     Cmd::Done(value) => return value,
                 }
+            }
+            if let Some(retired) = retired {
+                input = retired;
+                continue;
             }
             input = tokio::select! {
                 biased;
@@ -1160,7 +1238,7 @@ impl Call {
                 Fact::Watch(events(&args, &thread, cursor.as_deref()).await?)
             }
             Self::QuestionWatch(cursor) => {
-                Fact::Watch(question_hints(&args, &thread, &cursor).await?)
+                Fact::QuestionHint(question_hints(&args, &thread, &cursor).await)
             }
             Self::Resolve(message) => {
                 let exact = args
@@ -1168,12 +1246,13 @@ impl Call {
                     .await?;
                 Fact::Resolved(message, exact)
             }
-            Self::ObserveTurn(turn) => Fact::TurnObserved(turn_state(&args, &thread, &turn).await?),
+            Self::ObserveTurn(turn) => Fact::TurnObserved(turn_state(&args, &thread, &turn).await),
             Self::CheckOffer(id, ask, turn) => {
-                let item = args
+                let result = args
                     .cli(&["message", "get", "--message", &ask], None)
-                    .await?;
-                Fact::OfferChecked(id, questions::eligible(&item, &thread, &turn, &ask))
+                    .await
+                    .map(|item| questions::eligible(&item, &thread, &turn, &ask));
+                Fact::OfferChecked(id, result)
             }
             Self::Discover(generation, step) => {
                 let value = step.read(&args, &thread).await;
