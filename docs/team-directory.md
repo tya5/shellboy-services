@@ -147,3 +147,132 @@ tested.
 一時オーナー 2 つ、ループバックの模擬モデル、固定受信コマンドの直接起動を使い、
 `team_relay` の 2 件が成功しました。実際の SSH、稼働中のオーナー、実モデル、
 Studio のログインは検証していません。
+
+## Live directory and SCIM / ライブディレクトリと SCIM
+
+`render` still writes a new staging directory; it does not change admission on
+its own. To manage live files on one host, run `publish`, `serve`, `disable
+MEMBER`, and `enable MEMBER` with the same absolute `--members`, `--policy`,
+`--output`, and `--state` paths. Each command takes `--actor LABEL`; for `serve`
+this is the configured name of the bearer client, not a request header. Keep
+`--state` and inputs in admin-controlled locations outside the generated output.
+The state and output directories must exist. Reserve the output root for
+`owners.json` and generated member subtrees; don't place hand-managed routes or
+owner data there. On Unix, pre-create reader-facing directories with appropriate
+private groups and setgid inheritance: grant Studio read access to `owners.json`
+and each receiver/member only the paths it needs. Files are replaced with mode
+`0640`; directory-created subdirectories default to `0700`. Readers must not be
+able to write any of those directories. Use one state directory per output root
+and do not replace its lock file. The local JSON source still works without an
+IdP. Do not edit it while `serve` or another directory writer is active.
+
+`render` は従来どおり新しいステージング先に書き込み、それだけではアクセスの
+可否を変えません。同一ホストでライブ出力を管理するには、`publish`、`serve`、
+`disable MEMBER`、`enable MEMBER` に同じ絶対パスの `--members`、`--policy`、
+`--output`、`--state` を指定します。`--actor LABEL` は監査用の名前で、`serve`
+では設定済みクライアントの名前です。リクエストヘッダーは使いません。入力と
+状態は出力先の外に置き、管理者だけが変更できるようにします。状態・出力先の
+ディレクトリは事前に作成し、出力先には生成物だけを置きます。Unix では読み手用
+のグループと setgid を設定して必要なディレクトリを事前に作成し、Studio と各
+メンバーに必要な読み取り権限だけを与えます。生成ファイルは `0640`、自動作成
+ディレクトリは `0700` です。出力先ごとに状態ディレクトリを一つにし、ロック
+ファイルを差し替えないでください。IdP なしでもローカル JSON を使えますが、
+`serve` や他の更新処理の実行中には直接編集しないでください。
+
+Point each policy `owners.<member>.view` at `<output>/<member>/view.json`, and
+Studio team-front `owner_routes` at `<output>/owners.json`. Each optional
+`[studio.<member>]` supplies a verified `identity`, absolute `socket`, and actual
+backend `uid`. Use either trusted-gateway strings or exact inline
+`{ issuer = "https://idp.example.invalid", subject = "stable-subject" }` values
+for an OIDC-aware team front. Use a single mode and, for OIDC, the issuer already
+configured on the front. IdP email, SCIM `externalId`, and OS UID do not establish
+the Studio identity. Unbound members can be listed but get no login or route.
+A policy binding can be dormant: it only renders a route if the current tuple
+expansion permits the pair and both members are active.
+
+ポリシーの `owners.<member>.view` には `<output>/<member>/view.json`、Studio
+チームフロントの `owner_routes` には `<output>/owners.json` を指定します。
+任意の `[studio.<member>]` には検証済みの `identity`、絶対パスの `socket`、
+実際のバックエンドの `uid` を指定します。ゲートウェイ認証では文字列、OIDC
+対応フロントでは設定済みの発行者と安定した subject の組を使用し、混在させま
+せん。メールアドレス、SCIM の `externalId`、OS の UID から Studio の認証 ID
+は決まりません。未割り当てのメンバーは表示のみで、ログインや経路は付与され
+ません。経路は、ポリシーが現在の組み合わせを許可し、両者が有効な場合だけ
+生成します。
+
+A SCIM deactivation or local deny removes the Studio assignment and in/out
+routes. A stale receiver still checks the updated view before consulting Core;
+Studio consumes the map through its existing file watcher. This does not cancel
+already admitted work, shut down an owner, revoke separate token-link sign-in,
+or delete data. `disable` overrides both the IdP and the local source. SCIM
+`active:true` never clears the deny. Only `enable` clears it, and access returns
+only if the source is also active. Live writers share one lock; files are
+atomically replaced individually and obsolete generated routes removed. Success
+is returned only after the append-only `entitlements.jsonl` record is written.
+This is not a multi-file transaction: an I/O failure can leave partial output.
+After correcting the error, run `publish` to reconcile; keep ingress closed if
+revocation could not be confirmed. The audit contains entitlement metadata and
+must be protected as personal data.
+
+SCIM の無効化または管理者による拒否で、Studio の割り当てと双方向の経路を
+削除します。古い設定を持つ受信側も、Core に渡す前に更新されたビューを検査
+します。Studio は既存のファイル監視でマップを読み直します。受付済みの作業の
+停止、所有者プロセスの停止、別途発行したトークンリンクの無効化、データの削除
+は行いません。`disable` は IdP とローカル入力の両方に優先します。SCIM の
+`active:true` で拒否は解除されず、`enable` を実行し、かつ入力側が有効な場合
+だけアクセスが戻ります。更新は一つのロックで直列化し、ファイル単位で原子的
+に差し替えた後、不要になった経路を削除します。追記専用の `entitlements.jsonl`
+への記録が完了してから成功を返します。I/O エラー時に一部だけ反映されること
+があります。復旧後に `publish` で整合させ、アクセス停止を確認できない間は
+入口を閉じてください。監査情報には個人情報が含まれるため保護してください。
+
+### SCIM interoperability / SCIM 相互運用性
+
+- `serve --listen 127.0.0.1:PORT` binds loopback only. Put an admin-managed
+  HTTPS proxy in front and do not log Authorization headers. Use exactly one
+  `--token-file PATH` or `--token-env NAME`; pass the secret through the service
+  manager or protected file, not as a command argument. Restart to rotate it.
+- Checked against [RFC 7643](https://www.rfc-editor.org/rfc/rfc7643) and
+  [RFC 7644](https://www.rfc-editor.org/rfc/rfc7644): `/scim/v2/Users` and
+  `/Groups` support create, get, list, put, and patch; pagination is one-based,
+  with up to 100 results. Equality filters cover User `userName`, Group
+  `displayName`, and each resource's `id` and `externalId`. `active` is a JSON
+  boolean. PATCH accepts pathless or attribute add/replace and selected removals,
+  including `members[value eq "ID"]`. Membership uses server-assigned or
+  preseeded user IDs; groups are flat. Use the Group ID, not display name, in
+  policy. User DELETE intentionally deactivates and retains the row (including
+  visibility to SCIM); Group DELETE and `/Schemas`, `/ResourceTypes`, Bulk,
+  sorting, ETags, projections and complex filters are outside this subset.
+- Entra and Okta commonly derive `userName` from an email and send profile
+  attributes such as `name` and `emails`. Map a stable lowercase Shellboy slug
+  instead, and omit unsupported attributes. Entra-style pathless `active`
+  replace and Okta-style exact `userName` lookup are supported; string booleans
+  and provider-specific fallback filter or soft-delete behavior beyond this
+  contract are not. No live Entra or Okta app has been verified.
+- Local evidence (2026-11-30 UTC, macOS arm64): `cargo test --locked --test
+  directory_scim` passed 1/1 with a disposable directory, fake bearer, loopback
+  HTTP and fixed receiver argv. It does not
+  exercise HTTPS deployment, actual SSH, a running Studio front, or a live IdP.
+
+- `serve --listen 127.0.0.1:PORT` はループバック専用です。管理者が HTTPS
+  プロキシを用意し、Authorization ヘッダーはログに残さないでください。秘密は
+  `--token-file PATH` または `--token-env NAME` のどちらかで読み込みます。
+  値をコマンド引数に渡さず、変更時は再起動します。
+- RFC 7643/7644 に照らして Users と Groups の作成、取得、一覧、置換、PATCH を
+  実装しています。一覧は 1 始まりで最大 100 件です。`eq` はユーザーの
+  `userName`、グループの `displayName`、両者の `id` と `externalId` に対応
+  します。`active` は JSON の真偽値です。PATCH は属性指定またはパスなしの
+  add/replace と、`members[value eq "ID"]` などの限定した削除に対応します。
+  グループは入れ子不可で、ポリシーでは表示名ではなく ID を使います。ユーザーの
+  DELETE は行を保持して無効化するため、SCIM からも引き続き取得できます。
+  グループ削除、スキーマ一覧、Bulk、ソート、ETag、属性射影、複合フィルター
+  などには対応しません。
+- Entra や Okta ではメールアドレスを `userName` にすることが多く、`name` や
+  `emails` も送ります。この実装では安定した小文字のメンバー名を割り当て、未対応
+  の属性は送らないでください。パスなしの `active` 置換、`userName` の一致検索
+  に対応しますが、文字列の真偽値や製品固有の代替フィルターは扱いません。
+  実際の Entra・Okta 環境での動作は未確認です。
+- ローカル検証（2026-11-30 UTC、macOS arm64）：`cargo test --locked --test
+  directory_scim` は 1/1 件成功。使い捨てデータ、ダミートークン、
+  ループバック HTTP、固定引数での受信処理を使用しました。本番
+  HTTPS、実際の SSH、稼働中の Studio、ライブ IdP は対象外です。

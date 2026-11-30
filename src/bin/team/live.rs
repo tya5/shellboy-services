@@ -1,0 +1,349 @@
+use super::render;
+use clap::Args;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use shellboy_cgi::team_directory::{Result, View, read, slug};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
+
+type Files = BTreeMap<PathBuf, Vec<u8>>;
+
+#[derive(Args, Clone)]
+pub struct Location {
+    #[arg(long)]
+    pub members: PathBuf,
+    #[arg(long)]
+    pub policy: PathBuf,
+    #[arg(long)]
+    pub output: PathBuf,
+    #[arg(long)]
+    pub state: PathBuf,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct State {
+    deny: BTreeSet<String>,
+    revision: u64,
+}
+
+pub struct Locked<'a> {
+    location: &'a Location,
+    _lock: File,
+    state: State,
+    pub source: Value,
+}
+
+fn private_open(path: &Path, append: bool) -> Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true).append(append).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|_| "cannot open directory state file")?;
+    if !file
+        .metadata()
+        .map_err(|_| "cannot inspect directory state file")?
+        .is_file()
+    {
+        return Err("directory state file must be a regular file");
+    }
+    Ok(file)
+}
+
+impl Location {
+    pub fn lock(&self) -> Result<Locked<'_>> {
+        if !self.output.is_absolute()
+            || !self.state.is_absolute()
+            || self.state.starts_with(&self.output)
+            || self.output.starts_with(&self.state)
+            || self.members.starts_with(&self.output)
+            || self.policy.starts_with(&self.output)
+            || !self.members.is_absolute()
+            || !self.policy.is_absolute()
+            || [&self.output, &self.state, &self.members, &self.policy]
+                .iter()
+                .any(|path| {
+                    path.components()
+                        .any(|c| c == std::path::Component::ParentDir)
+                })
+        {
+            return Err(
+                "absolute live paths required; keep private inputs and state outside the output root",
+            );
+        }
+        real_dir(&self.state)?;
+        real_dir(&self.output)?;
+        let lock = private_open(&self.state.join("directory.lock"), false)?;
+        lock.lock().map_err(|_| "cannot lock directory")?;
+        let path = self.state.join("authority.json");
+        let state = if path
+            .try_exists()
+            .map_err(|_| "cannot inspect directory authority")?
+        {
+            serde_json::from_slice(&read(&path)?).map_err(|_| "invalid directory authority")?
+        } else {
+            State::default()
+        };
+        let source =
+            serde_json::from_slice(&read(&self.members)?).map_err(|_| "invalid members JSON")?;
+        Ok(Locked {
+            location: self,
+            _lock: lock,
+            state,
+            source,
+        })
+    }
+}
+
+impl Locked<'_> {
+    pub fn write(self, changed: Value, actor: &str, action: &str) -> Result<()> {
+        self.publish(changed, None, actor, action)
+    }
+
+    pub fn admin(self, member: &str, enabled: bool, actor: &str) -> Result<()> {
+        if !slug(member)
+            || !self.source["users"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|user| user["userName"] == member)
+        {
+            return Err("unknown member slug");
+        }
+        let source = self.source.clone();
+        self.publish(
+            source,
+            Some((member, enabled)),
+            actor,
+            if enabled { "enable" } else { "disable" },
+        )
+    }
+
+    fn publish(
+        mut self,
+        source: Value,
+        admin: Option<(&str, bool)>,
+        actor: &str,
+        action: &str,
+    ) -> Result<()> {
+        if actor.is_empty() || actor.len() > 128 || actor.chars().any(char::is_control) {
+            return Err("invalid entitlement actor");
+        }
+        let mut policy = render::read_policy(&self.location.policy)?;
+        let before = installed(&self.location.output)?;
+        let old_deny = self.state.deny.clone();
+        if let Some((member, enabled)) = admin {
+            if enabled {
+                self.state.deny.remove(member);
+            } else {
+                self.state.deny.insert(member.into());
+            }
+        }
+        policy.revision = policy
+            .revision
+            .max(self.state.revision)
+            .checked_add(1)
+            .ok_or("directory revision exhausted")?;
+        self.state.revision = policy.revision;
+        let after = render::desired(
+            &source,
+            &policy,
+            &self.state.deny,
+            Some(&self.location.output),
+        )?;
+        let mut audit = private_open(&self.location.state.join("entitlements.jsonl"), true)?;
+        let record = json!({"revision":policy.revision,"time":SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_err(|_| "entitlement clock unavailable")?.as_millis(),
+            "actor":actor,"change":action,"before":summary(&before,&self.source,&old_deny)?,"after":summary(&after,&source,&self.state.deny)?});
+        let state = encode(&self.state)?;
+        let members = encode(&source)?;
+        if state.len() > 1024 * 1024 || members.len() > 1024 * 1024 {
+            return Err("directory source exceeds 1 MiB");
+        }
+        // The durable inputs are authoritative even after a partial publication. A
+        // subsequent live render reconciles the files; no request succeeds halfway.
+        replace(&self.location.state.join("authority.json"), &state, false)?;
+        if self.source != source {
+            replace(&self.location.members, &members, false)?;
+        }
+        for (path, body) in after.iter().filter(|(path, _)| {
+            path.file_name().is_some_and(|s| s == "view.json") || *path == Path::new("owners.json")
+        }) {
+            publish_file(&self.location.output, path, body)?;
+        }
+        for (path, body) in after.iter().filter(|(path, _)| route(path)) {
+            publish_file(&self.location.output, path, body)?;
+        }
+        for removed in before.keys().filter(|path| !after.contains_key(*path)) {
+            fs::remove_file(self.location.output.join(removed))
+                .map_err(|_| "cannot remove stale directory artifact")?;
+        }
+        audit
+            .write_all(&encode(&record)?)
+            .and_then(|()| audit.sync_data())
+            .map_err(|_| "cannot append entitlement record")
+    }
+}
+
+fn encode(object: &impl Serialize) -> Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec(object).map_err(|_| "cannot encode directory state")?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+fn summary(files: &Files, source: &Value, deny: &BTreeSet<String>) -> Result<Value> {
+    let mut members = BTreeMap::new();
+    let mut edges = Vec::new();
+    for (path, bytes) in files {
+        if path.file_name().is_some_and(|name| name == "view.json") {
+            let view: View =
+                serde_json::from_slice(bytes).map_err(|_| "invalid installed member view")?;
+            members.insert(view.self_id.clone(), view.active);
+            edges.extend(
+                view.outgoing
+                    .iter()
+                    .map(|edge| json!([view.self_id, edge.relation, edge.peer, edge.bounds])),
+            );
+        }
+    }
+    let groups: BTreeMap<_, _> = source["groups"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|group| Some((group["id"].as_str()?, &group["members"])))
+        .collect();
+    let idp_active: BTreeMap<_, _> = source["users"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|user| Some((user["userName"].as_str()?, user["active"].as_bool()?)))
+        .collect();
+    let studio: Value = match files.get(Path::new("owners.json")) {
+        Some(bytes) => serde_json::from_slice(bytes).map_err(|_| "invalid installed Studio map")?,
+        None => json!([]),
+    };
+    Ok(
+        json!({"members":members,"idp_active":idp_active,"edges":edges,"groups":groups,"studio":studio,"admin_deny":deny}),
+    )
+}
+
+fn real_dir(path: &Path) -> Result<()> {
+    if !fs::symlink_metadata(path)
+        .map_err(|_| "directory must already exist")?
+        .is_dir()
+    {
+        return Err("expected a real directory, not a link");
+    }
+    Ok(())
+}
+
+fn route(path: &Path) -> bool {
+    path.parent()
+        .and_then(Path::file_name)
+        .is_some_and(|name| name == "relay" || name == "receiver")
+}
+
+fn installed(root: &Path) -> Result<Files> {
+    let mut files = Files::new();
+    let studio = root.join("owners.json");
+    if studio
+        .try_exists()
+        .map_err(|_| "cannot inspect installed Studio map")?
+    {
+        files.insert("owners.json".into(), read(&studio)?);
+    }
+    for entry in fs::read_dir(root).map_err(|_| "cannot scan directory output")? {
+        let entry = entry.map_err(|_| "cannot inspect directory output")?;
+        let name = entry.file_name();
+        if !name.to_str().is_some_and(slug) {
+            continue;
+        }
+        real_dir(&entry.path())?;
+        let view = entry.path().join("view.json");
+        if view
+            .try_exists()
+            .map_err(|_| "cannot inspect installed view")?
+        {
+            files.insert(Path::new(&name).join("view.json"), read(&view)?);
+        }
+        for kind in ["relay", "receiver"] {
+            let dir = entry.path().join(kind);
+            if !dir
+                .try_exists()
+                .map_err(|_| "cannot inspect installed routes")?
+            {
+                continue;
+            }
+            real_dir(&dir)?;
+            for entry in fs::read_dir(&dir).map_err(|_| "cannot scan installed routes")? {
+                let file = entry
+                    .map_err(|_| "cannot inspect installed route")?
+                    .file_name();
+                if file
+                    .to_str()
+                    .and_then(|s| s.strip_suffix(".json"))
+                    .is_some_and(slug)
+                {
+                    files.insert(Path::new(&name).join(kind).join(file), Vec::new());
+                }
+            }
+        }
+    }
+    Ok(files)
+}
+
+fn publish_file(root: &Path, relative: &Path, bytes: &[u8]) -> Result<()> {
+    let target = root.join(relative);
+    let mut parent = root.to_owned();
+    for component in relative
+        .parent()
+        .ok_or("missing artifact parent")?
+        .components()
+    {
+        parent.push(component);
+        let builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        let builder = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = builder;
+            builder.mode(0o700);
+            builder
+        };
+        match builder.create(&parent) {
+            Ok(()) => (),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => real_dir(&parent)?,
+            Err(_) => return Err("cannot create artifact directory"),
+        }
+    }
+    replace(&target, bytes, true)
+}
+
+fn replace(path: &Path, bytes: &[u8], shared: bool) -> Result<()> {
+    let mut temp = tempfile::NamedTempFile::new_in(path.parent().ok_or("missing file parent")?)
+        .map_err(|_| "cannot prepare directory update")?;
+    if shared {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Traverse/read access is controlled by the admin-protected output root.
+            temp.as_file()
+                .set_permissions(fs::Permissions::from_mode(0o640))
+                .map_err(|_| "cannot set artifact permissions")?;
+        }
+    }
+    temp.write_all(bytes)
+        .and_then(|()| temp.as_file().sync_all())
+        .map_err(|_| "cannot write directory update")?;
+    temp.persist(path)
+        .map_err(|_| "cannot replace directory file")?;
+    Ok(())
+}

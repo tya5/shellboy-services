@@ -45,10 +45,10 @@ struct GroupMember {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Policy {
+pub(super) struct Policy {
     schema: u32,
     team: String,
-    revision: u64,
+    pub(super) revision: u64,
     #[serde(default)]
     visibility: Visibility,
     relations: Registry,
@@ -57,6 +57,8 @@ struct Policy {
     owners: BTreeMap<String, Owner>,
     #[serde(default)]
     bindings: Vec<Binding>,
+    #[serde(default)]
+    studio: BTreeMap<String, Studio>,
 }
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -108,6 +110,48 @@ struct Binding {
     state_dir: PathBuf,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Studio {
+    identity: Identity,
+    socket: PathBuf,
+    uid: u32,
+}
+
+#[derive(Deserialize, serde::Serialize, Eq, PartialEq, Ord, PartialOrd)]
+#[serde(untagged)]
+enum Identity {
+    Gateway(String),
+    Oidc { issuer: String, subject: String },
+}
+
+impl Identity {
+    fn valid(&self) -> bool {
+        match self {
+            Self::Gateway(name) => {
+                !name.is_empty()
+                    && clean_text(name, 256)
+                    && name == name.trim()
+                    && name
+                        .bytes()
+                        .all(|byte| byte.is_ascii_graphic() || byte == b' ')
+            }
+            Self::Oidc { issuer, subject } => {
+                !subject.is_empty()
+                    && clean_text(subject, 256)
+                    && url::Url::parse(issuer).is_ok_and(|url| {
+                        url.scheme() == "https"
+                            && url.host().is_some()
+                            && url.username().is_empty()
+                            && url.password().is_none()
+                            && url.query().is_none()
+                            && url.fragment().is_none()
+                    })
+            }
+        }
+    }
+}
+
 fn expand<'a>(
     selector: &'a str,
     users: &BTreeMap<&str, &User>,
@@ -130,7 +174,25 @@ fn clean_text(value: &str, max: usize) -> bool {
     value.len() <= max && !value.chars().any(char::is_control)
 }
 
-fn stage(source: &Source, policy: &Policy) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
+pub(super) fn desired(
+    source: &Value,
+    policy: &Policy,
+    deny: &BTreeSet<String>,
+    live: Option<&Path>,
+) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
+    let mut source: Source =
+        serde_json::from_value(source.clone()).map_err(|_| "invalid member source")?;
+    for user in &mut source.users {
+        user.active &= !deny.contains(&user.user_name);
+    }
+    stage(&source, policy, live)
+}
+
+fn stage(
+    source: &Source,
+    policy: &Policy,
+    live: Option<&Path>,
+) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
     if source.schema != SCHEMA
         || policy.schema != SCHEMA
         || !slug(&policy.team)
@@ -138,11 +200,7 @@ fn stage(source: &Source, policy: &Policy) -> Result<BTreeMap<PathBuf, Vec<u8>>>
     {
         return Err("unsupported directory schema or invalid team revision");
     }
-    if source.users.is_empty()
-        || source.users.len() > 256
-        || source.groups.len() > 256
-        || policy.tuples.len() > 4096
-    {
+    if source.users.len() > 256 || source.groups.len() > 256 || policy.tuples.len() > 4096 {
         return Err("directory exceeds member, group, or tuple bounds");
     }
     let Relation {
@@ -210,7 +268,8 @@ fn stage(source: &Source, policy: &Policy) -> Result<BTreeMap<PathBuf, Vec<u8>>>
     let mut targets = BTreeSet::new();
     let mut data_dirs = BTreeSet::new();
     for (member, owner) in &policy.owners {
-        if !users.contains_key(member.as_str())
+        if !slug(member)
+            || live.is_some_and(|root| owner.view != root.join(member).join("view.json"))
             || [
                 &owner.shellboy,
                 &owner.data_dir,
@@ -231,7 +290,9 @@ fn stage(source: &Source, policy: &Policy) -> Result<BTreeMap<PathBuf, Vec<u8>>>
     let mut state_dirs = BTreeSet::new();
     for binding in &policy.bindings {
         let (from, to) = (binding.from.as_str(), binding.to.as_str());
-        if !edges.contains(&(from, to))
+        if from == to
+            || !policy.owners.contains_key(from)
+            || !policy.owners.contains_key(to)
             || !slug(&binding.ssh_host)
             || !binding.ssh_config.is_absolute()
             || !binding.state_dir.is_absolute()
@@ -241,6 +302,7 @@ fn stage(source: &Source, policy: &Policy) -> Result<BTreeMap<PathBuf, Vec<u8>>>
             return Err("invalid, shared, unapproved, or duplicate SSH binding");
         }
     }
+    bindings.retain(|key, _| edges.contains(key));
     let qualified = |slug: &str| format!("{}/{slug}", policy.team);
     let edge = |peer: &str, target: &str| Edge {
         peer: qualified(peer),
@@ -252,12 +314,12 @@ fn stage(source: &Source, policy: &Policy) -> Result<BTreeMap<PathBuf, Vec<u8>>>
     for (&name, self_user) in &users {
         let outgoing: Vec<_> = bindings
             .keys()
-            .filter(|(from, _)| *from == name)
+            .filter(|(from, to)| *from == name && self_user.active && users[to].active)
             .map(|(_, to)| edge(to, to))
             .collect();
         let incoming: Vec<_> = bindings
             .keys()
-            .filter(|(_, to)| *to == name)
+            .filter(|(from, to)| *to == name && self_user.active && users[from].active)
             .map(|(from, _)| edge(from, name))
             .collect();
         let members = users
@@ -265,10 +327,8 @@ fn stage(source: &Source, policy: &Policy) -> Result<BTreeMap<PathBuf, Vec<u8>>>
             .filter(|(peer, _)| {
                 matches!(policy.visibility, Visibility::Team)
                     || **peer == name
-                    || outgoing
-                        .iter()
-                        .chain(&incoming)
-                        .any(|e| e.peer == qualified(peer))
+                    || bindings.contains_key(&(name, **peer))
+                    || bindings.contains_key(&(**peer, name))
             })
             .map(|(&peer, user)| Member {
                 id: qualified(peer),
@@ -326,6 +386,33 @@ fn stage(source: &Source, policy: &Policy) -> Result<BTreeMap<PathBuf, Vec<u8>>>
             &receive,
         )?;
     }
+    let mut identities = BTreeSet::new();
+    let mut sockets = BTreeSet::new();
+    let mut mode = None;
+    let mut studio = Vec::new();
+    for (member, entry) in &policy.studio {
+        let kind = matches!(entry.identity, Identity::Oidc { .. });
+        if !policy.owners.contains_key(member)
+            || !entry.identity.valid()
+            || !entry.socket.is_absolute()
+            || entry
+                .socket
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+            || !identities.insert(&entry.identity)
+            || !sockets.insert(&entry.socket)
+            || mode.replace(kind).is_some_and(|previous| previous != kind)
+        {
+            return Err("invalid, duplicate or mixed Studio assignment");
+        }
+        if users.get(member.as_str()).is_some_and(|user| user.active) {
+            studio.push(json!({"identity":entry.identity,"backend":{"socket":entry.socket,"uid":entry.uid}}));
+        }
+    }
+    add(&mut files, "owners.json".into(), &studio)?;
+    if files[Path::new("owners.json")].len() > 256 * 1024 {
+        return Err("Studio identity map exceeds 256 KiB");
+    }
     Ok(files)
 }
 
@@ -355,13 +442,16 @@ fn add(
     Ok(())
 }
 
+pub(super) fn read_policy(policy: &Path) -> Result<Policy> {
+    let bytes = directory::read(policy)?;
+    toml::from_str(std::str::from_utf8(&bytes).map_err(|_| "policy is not UTF-8")?)
+        .map_err(|_| "invalid team TOML")
+}
+
 pub fn render(members: &Path, policy: &Path, output: &Path) -> Result<()> {
     let source =
         serde_json::from_slice(&directory::read(members)?).map_err(|_| "invalid members JSON")?;
-    let bytes = directory::read(policy)?;
-    let policy = toml::from_str(std::str::from_utf8(&bytes).map_err(|_| "policy is not UTF-8")?)
-        .map_err(|_| "invalid team TOML")?;
-    let files = stage(&source, &policy)?;
+    let files = desired(&source, &read_policy(policy)?, &BTreeSet::new(), None)?;
     let root = fs::DirBuilder::new();
     #[cfg(unix)]
     let root = {

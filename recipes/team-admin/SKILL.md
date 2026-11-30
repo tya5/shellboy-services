@@ -201,3 +201,19 @@ its installed view, so never treat a roster entry or a stale outgoing view as
 permission. Review the metadata-only activity with the operator, not message
 content. SCIM sync, OIDC, container exec and account revocation workflows are
 outside this recipe step.
+
+## Directory off-boarding choice / ディレクトリでの無効化の選択
+
+Use the IdP for ordinary off-boarding, or `shellboy-directory disable MEMBER`
+for an immediate local deny on this host. Only an authorized local admin can
+clear that deny with `enable MEMBER`; an IdP sync cannot undo it. `enable` still
+requires an active source record. See the [directory guide](../../docs/team-directory.md)
+for live paths and how to verify a stale receiver refusal. This is separate from
+revoking token links, locking OS accounts, or stopping owners.
+
+通常は IdP で無効化します。同一ホストですぐに拒否するには管理者が
+`shellboy-directory disable MEMBER` を使います。この拒否を解除できるのは
+`enable MEMBER` を実行できるローカル管理者だけで、IdP 同期では解除されません。
+解除しても入力側が有効でなければアクセスは戻りません。ライブ出力と確認手順は
+[ディレクトリガイド](../../docs/team-directory.md)を参照してください。トークンリンクや
+OS アカウントの無効化、所有者プロセスの停止とは別の操作です。
