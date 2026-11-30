@@ -17,7 +17,7 @@ use std::{
     sync::{Arc, Weak},
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     process::Command,
     sync::{mpsc, oneshot},
     task::JoinSet,
@@ -31,6 +31,7 @@ struct Outbound {
     generation: Option<Weak<u64>>,
     offer: Option<Weak<questions::Publication>>,
     message: Value,
+    published: Option<oneshot::Sender<()>>,
 }
 
 #[derive(Clone)]
@@ -173,7 +174,7 @@ impl Session {
                                 return json!({"ok":false,"error":{"code":"invalid_request"}});
                             };
                             let update = plan::update(identified_plan, entries);
-                            match send(&out, json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session,"update":update}})).await {
+                            match publish(&out, json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session,"update":update}})).await {
                                 Ok(()) => json!({"ok":true}),
                                 Err(_) => json!({"ok":false,"error":{"code":"no_editor"}}),
                             }
@@ -228,9 +229,36 @@ async fn send_frame(
             generation: out.generation.clone(),
             offer,
             message,
+            published: None,
         })
         .await
         .map_err(|_| "ACP output closed".into())
+}
+
+#[cfg(unix)]
+async fn publish(out: &Output, msg: Value) -> Result<()> {
+    let (published, receipt) = oneshot::channel();
+    queue(out, msg, Some(published)).await?;
+    receipt.await.map_err(|_| "ACP update not published".into())
+}
+
+async fn write_output(mut stdout: impl AsyncWrite + Unpin, mut rx: mpsc::Receiver<Outbound>) -> Result<()> {
+    while let Some(Outbound { generation, offer, message, published }) = rx.recv().await {
+        if generation.is_some_and(|g| g.upgrade().is_none()) {
+            continue;
+        }
+        if offer.is_some_and(|offer| !offer.upgrade().is_some_and(|offer| offer.begin())) {
+            continue;
+        }
+        let mut line = serde_json::to_vec(&message).map_err(|_| "Cannot encode ACP output")?;
+        line.push(b'\n');
+        stdout.write_all(&line).await.map_err(|_| "ACP output failed")?;
+        stdout.flush().await.map_err(|_| "ACP output failed")?;
+        if let Some(published) = published {
+            let _ = published.send(());
+        }
+    }
+    Ok(())
 }
 
 struct Client {
@@ -585,31 +613,7 @@ async fn main() {
         eprintln!("--data-dir must be absolute");
         std::process::exit(2);
     }
-    let (tx, mut rx) = mpsc::channel::<Outbound>(32);
-    let write = async {
-        let mut stdout = tokio::io::stdout();
-        while let Some(Outbound {
-            generation,
-            offer,
-            message,
-        }) = rx.recv().await
-        {
-            if generation.is_some_and(|g| g.upgrade().is_none()) {
-                continue;
-            }
-            if offer.is_some_and(|offer| !offer.upgrade().is_some_and(|offer| offer.begin())) {
-                continue;
-            }
-            let mut line = serde_json::to_vec(&message).map_err(|_| "Cannot encode ACP output")?;
-            line.push(b'\n');
-            stdout
-                .write_all(&line)
-                .await
-                .map_err(|_| "ACP output failed")?;
-            stdout.flush().await.map_err(|_| "ACP output failed")?;
-        }
-        Ok::<_, String>(())
-    };
+    let (tx, rx) = mpsc::channel(32);
     if let Err(error) = tokio::try_join!(
         serve(
             args,
@@ -618,9 +622,52 @@ async fn main() {
                 generation: None
             }
         ),
-        write
+        write_output(tokio::io::stdout(), rx)
     ) {
         eprintln!("{error}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn queued_plan_retired_before_write_is_not_published() {
+        let (tx, rx) = mpsc::channel(2);
+        let out = Output {
+            tx,
+            generation: None,
+        };
+        let generation = Arc::new(1);
+        let scoped = out.scoped(&generation);
+        let update = json!({"method":"session/update","params":{"sessionId":"thread","update":{"sessionUpdate":"plan","entries":[]}}});
+        let response = json!({"jsonrpc":"2.0","id":1,"result":{}});
+        let (writer, reader) = tokio::io::duplex(1024);
+        let writer = {
+            let pending = publish(&scoped, update);
+            tokio::pin!(pending);
+            tokio::select! {
+                biased;
+                result = &mut pending => panic!("Queue admission resolved publication: {result:?}"),
+                _ = std::future::ready(()) => {}
+            }
+            assert_eq!(rx.len(), 1);
+            drop(generation);
+            send(&out, response.clone()).await.unwrap();
+            let writer = tokio::spawn(write_output(writer, rx));
+            assert!(pending.await.is_err());
+            writer
+        };
+        drop(scoped);
+        drop(out);
+        writer.await.unwrap().unwrap();
+        let mut reader = BufReader::new(reader);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), response);
+        line.clear();
+        assert_eq!(reader.read_line(&mut line).await.unwrap(), 0);
     }
 }
