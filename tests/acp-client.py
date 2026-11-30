@@ -71,6 +71,21 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127
     acp = None
     try:
         assert lines(owner.stdout).get(timeout=15)['event'] == 'ready'
+        def cli(*args):
+            process = subprocess.run(base + list(args), env=env, timeout=10, capture_output=True)
+            assert process.returncode == 0, (args, process.stdout, process.stderr)
+            return json.loads(process.stdout)['result']
+        project = root / 'project'
+        project.mkdir()
+        existing = cli('thread', 'create', '--cwd', str(project))['thread_id']
+        cli('thread', 'set', '--thread', existing, '--title', 'Outside editor')
+        elsewhere = cli('thread', 'create', '--cwd', str(root))['thread_id']
+        siblings = {cli('thread', 'create', '--cwd', str(project))['thread_id'] for _ in range(32)}
+        for i in range(35):
+            msg = cli('message', 'send', '--thread', existing, '--text', f'prior input {i:02}')
+            assert msg['turn_id'] is not None
+            result = cli('wait', '--conditions-json', json.dumps([dict(type='turn_completed', turn_id=msg['turn_id'])]))
+            assert result['status'] == 'satisfied', result
         acp = subprocess.Popen([bridge, '--shellboy', core, '--data-dir', str(data)], env=env,
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         output = lines(acp.stdout)
@@ -87,13 +102,53 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127
         def prompt(id, text):
             tx('session/prompt', dict(sessionId=session, prompt=[dict(type='text', text=text)]), id)
         tx('initialize', dict(protocolVersion=1, clientInfo=dict(name='Zed', version='1.30.2'),
-                              clientCapabilities={'_meta': {'terminal_output': True}}), 1)
+                              clientCapabilities={'_meta': {'terminal_output': True}, 'session': {'notices': {}}}), 1)
         init = rx()
         assert init['id'] == 1 and init['result']['protocolVersion'] == 1
-        tx('session/new', dict(cwd=tmp, mcpServers=[]), 2)
+        assert init['result']['agentCapabilities']['loadSession']
+        assert set(init['result']['agentCapabilities']['sessionCapabilities']) == {'list', 'resume', 'close'}
+        tx('session/new', dict(cwd=tmp, mcpServers=[]), 9)
         created = rx()
-        assert created['id'] == 2
-        session = created['result']['sessionId']
+        assert created['id'] == 9
+        external_to_project = created['result']['sessionId']
+        tx('session/list', dict(cwd=str(project)), 10)
+        first = rx()
+        assert first['id'] == 10
+        cursor = first['result']['nextCursor']
+        tx('session/list', dict(cwd=str(project), cursor=cursor), 15)
+        second = rx()
+        assert second['id'] == 15
+        listed = {item['sessionId']: item for page in [first, second] for item in page['result']['sessions']}
+        assert listed[existing]['title'] == 'Outside editor'
+        assert listed[existing]['cwd'] == str(project) and listed[existing]['updatedAt']
+        assert set(listed) == siblings | {existing}
+        assert elsewhere not in listed and external_to_project not in listed
+        tx('session/resume', dict(sessionId=elsewhere, cwd=str(project), mcpServers=[]), 16)
+        wrong_project = output.get(timeout=35)
+        assert wrong_project['id'] == 16 and 'error' in wrong_project, wrong_project
+        attach = dict(sessionId=existing, cwd=str(project), mcpServers=[])
+        tx('session/load', attach, 11)
+        replay = []
+        while True:
+            frame = rx()
+            if frame.get('id') == 11:
+                assert frame['result'] == {}
+                break
+            assert frame['params']['sessionId'] == existing
+            replay.append(frame['params']['update'])
+        visible = [row['content']['text'] for row in replay if 'content' in row]
+        assert not any('prior input 00' in value for value in visible), visible
+        assert any('prior input 34' in value for value in visible), visible
+        assert any('ACP saved answer' in value for value in visible), visible
+        assert any(row['sessionUpdate'] == 'notice' and 'Shellboy' in row['title'] for row in replay), replay
+        tx('session/close', dict(sessionId=existing), 12)
+        assert rx() == dict(jsonrpc='2.0', id=12, result={})
+        tx('session/close', dict(sessionId=existing), 14)
+        assert rx() == dict(jsonrpc='2.0', id=14, result={})
+        tx('session/resume', attach, 13)
+        assert rx() == dict(jsonrpc='2.0', id=13, result={})
+        assert cli('thread', 'get', '--thread', existing)['title'] == 'Outside editor'
+        session = existing
         prompt(3, 'ACP text fixture')
         text = ''
         while True:
@@ -134,8 +189,6 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127
                 assert frame['params']['update']['toolCallId'] == execution
                 cancelled_card = True
         assert cancelled_card
-        def cli(*args):
-            return json.loads(subprocess.check_output(base + list(args), env=env, timeout=10))['result']
         shell = cli('shell', 'get', '--execution', execution)
         assert shell['thread_id'] == session
         assert cli('turn', 'get', '--turn', shell['turn_id'])['state'] == 'stopped'
@@ -147,7 +200,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127
         assert any(link['execution_id'] == execution for row in history['items'] for link in row.get('executions', []))
         acp.stdin.close()
         assert acp.wait(timeout=10) == 0
-        print('ACP mock client: 1 passed (stream, terminal, exact cancellation, saved History)')
+        print('ACP mock client: 1 passed (project list, bounded load, close, resume, live output, saved History)')
     finally:
         allow_answer.set()
         if acp is not None and acp.poll() is None:

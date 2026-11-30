@@ -1,4 +1,6 @@
 //! ACP v1 over stdio, backed only by the local Shellboy CLI.
+#[path = "acp/sessions.rs"]
+mod lifecycle;
 #[path = "acp/prompt.rs"]
 mod prompt;
 use clap::Parser;
@@ -7,7 +9,7 @@ use std::{collections::HashMap, path::PathBuf, process::Stdio};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::Command,
-    sync::{mpsc, watch},
+    sync::{mpsc, oneshot, watch},
     task::JoinSet,
     time::{Duration, timeout},
 };
@@ -98,7 +100,12 @@ fn rpc_error(id: Value, code: i32, message: &str) -> Value {
 }
 
 struct Session {
-    cancel: Option<watch::Sender<bool>>,
+    prompt: Option<ActivePrompt>,
+}
+
+struct ActivePrompt {
+    cancel: watch::Sender<bool>,
+    finished: oneshot::Receiver<()>,
 }
 
 async fn send(out: &Output, msg: Value) -> Result<()> {
@@ -151,9 +158,9 @@ async fn serve(args: Args, out: Output) -> Result<()> {
         }
         if method == "session/cancel" && id.is_none() {
             if let Ok(id) = string(p, "sessionId")
-                && let Some(cancel) = sessions.get(id).and_then(|s| s.cancel.as_ref())
+                && let Some(cancel) = sessions.get(id).and_then(|s| s.prompt.as_ref())
             {
-                cancel.send_replace(true);
+                cancel.cancel.send_replace(true);
             }
             continue;
         }
@@ -175,9 +182,10 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                                     label
                                 },
                                 p["clientCapabilities"]["_meta"]["terminal_output"] == true,
+                                p["clientCapabilities"]["session"]["notices"].is_object(),
                             ));
                             Ok(
-                                json!({"protocolVersion":1,"agentCapabilities":{"loadSession":false},"authMethods":[],"agentInfo":{"name":"shellboy-acp","version":env!("CARGO_PKG_VERSION")}}),
+                                json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"list":{},"resume":{},"close":{}}},"authMethods":[],"agentInfo":{"name":"shellboy-acp","version":env!("CARGO_PKG_VERSION")}}),
                             )
                         }
                         Err(e) => Err(format!(
@@ -198,36 +206,80 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                     }
                     let result = args.cli(&["thread", "create", "--cwd", cwd], None).await?;
                     let thread = string(&result, "thread_id")?;
-                    sessions.insert(thread.into(), Session { cancel: None });
+                    sessions.insert(thread.into(), Session { prompt: None });
                     Ok(json!({"sessionId":thread}))
                 };
                 created.await
+            }
+            "session/list" if client.is_some() => lifecycle::list(&args, p).await,
+            "session/load" | "session/resume" if client.is_some() => {
+                async {
+                    let thread = string(p, "sessionId")?;
+                    if sessions
+                        .get(thread)
+                        .and_then(|s| s.prompt.as_ref())
+                        .is_some_and(|p| !p.cancel.is_closed())
+                    {
+                        return Err("This session already has an open prompt".into());
+                    }
+                    lifecycle::existing(&args, p, thread).await?;
+                    if method == "session/load" {
+                        lifecycle::replay(
+                            &args,
+                            &out,
+                            thread,
+                            client.as_ref().expect("initialized").2,
+                        )
+                        .await?;
+                    }
+                    sessions
+                        .entry(thread.into())
+                        .or_insert(Session { prompt: None });
+                    Ok(json!({}))
+                }
+                .await
+            }
+            "session/close" if client.is_some() => {
+                async {
+                    let thread = string(p, "sessionId")?;
+                    if let Some(active) = sessions.remove(thread).and_then(|s| s.prompt) {
+                        active.cancel.send_replace(true);
+                        active
+                            .finished
+                            .await
+                            .map_err(|_| "ACP prompt task failed")?;
+                    }
+                    Ok(json!({}))
+                }
+                .await
             }
             "session/prompt" if client.is_some() => {
                 let start = (|| {
                     let thread = string(p, "sessionId")?.to_owned();
                     let session = sessions.get_mut(&thread).ok_or("Unknown session")?;
                     if session
-                        .cancel
+                        .prompt
                         .as_ref()
-                        .is_some_and(|sender| !sender.is_closed())
+                        .is_some_and(|active| !active.cancel.is_closed())
                     {
                         return Err("This session already has an open prompt".into());
                     }
                     let text = prompt::text(p)?;
                     let (cancel, rx) = watch::channel(false);
-                    session.cancel = Some(cancel);
-                    Ok((thread, text, rx))
+                    let (finish, finished) = oneshot::channel();
+                    session.prompt = Some(ActivePrompt { cancel, finished });
+                    Ok((thread, text, rx, finish))
                 })();
                 match start {
-                    Ok((thread, text, rx)) => {
-                        let (label, terminal) = client.as_ref().expect("initialized").clone();
+                    Ok((thread, text, rx, finish)) => {
+                        let (label, terminal, _) = client.as_ref().expect("initialized").clone();
                         let args = args.clone();
                         let out = out.clone();
                         prompts.spawn(async move {
                             let result =
                                 prompt::run(&args, &out, &thread, &label, terminal, text, rx).await;
                             let _ = send(&out, response(id, result)).await;
+                            let _ = finish.send(());
                         });
                         continue;
                     }
