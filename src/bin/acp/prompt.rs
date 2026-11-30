@@ -1,7 +1,6 @@
 use super::{Args, Output, Result, send, string};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
-use tokio::sync::watch;
 
 pub fn text(params: &Value) -> Result<String> {
     let mut text = String::new();
@@ -307,17 +306,22 @@ async fn events(args: &Args, thread: &str, cursor: Option<&str>) -> Result<Value
     args.cli(&query, None).await
 }
 
-pub async fn run(
-    args: &Args,
-    out: &Output,
-    thread: &str,
-    label: &str,
-    terminal: bool,
-    text: String,
-    mut cancel: watch::Receiver<bool>,
-) -> Result<Value> {
+#[derive(Clone)]
+pub struct Admission {
+    pub turn: String,
+    cursor: String,
+    event: Value,
+}
+
+pub struct Submission {
+    message: String,
+    turn: Option<String>,
+    cursor: String,
+}
+
+pub async fn submit(args: &Args, thread: &str, label: &str, text: &str) -> Result<Submission> {
     let base = events(args, thread, None).await?;
-    let mut cursor = string(&base, "change_cursor")?.to_owned();
+    let cursor = string(&base, "change_cursor")?.to_owned();
     let accepted = args
         .cli(
             &[
@@ -329,16 +333,58 @@ pub async fn run(
                 label,
                 "--text-stdin",
             ],
-            Some(&text),
+            Some(text),
         )
         .await?;
     if accepted["thread_id"] != thread {
         return Err("Shellboy did not confirm the requested Thread".into());
     }
+    Ok(Submission {
+        message: string(&accepted, "message_id")?.into(),
+        turn: accepted["turn_id"].as_str().map(str::to_owned),
+        cursor,
+    })
+}
+
+pub async fn admit(args: &Args, thread: &str, submitted: Submission) -> Result<Admission> {
+    let Submission {
+        message,
+        mut turn,
+        mut cursor,
+    } = submitted;
     let mut event = Value::Null;
-    let message = string(&accepted, "message_id")?;
-    let mut turn = accepted["turn_id"].as_str().map(str::to_owned);
-    let mut interrupted = false;
+    loop {
+        if turn.is_none() {
+            let item = args
+                .cli(&["message", "get", "--message", &message], None)
+                .await?;
+            turn = item["turn_id"].as_str().map(str::to_owned);
+        }
+        if let Some(turn) = turn {
+            return Ok(Admission {
+                turn,
+                cursor,
+                event,
+            });
+        }
+        event = events(args, thread, Some(&cursor)).await?;
+        cursor = string(&event, "change_cursor")?.into();
+    }
+}
+
+pub async fn observe(
+    args: &Args,
+    out: &Output,
+    thread: &str,
+    terminal: bool,
+    admission: Admission,
+) -> Result<Value> {
+    let Admission {
+        turn,
+        mut cursor,
+        mut event,
+    } = admission;
+    let turn = &turn;
     let mut display = Display {
         out,
         thread,
@@ -349,72 +395,46 @@ pub async fn run(
         seen: HashSet::new(),
     };
     loop {
-        if turn.is_none() {
-            let item = args
-                .cli(&["message", "get", "--message", message], None)
-                .await?;
-            turn = item["turn_id"].as_str().map(str::to_owned);
+        let state = args.cli(&["turn", "get", "--turn", turn], None).await?;
+        if state["turn_id"] != *turn || state["thread_id"] != thread {
+            return Err("Turn ownership changed".into());
         }
-        if let Some(turn) = &turn {
-            if *cancel.borrow() && !interrupted {
-                // An interrupt acknowledgement is not termination; check the exact saved Turn below.
-                let result = args.cli(&["turn", "interrupt", "--turn", turn], None).await;
-                if let Err(error) = result
-                    && !error.ends_with("(invalid_state)")
-                {
-                    return Err(error);
+        display.live(&event, args, turn).await?;
+        display.cut(args, turn, &event).await?;
+        match state["state"].as_str() {
+            Some("completed" | "stopped") => {
+                if let Some(node) = state["end_message_node_id"].as_str() {
+                    display.saved(args, &json!({"node_id":node})).await?;
                 }
-                interrupted = true;
-            }
-            let state = args.cli(&["turn", "get", "--turn", turn], None).await?;
-            if state["turn_id"] != *turn || state["thread_id"] != thread {
-                return Err("Turn ownership changed".into());
-            }
-            display.live(&event, args, turn).await?;
-            display.cut(args, turn, &event).await?;
-            match state["state"].as_str() {
-                Some("completed" | "stopped") => {
-                    if let Some(node) = state["end_message_node_id"].as_str() {
-                        display.saved(args, &json!({"node_id":node})).await?;
+                let cancelled = state["state"] == "stopped";
+                if cancelled {
+                    let active = display
+                        .shells
+                        .iter()
+                        .filter(|(_, s)| !s.background && !s.closed)
+                        .map(|(id, _)| id.clone())
+                        .collect::<Vec<_>>();
+                    for id in active {
+                        display
+                            .finish_shell(&id, "failed", &Value::Null, true)
+                            .await?;
                     }
-                    let cancelled = state["state"] == "stopped";
-                    if cancelled {
-                        let active = display
-                            .shells
-                            .iter()
-                            .filter(|(_, s)| !s.background && !s.closed)
-                            .map(|(id, _)| id.clone())
-                            .collect::<Vec<_>>();
-                        for id in active {
-                            display
-                                .finish_shell(&id, "failed", &Value::Null, true)
-                                .await?;
-                        }
-                    }
-                    return Ok(
-                        json!({"stopReason":if cancelled { "cancelled" } else { "end_turn" }}),
-                    );
                 }
-                Some("failed") => {
-                    return Err("Shellboy Turn failed; see the saved Turn in Shellboy".into());
-                }
-                Some("recovery_wait") => {
-                    return Err(
-                        "Shellboy Turn needs an explicit recovery decision; inspect it in Shellboy"
-                            .into(),
-                    );
-                }
-                Some("preparing" | "running" | "waiting") => (),
-                _ => return Err("Unknown Shellboy Turn state".into()),
+                return Ok(json!({"stopReason":if cancelled { "cancelled" } else { "end_turn" }}));
             }
+            Some("failed") => {
+                return Err("Shellboy Turn failed; see the saved Turn in Shellboy".into());
+            }
+            Some("recovery_wait") => {
+                return Err(
+                    "Shellboy Turn needs an explicit recovery decision; inspect it in Shellboy"
+                        .into(),
+                );
+            }
+            Some("preparing" | "running" | "waiting") => (),
+            _ => return Err("Unknown Shellboy Turn state".into()),
         }
-        event = tokio::select! {
-            event = events(args, thread, Some(&cursor)) => event?,
-            changed = cancel.changed(), if turn.is_some() && !interrupted => {
-                changed.map_err(|_| "ACP session closed")?;
-                continue;
-            }
-        };
+        event = events(args, thread, Some(&cursor)).await?;
         cursor = string(&event, "change_cursor")?.into();
     }
 }

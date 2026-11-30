@@ -52,14 +52,17 @@ matches the project, including Threads created outside Zed. Reopening with
 2,048 characters per excerpt); older rows and full text remain available
 in Shellboy. `session/resume` attaches without replay and streams subsequent
 prompts. Closing the ACP session drops its watch without interrupting the Turn or
-stopping the Run. The Thread remains available.
+stopping the Run. If the bridge received Stop before Close, it still sends one
+interrupt for that prompt's exact Turn. The Thread remains available.
 
 ローカルプロジェクトで外部エージェントの **Shellboy** を選びます。オーナーが
 扱うのはディスク上のファイルなので、先に保存してください。セッション一覧には、
 保存済みの作業ディレクトリが一致する未アーカイブの Thread が表示されます。
 `session/load` は履歴の末尾 64 項目からテキストの抜粋を送信し、`session/resume`
 は履歴を再生せずに続きの依頼を処理します。古い履歴や全文は Shellboy で確認
-できます。セッションを閉じると監視だけを終了します。Turn や Run は停止せず、Thread は残ります。
+できます。セッションを閉じると監視だけを終了します。先に停止の通知が届いて
+いた場合は、その依頼の Turn に中断を一度だけ送ります。終了だけでは Turn や
+Run を停止せず、Thread は残ります。
 
 ## Verify / 検証
 
@@ -71,7 +74,8 @@ python3 -B tests/acp-client.py /absolute/path/to/shellboy target/debug/shellboy-
 a disposable owner, and a loopback fake model. The ACP client received live
 text and shell output, sent `session/cancel`, observed the cancelled prompt,
 and read the same Thread in Core History. It also checked project filtering,
-pagination, bounded load and its notice, close during a live prompt without interrupting the Turn,
+pagination, bounded load and its notice, Close alone leaving the Turn running,
+Stop followed immediately by Close interrupting exactly the admitted Turn once,
 and resume without replay.
 
 **Real Zed, not run:** shell-card rendering, streamed output display, and
@@ -92,7 +96,8 @@ sharing it; it may contain prompt text, shell output, and local paths.
 **スクリプト検証済み（2026-11-30 UTC）:** macOS arm64、Core v0.19.0、一時
 オーナー、ループバックの模擬モデルで、回答とシェル出力の受信、ACP での
 キャンセル、同じ Thread の履歴を確認しました。プロジェクト別の一覧とページ
-送り、上限付きの履歴とその案内、Thread を残す終了、再生なしの再開も確認しました。
+送り、上限付きの履歴とその案内、終了だけでは Turn が続くこと、停止直後に
+終了しても対象の Turn に一度だけ中断が届くこと、再生なしの再開も確認しました。
 
 **実機の Zed では未実施:** ツールカードと出力の表示、停止ボタンからの ACP
 キャンセルに加え、一覧、開き直し、履歴の案内、再開も未確認です。結果と共有用に伏せ字にした ACP ログは [Services #19][gui]

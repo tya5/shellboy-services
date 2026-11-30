@@ -44,6 +44,8 @@ class Model(http.server.BaseHTTPRequestHandler):
             emit(dict(type='response.output_text.delta', item_id='fixture-answer', output_index=0,
                       content_index=0, delta='detaching'))
             assert allow_detached.wait(25), 'client did not close its active watch'
+        if latest.get('role') == 'user' and 'ACP stop then close fixture' in marker:
+            assert allow_stop_close.wait(25), 'client never verified Stop followed by Close'
         emit(dict(type='response.output_item.done', output_index=0, item=item))
         emit(dict(type='response.completed', response=dict(id='fixture', output=[item], status='completed')))
 
@@ -66,6 +68,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127
     os.mkfifo(gate)
     allow_answer = threading.Event()
     allow_detached = threading.Event()
+    allow_stop_close = threading.Event()
     threading.Thread(target=server.serve_forever, daemon=True).start()
     data = root / 'owner'
     config = root / 'config.toml'
@@ -74,6 +77,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127
     base = [core, '--data-dir', str(data)]
     owner = subprocess.Popen(base + ['serve', '--config', str(config)], env=env, stdout=subprocess.PIPE)
     acp = None
+    release_fd = None
     try:
         assert lines(owner.stdout).get(timeout=15)['event'] == 'ready'
         def cli(*args):
@@ -91,7 +95,41 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127
             assert msg['turn_id'] is not None
             result = cli('wait', '--conditions-json', json.dumps([dict(type='turn_completed', turn_id=msg['turn_id'])]))
             assert result['status'] == 'satisfied', result
-        acp = subprocess.Popen([bridge, '--shellboy', core, '--data-dir', str(data)], env=env,
+        # Hold only the public send reply, after real Core has admitted it. Close
+        # will be acknowledged before the ACP bridge learns this exact Turn.
+        adapter = root / 'core-fixture'
+        admitted = root / 'admitted'
+        release = root / 'release'
+        interrupts = root / 'interrupts'
+        os.mkfifo(admitted)
+        os.mkfifo(release)
+        adapter.write_text(f"""#!{sys.executable}
+import json, os, pathlib, subprocess, sys
+core = {core!r}
+argv = sys.argv[1:]
+if argv[2:4] == ['message', 'send']:
+    text = sys.stdin.buffer.read()
+    result = subprocess.run([core, *argv], input=text, stdout=subprocess.PIPE)
+    if text == b'ACP stop then close fixture':
+        with open({str(admitted)!r}, 'wb') as ready:
+            ready.write(result.stdout)
+        with open({str(release)!r}, 'rb') as gate:
+            gate.read(1)
+    sys.stdout.buffer.write(result.stdout)
+    sys.exit(result.returncode)
+if argv[2:5] == ['turn', 'interrupt', '--turn']:
+    with open({str(interrupts)!r}, 'a') as log:
+        log.write(json.dumps(argv[5]) + '\\n')
+os.execv(core, [core, *argv])
+""")
+        adapter.chmod(0o700)
+        admitted_frames = queue.Queue()
+        def read_admission():
+            with admitted.open() as ready:
+                admitted_frames.put(json.load(ready))
+        threading.Thread(target=read_admission, daemon=True).start()
+        release_fd = os.open(release, os.O_RDWR)
+        acp = subprocess.Popen([bridge, '--shellboy', str(adapter), '--data-dir', str(data)], env=env,
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         output = lines(acp.stdout)
         def tx(method, params, id=None):
@@ -233,12 +271,40 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127
         result = cli('wait', '--conditions-json', json.dumps([dict(type='turn_completed', turn_id=running)]))
         assert result['status'] == 'satisfied', result
         assert cli('turn', 'get', '--turn', running)['state'] == 'completed'
+        tx('session/resume', attach, 22)
+        assert rx() == dict(jsonrpc='2.0', id=22, result={})
+        prompt(23, 'ACP stop then close fixture')
+        receipt = admitted_frames.get(timeout=15)
+        assert receipt['ok'] and receipt['result']['thread_id'] == session, receipt
+        stopped = receipt['result']['turn_id']
+        assert stopped and stopped != shell['turn_id'], receipt
+        tx('session/cancel', dict(sessionId=session))
+        tx('session/close', dict(sessionId=session), 24)
+        settled = set()
+        while settled != {23, 24}:
+            frame = output.get(timeout=35)
+            if frame.get('id') == 23:
+                assert 'error' in frame, frame
+                settled.add(23)
+            else:
+                assert frame == dict(jsonrpc='2.0', id=24, result={}), frame
+                settled.add(24)
+        os.write(release_fd, b'1')
+        result = cli('wait', '--timeout-ms', '5000', '--conditions-json',
+                     json.dumps([dict(type='turn_completed', turn_id=stopped)]))
+        assert result['status'] == 'satisfied', result
+        assert cli('turn', 'get', '--turn', stopped)['state'] == 'stopped'
         acp.stdin.close()
         assert acp.wait(timeout=10) == 0
+        targets = [json.loads(line) for line in interrupts.read_text().splitlines()]
+        assert targets == [shell['turn_id'], stopped], targets
         print('ACP mock client: 1 passed (project list, bounded load, close, resume, live output, saved History)')
     finally:
         allow_answer.set()
         allow_detached.set()
+        allow_stop_close.set()
+        if release_fd is not None:
+            os.close(release_fd)
         if acp is not None and acp.poll() is None:
             acp.kill()
             acp.wait(timeout=5)
