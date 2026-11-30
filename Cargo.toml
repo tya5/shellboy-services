@@ -35,6 +35,7 @@ name = "shellboy-trigger"
 path = "src/bin/shellboy-trigger.rs"
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 rand = "0.8"
 rsa = { version = "0.9", features = ["sha2"] }
 tempfile = "3"

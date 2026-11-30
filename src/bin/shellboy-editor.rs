@@ -22,7 +22,14 @@ async fn main() -> ExitCode {
     };
     let reply = editor_channel::request(request)
         .await
-        .unwrap_or_else(|code| json!({"ok":false,"error":{"code":code}}));
+        .unwrap_or_else(|code| {
+            let code = if code == "reply_unknown" {
+                "no_editor"
+            } else {
+                code
+            };
+            json!({"ok":false,"error":{"code":code}})
+        });
     println!("{reply}");
     if reply["ok"] == true {
         ExitCode::SUCCESS
