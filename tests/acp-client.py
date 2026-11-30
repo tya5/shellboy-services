@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Scripted ACP v1 client against two processes and a disposable owner (POSIX)."""
+import fcntl
 import http.server
 import json
 import os
@@ -797,8 +798,27 @@ os.execv(core, [core, *argv])
                 code, reply = ping(thread)
                 assert code != 0 and reply['error']['code'] == 'no_editor', (code, reply)
             check_no_editor(session)  # Previous step closed this session.
+            # An unrelated claim must not stop a new Thread from serving ping.
+            # Also hold the old directory lock to catch any shared lock dependency.
+            runtime = pathlib.Path(f'/tmp/shellboy-editor-{os.geteuid()}')
+            directory_fd = os.open(runtime, os.O_RDONLY | os.O_DIRECTORY)
+            claim_fd = os.open(runtime / f'{session}.lock', os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(directory_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(claim_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                tx('session/new', dict(cwd=str(project), mcpServers=[]), 36)
+                opened = rx()
+                assert opened['id'] == 36, opened
+                unrelated = opened['result']['sessionId']
+                assert ping(unrelated) == (0, {'ok': True})
+            finally:
+                os.close(claim_fd)
+                os.close(directory_fd)
+            tx('session/close', dict(sessionId=unrelated), 37)
+            assert rx() == dict(jsonrpc='2.0', id=37, result={})
+            check_no_editor(unrelated)
             # Simulate an abandoned pathname without leaving a running listener.
-            endpoint = pathlib.Path(f'/tmp/shellboy-editor-{os.geteuid()}') / session
+            endpoint = runtime / f'{session}.sock'
             assert not endpoint.exists()
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as abandoned:
                 abandoned.bind(str(endpoint))
@@ -841,7 +861,7 @@ os.execv(core, [core, *argv])
             tx('session/close', dict(sessionId=session), 35)
             assert rx() == dict(jsonrpc='2.0', id=35, result={})
             check_no_editor(session)
-            print('Editor channel: 1 passed (real Thread shell ping, stale recovery, duplicate refusal, and no_editor)')
+            print('Editor channel: 1 passed (real Thread shell ping, independent bind, stale recovery, duplicate refusal, and no_editor)')
         acp.stdin.close()
         assert acp.wait(timeout=10) == 0
         targets = [json.loads(line) for line in interrupts.read_text().splitlines()]
