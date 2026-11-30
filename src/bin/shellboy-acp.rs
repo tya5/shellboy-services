@@ -670,4 +670,31 @@ mod tests {
         line.clear();
         assert_eq!(reader.read_line(&mut line).await.unwrap(), 0);
     }
+
+    #[tokio::test]
+    async fn disconnected_plan_waiter_does_not_revoke_an_admitted_update() {
+        let (tx, rx) = mpsc::channel(1);
+        let generation = Arc::new(1);
+        let out = Output {
+            tx,
+            generation: Some(Arc::downgrade(&generation)),
+        };
+        let update = json!({"method":"session/update","params":{"sessionId":"thread","update":{"sessionUpdate":"plan","entries":[]}}});
+        {
+            let pending = publish(&out, update.clone());
+            tokio::pin!(pending);
+            tokio::select! {
+                biased;
+                result = &mut pending => panic!("Queue admission resolved publication: {result:?}"),
+                _ = std::future::ready(()) => {}
+            }
+        }
+        drop(out);
+        let (writer, mut reader) = tokio::io::duplex(1024);
+        write_output(writer, rx).await.unwrap();
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), update);
+        drop(generation);
+    }
 }
