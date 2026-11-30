@@ -18,6 +18,7 @@ fn stdio_commands_are_one_shot_pinned_and_receive_only_allowlisted_environment()
     let root = tempfile::tempdir().unwrap();
     let server = root.path().join("fake-mcp.py");
     let launches = root.path().join("launches");
+    let requested_protocol = root.path().join("requested-protocol");
     let audit = root.path().join("audit");
     let script = format!(
         r#"import json, os, sys
@@ -28,7 +29,9 @@ for line in sys.stdin:
  msg = json.loads(line)
  method = msg.get('method')
  if 'id' not in msg: continue
- if method == 'initialize': result = {{'protocolVersion':'2024-11-05','capabilities':{{}},'serverInfo':{{'name':'fake','version':'1'}}}}
+ if method == 'initialize':
+  with open({requested_protocol:?}, 'w') as f: f.write(msg['params']['protocolVersion'])
+  result = {{'protocolVersion':'2024-11-05','capabilities':{{}},'serverInfo':{{'name':'fake','version':'1'}}}}
  elif method == 'tools/list': result = {{'tools':[{{'name':'sum','description':' Add   two numbers\n safely ','inputSchema':{{'type':'object','properties':{{'a':{{'type':'number'}},'b':{{'type':'number'}}}},'required':['a','b']}}}}]}}
  elif method == 'tools/call': result = {{'content':[{{'type':'text','text':json.dumps(msg['params']['arguments'])}}]}}
  else: result = {{}}
@@ -96,6 +99,12 @@ for line in sys.stdin:
         3,
         "one fresh process for each server operation"
     );
+    assert_eq!(
+        fs::read_to_string(requested_protocol).unwrap(),
+        "2025-11-25",
+        "prefer the current protocol while accepting an older server fallback"
+    );
+    assert!(stderr.contains("Negotiated MCP protocol: 2024-11-05"));
 }
 
 #[test]

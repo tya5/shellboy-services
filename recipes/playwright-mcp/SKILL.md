@@ -102,3 +102,7 @@ Use the pinned Playwright MCP package in either of two explicit modes. The `shel
 3. Remove any additional environment allow-list entries and unset the corresponding variables in the bridge environment after the person's approval. This recipe does not create OAuth credentials to revoke.
 4. If `npx` cached the pinned package, explain that the npm cache remains; ask before clearing shared caches.
 5. Verify no `shellboy-mcp`-launched MCP process or Thread service remains and do not delete browser profiles or cookies as part of cleanup.
+
+## Real-server trial (2026-11-30, macOS)
+
+Pinned versions and observed results for Playwright MCP, Chrome DevTools MCP, and Context7 are in [REAL-SERVER-TRIAL.md](REAL-SERVER-TRIAL.md). The trial used public pages only; Windows and Linux were not tried. It found that concurrent one-shot and HTTP Playwright modes can contend for the default browser profile; stop one mode before using the other.
