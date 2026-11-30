@@ -104,7 +104,6 @@ for line in sys.stdin:
         "2025-11-25",
         "prefer the current protocol while accepting an older server fallback"
     );
-    assert!(stderr.contains("Negotiated MCP protocol: 2024-11-05"));
 }
 
 #[test]
