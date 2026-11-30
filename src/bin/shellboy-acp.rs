@@ -5,7 +5,12 @@ mod lifecycle;
 mod prompt;
 use clap::Parser;
 use serde_json::{Value, json};
-use std::{collections::HashMap, path::PathBuf, process::Stdio};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    process::Stdio,
+    sync::{Arc, Weak},
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::Command,
@@ -17,7 +22,20 @@ use tokio::{
 const FRAME: usize = 1024 * 1024;
 const IPC: u64 = 61;
 type Result<T> = std::result::Result<T, String>;
-type Output = mpsc::Sender<Value>;
+#[derive(Clone)]
+struct Output {
+    tx: mpsc::Sender<(Option<Weak<u64>>, Value)>,
+    generation: Option<Weak<u64>>,
+}
+
+impl Output {
+    fn scoped(&self, generation: &Arc<u64>) -> Self {
+        Self {
+            tx: self.tx.clone(),
+            generation: Some(Arc::downgrade(generation)),
+        }
+    }
+}
 
 #[derive(Clone, Parser)]
 struct Args {
@@ -99,8 +117,24 @@ fn rpc_error(id: Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
 
-struct Session {
-    prompt: Option<ActivePrompt>,
+enum Session {
+    Opening {
+        generation: Arc<u64>,
+        _detach: oneshot::Sender<()>,
+    },
+    Open {
+        generation: Arc<u64>,
+        prompt: Option<ActivePrompt>,
+    },
+}
+
+impl Session {
+    fn active_prompt(&mut self) -> Option<&mut ActivePrompt> {
+        match self {
+            Self::Open { prompt, .. } => prompt.as_mut().filter(|p| !p.detach.is_closed()),
+            Self::Opening { .. } => None,
+        }
+    }
 }
 
 type Target = watch::Receiver<Option<Result<prompt::Admission>>>;
@@ -145,7 +179,10 @@ async fn interrupt_error(rx: oneshot::Receiver<String>) -> String {
 }
 
 async fn send(out: &Output, msg: Value) -> Result<()> {
-    out.send(msg).await.map_err(|_| "ACP output closed".into())
+    out.tx
+        .send((out.generation.clone(), msg))
+        .await
+        .map_err(|_| "ACP output closed".into())
 }
 
 type Client = (String, bool, bool);
@@ -153,8 +190,9 @@ type Client = (String, bool, bool);
 // Core effects that change routing state return here before their ACP reply.
 enum Effect {
     Initialize(Value, Result<Client>),
-    Open(Value, Result<String>),
-    Attach(Value, String, Result<()>),
+    Open(Value, Arc<u64>, Result<String>),
+    Attach(Value, String, u64, Result<()>),
+    Prompt(Value, String, u64, Result<Value>),
 }
 
 async fn initialize(args: &Args, p: &Value) -> Result<Client> {
@@ -198,7 +236,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
     let mut client = None;
     let mut initializing = false;
     let mut effects = JoinSet::new();
-    let mut attaching = HashMap::<String, Option<oneshot::Sender<()>>>::new();
+    let mut generation = 0;
     loop {
         let mut line = Vec::new();
         let read = async {
@@ -221,21 +259,37 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                                 json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"list":{},"resume":{},"close":{}}},"authMethods":[],"agentInfo":{"name":"shellboy-acp","version":env!("CARGO_PKG_VERSION")}})
                             }))
                         }
-                        Effect::Open(id, result) => (id, result.map(|thread| {
-                            sessions.insert(thread.clone(), Session { prompt: None });
+                        Effect::Open(id, generation, result) => (id, result.map(|thread| {
+                            sessions.insert(thread.clone(), Session::Open { generation, prompt: None });
                             json!({"sessionId":thread})
                         })),
-                        Effect::Attach(id, thread, result) => {
-                            let live = attaching.remove(&thread).flatten().is_some();
-                            (id, if live {
-                                result.map(|()| {
-                                    sessions.entry(thread).or_insert(Session { prompt: None });
-                                    json!({})
-                                })
+                        Effect::Attach(id, thread, g, result) => {
+                            let result = match sessions.get(&thread) {
+                                Some(Session::Opening { generation, .. }) if **generation == g => {
+                                    match result {
+                                        Ok(()) => {
+                                            let generation = generation.clone();
+                                            sessions.insert(thread, Session::Open { generation, prompt: None });
+                                            Ok(json!({}))
+                                        }
+                                        Err(error) => {
+                                            sessions.remove(&thread);
+                                            Err(error)
+                                        }
+                                    }
+                                }
+                                _ => Err("ACP session closed".into()),
+                            };
+                            (id, result)
+                        }
+                        Effect::Prompt(id, thread, g, result) => (
+                            id,
+                            if matches!(sessions.get(&thread), Some(Session::Open { generation, .. }) if **generation == g) {
+                                result
                             } else {
                                 Err("ACP session closed".into())
-                            })
-                        }
+                            },
+                        ),
                     };
                     send(&out, response(id, result)).await?;
                 }
@@ -267,8 +321,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
         }
         if method == "session/cancel" && id.is_none() {
             if let Ok(id) = string(p, "sessionId")
-                && let Some(active) = sessions.get_mut(id).and_then(|s| s.prompt.as_mut())
-                && !active.detach.is_closed()
+                && let Some(active) = sessions.get_mut(id).and_then(Session::active_prompt)
                 && let Some(cancel) = active.cancel.take()
             {
                 // The session claims Cancel before consuming another ACP frame. Close can
@@ -296,7 +349,9 @@ async fn serve(args: Args, out: Output) -> Result<()> {
             "session/new" if client.is_some() => {
                 let args = args.clone();
                 let p = p.clone();
-                effects.spawn(async move { Effect::Open(id, open(&args, &p).await) });
+                generation += 1;
+                let next = Arc::new(generation);
+                effects.spawn(async move { Effect::Open(id, next, open(&args, &p).await) });
                 continue;
             }
             "session/list" if client.is_some() => {
@@ -311,23 +366,32 @@ async fn serve(args: Args, out: Output) -> Result<()> {
             }
             "session/load" | "session/resume" if client.is_some() => match string(p, "sessionId") {
                 Err(error) => Err(error),
-                Ok(thread) if attaching.contains_key(thread) => {
+                Ok(thread) if matches!(sessions.get(thread), Some(Session::Opening { .. })) => {
                     Err("This session is already opening".into())
                 }
                 Ok(thread)
                     if sessions
-                        .get(thread)
-                        .and_then(|s| s.prompt.as_ref())
-                        .is_some_and(|p| !p.detach.is_closed()) =>
+                        .get_mut(thread)
+                        .and_then(Session::active_prompt)
+                        .is_some() =>
                 {
                     Err("This session already has an open prompt".into())
                 }
                 Ok(thread) => {
                     let thread = thread.to_owned();
                     let (watch, detached) = oneshot::channel();
-                    attaching.insert(thread.clone(), Some(watch));
+                    generation += 1;
+                    let g = generation;
+                    let next = Arc::new(g);
+                    let out = out.scoped(&next);
+                    sessions.insert(
+                        thread.clone(),
+                        Session::Opening {
+                            generation: next,
+                            _detach: watch,
+                        },
+                    );
                     let args = args.clone();
-                    let out = out.clone();
                     let p = p.clone();
                     let load = method == "session/load";
                     let notices = client.as_ref().expect("initialized").2;
@@ -340,7 +404,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                                 Ok(())
                             } => result,
                         };
-                        Effect::Attach(id, thread, result)
+                        Effect::Attach(id, thread, g, result)
                     });
                     continue;
                 }
@@ -349,9 +413,6 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                 async {
                     let thread = string(p, "sessionId")?;
                     sessions.remove(thread);
-                    if let Some(watch) = attaching.get_mut(thread) {
-                        watch.take();
-                    }
                     Ok(json!({}))
                 }
                 .await
@@ -359,32 +420,45 @@ async fn serve(args: Args, out: Output) -> Result<()> {
             "session/prompt" if client.is_some() => {
                 let start = (|| {
                     let thread = string(p, "sessionId")?.to_owned();
-                    if attaching.contains_key(&thread) {
-                        return Err("This session is already opening".into());
-                    }
-                    let session = sessions.get_mut(&thread).ok_or("Unknown session")?;
-                    if session
-                        .prompt
+                    let (generation, prompt) = match sessions.get_mut(&thread) {
+                        Some(Session::Open { generation, prompt }) => (generation, prompt),
+                        Some(Session::Opening { .. }) => {
+                            return Err("This session is already opening".into());
+                        }
+                        None => return Err("Unknown session".into()),
+                    };
+                    if prompt
                         .as_ref()
                         .is_some_and(|active| !active.detach.is_closed())
                     {
                         return Err("This session already has an open prompt".into());
                     }
+                    let g = **generation;
+                    let scoped = out.scoped(generation);
                     let text = prompt::text(p)?;
                     let (admission, rx) = watch::channel(None);
                     let (detach, detached) = oneshot::channel();
                     let (error, interrupt_failed) = oneshot::channel();
-                    session.prompt = Some(ActivePrompt {
+                    *prompt = Some(ActivePrompt {
                         detach,
                         cancel: Some(Cancel {
                             target: rx.clone(),
                             error,
                         }),
                     });
-                    Ok((thread, text, admission, rx, detached, interrupt_failed))
+                    Ok((
+                        thread,
+                        g,
+                        scoped,
+                        text,
+                        admission,
+                        rx,
+                        detached,
+                        interrupt_failed,
+                    ))
                 })();
                 match start {
-                    Ok((thread, text, admission, rx, detached, interrupt_failed)) => {
+                    Ok((thread, g, scoped, text, admission, rx, detached, interrupt_failed)) => {
                         let (label, terminal, _) = client.as_ref().expect("initialized").clone();
                         let start_args = args.clone();
                         let start_thread = thread.clone();
@@ -400,17 +474,16 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                             let _ = admission.send(Some(admitted));
                         });
                         let args = args.clone();
-                        let out = out.clone();
-                        prompts.spawn(async move {
+                        effects.spawn(async move {
                             let result = tokio::select! {
                                 _ = detached => Err("ACP session closed".into()),
                                 error = interrupt_error(interrupt_failed) => Err(error),
                                 result = async {
                                     let admitted = target(rx).await?;
-                                    prompt::observe(&args, &out, &thread, terminal, admitted).await
+                                    prompt::observe(&args, &scoped, &thread, terminal, admitted).await
                                 } => result,
                             };
-                            let _ = send(&out, response(id, result)).await;
+                            Effect::Prompt(id, thread, g, result)
                         });
                         continue;
                     }
@@ -437,10 +510,13 @@ async fn main() {
         eprintln!("--data-dir must be absolute");
         std::process::exit(2);
     }
-    let (tx, mut rx) = mpsc::channel::<Value>(32);
+    let (tx, mut rx) = mpsc::channel::<(Option<Weak<u64>>, Value)>(32);
     let write = async {
         let mut stdout = tokio::io::stdout();
-        while let Some(msg) = rx.recv().await {
+        while let Some((generation, msg)) = rx.recv().await {
+            if generation.is_some_and(|g| g.upgrade().is_none()) {
+                continue;
+            }
             let mut line = serde_json::to_vec(&msg).map_err(|_| "Cannot encode ACP output")?;
             line.push(b'\n');
             stdout
@@ -451,7 +527,16 @@ async fn main() {
         }
         Ok::<_, String>(())
     };
-    if let Err(error) = tokio::try_join!(serve(args, tx), write) {
+    if let Err(error) = tokio::try_join!(
+        serve(
+            args,
+            Output {
+                tx,
+                generation: None
+            }
+        ),
+        write
+    ) {
         eprintln!("{error}");
         std::process::exit(1);
     }

@@ -78,6 +78,20 @@ owner. Close drops observation without discarding an already claimed Cancel.
 は、所有者が別タスクで実行し、結果を受け取ります。終了では監視だけを止め、
 受領済みのキャンセルは取り消しません。
 
+| Current / 現在 | Event / 操作 | Next / 次の状態 |
+| --- | --- | --- |
+| `Absent` | Load or Resume / 読み込み・再開 | `Opening(g)`, with a new generation / 新しい世代番号 |
+| `Opening(g)` | Current effect succeeds / 現在の処理が成功 | `Open(g)` |
+| `Opening(g)` | Current effect fails / 現在の処理が失敗 | `Absent` |
+| `Open(g)` | Load or Resume with no active prompt / 依頼の処理中でないときに読み込み・再開 | `Opening(new g)` |
+| Any / すべて | Close / 終了 | `Absent` immediately / 直ちに移行 |
+| Any / すべて | Effect from an old generation / 古い世代の結果 | Discard its result; do not change the current session / 結果を破棄し、現在のセッションは変更しない |
+
+A newly created Core Thread starts in `Open(g)` when creation succeeds. A Cancel
+already claimed for an exact Turn still runs after Close; it cannot alter the
+new session. / 新規 Thread は作成に成功した時点で `Open(g)` になります。対象の
+Turn に対して受領済みのキャンセルは終了後も実行され、新しいセッションには影響しません。
+
 ## Verify / 検証
 
 ```sh
