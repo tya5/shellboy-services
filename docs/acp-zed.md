@@ -44,13 +44,23 @@ new conversation. Save editor buffers before asking; the owner works with the
 filesystem, not live editor buffers. If the owner is unavailable, start it
 explicitly rather than switching data directories. The bridge does not start
 or stop the owner. It does not add a command approval layer or expose editor
-terminals to the owner. This slice does not attach to existing Threads, replay
-history, forward MCP servers, accept attachments, or stream after the prompt.
+terminals to the owner. It does not forward MCP servers or accept attachments.
 
-ローカルプロジェクトで外部エージェントの **Shellboy** を選び、新しい会話を
-開始します。オーナーが扱うのはディスク上のファイルなので、先に保存して
-ください。この版は既存 Thread への接続、履歴の再生、MCP 転送、添付、依頼後の
-継続表示には対応していません。
+ACP session listing returns unarchived Threads whose saved working directory
+matches the project, including Threads created outside Zed. Reopening with
+`session/load` sends text excerpts from the latest 64 History rows (up to
+2,048 characters per excerpt); older rows and full text remain available
+in Shellboy. `session/resume` attaches without replay and streams subsequent
+prompts. Closing the ACP session interrupts an in-flight ACP prompt as Stop
+does, but does not archive, delete, or stop the Thread's Run.
+
+ローカルプロジェクトで外部エージェントの **Shellboy** を選びます。オーナーが
+扱うのはディスク上のファイルなので、先に保存してください。セッション一覧には、
+保存済みの作業ディレクトリが一致する未アーカイブの Thread が表示されます。
+`session/load` は履歴の末尾 64 項目からテキストの抜粋を送信し、`session/resume`
+は履歴を再生せずに続きの依頼を処理します。古い履歴や全文は Shellboy で確認
+できます。セッションを閉じると進行中の ACP 依頼は中断されますが、Thread の
+削除やアーカイブ、Run の停止は行いません。
 
 ## Verify / 検証
 
@@ -61,28 +71,33 @@ python3 -B tests/acp-client.py /absolute/path/to/shellboy target/debug/shellboy-
 **Scripted witness, passed (2026-11-30 UTC):** macOS arm64, Core v0.19.0,
 a disposable owner, and a loopback fake model. The ACP client received live
 text and shell output, sent `session/cancel`, observed the cancelled prompt,
-and read the same Thread in Core History.
+and read the same Thread in Core History. It also checked project filtering,
+pagination, bounded load and its notice, close without deleting the Thread,
+and resume without replay.
 
 **Real Zed, not run:** shell-card rendering, streamed output display, and
 whether Stop sends the expected ACP cancellation have not been observed in
-Zed. Track the GUI result and redacted ACP log in [Services #19][gui]. The
-scripted witness is the landing gate; a failed GUI check reopens #11.
+Zed. Project listing, reopening, display of the bounded-load notice, and
+resume are likewise unverified in the editor. Track the GUI result and redacted ACP log in [Services #19][gui]. The
+scripted witness is the landing gate; a failed GUI check reopens the affected issue (#11 or #13).
 
 For interactive verification, record Zed and OS versions. In a disposable
 project and owner, ask for a short answer, then ask for a harmless command
 that prints a marker and stays active long enough to press Stop. Verify the
-shell card and output, then run `shellboy --data-dir DIR history window
+shell card and output. Create a Thread in the same project outside Zed, then
+check list, load and its notice, and resume. Run `shellboy --data-dir DIR history window
 --thread SESSION_ID --before 32 --after 0`. Use Zed's `dev: open acp logs`
 command to get the session ID and exchange. Review and redact the log before
 sharing it; it may contain prompt text, shell output, and local paths.
 
 **スクリプト検証済み（2026-11-30 UTC）:** macOS arm64、Core v0.19.0、一時
 オーナー、ループバックの模擬モデルで、回答とシェル出力の受信、ACP での
-キャンセル、同じ Thread の履歴を確認しました。
+キャンセル、同じ Thread の履歴を確認しました。プロジェクト別の一覧とページ
+送り、上限付きの履歴とその案内、Thread を残す終了、再生なしの再開も確認しました。
 
 **実機の Zed では未実施:** ツールカードと出力の表示、停止ボタンからの ACP
-キャンセルは未確認です。結果と共有用に伏せ字にした ACP ログは [Services #19][gui]
-で追跡します。合流の条件はスクリプト検証で、GUI 検証が失敗した場合は #11 を再開します。
+キャンセルに加え、一覧、開き直し、履歴の案内、再開も未確認です。結果と共有用に伏せ字にした ACP ログは [Services #19][gui]
+で追跡します。合流の条件はスクリプト検証で、GUI 検証が失敗した場合は該当 Issue（#11 または #13）を再開します。
 `dev: open acp logs` のログは共有前に、本文、出力、ローカルパスなどを確認し、
 必要な箇所を伏せてください。
 
