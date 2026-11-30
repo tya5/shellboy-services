@@ -69,6 +69,7 @@ impl Log {
             if offset == len {
                 break;
             }
+            // Do not use an unverified header to look for another frame.
             let Some(record) = read_frame(&mut file, len - offset)? else {
                 truncate(&mut file, offset)?;
                 break;
@@ -124,7 +125,7 @@ fn read_frame(file: &mut File, remaining: u64) -> Result<Option<Record>> {
         .map_err(|_| "cannot read entitlement header")?;
     let len = u32::from_be_bytes(bytes[..4].try_into().expect("four length bytes"));
     if len == 0 || len > MAX_RECORD {
-        return Err("invalid entitlement record length");
+        return Ok(None);
     }
     let frame = HEADER + u64::from(len);
     if remaining < frame {
@@ -134,15 +135,9 @@ fn read_frame(file: &mut File, remaining: u64) -> Result<Option<Record>> {
     file.read_exact(&mut payload)
         .map_err(|_| "cannot read entitlement record")?;
     if Sha256::digest(&payload)[..] != bytes[4..] {
-        return if remaining == frame {
-            Ok(None)
-        } else {
-            Err("entitlement log checksum error before tail")
-        };
+        return Ok(None);
     }
-    serde_json::from_slice(&payload)
-        .map(Some)
-        .map_err(|_| "invalid entitlement record")
+    Ok(serde_json::from_slice(&payload).ok())
 }
 
 fn truncate(file: &mut File, offset: u64) -> Result<()> {
@@ -192,7 +187,10 @@ mod tests {
         }
         let path = root.join("entitlements.wal");
         let original = std::fs::read(&path).unwrap();
-        log.file.write_all(b"torn").unwrap();
+        // A full-sized header can reach disk with only part of its contents persisted.
+        let mut torn = [0; HEADER as usize];
+        torn[..2].copy_from_slice(&[0, 0xff]);
+        log.file.write_all(&torn).unwrap();
         drop(log);
         let log = Log::open(root, checkpoint.as_ref()).unwrap();
         let recovered = log.last.unwrap();
@@ -200,6 +198,7 @@ mod tests {
         assert_eq!(recovered.before, json!({"active":true}));
         assert_eq!(recovered.after, json!({"active":false}));
         assert_eq!(std::fs::read(&path).unwrap(), original);
+        let first_checkpoint = checkpoint.unwrap();
         let checkpoint = Checkpoint {
             state: recovered.state,
             offset: log.last_offset,
@@ -212,8 +211,19 @@ mod tests {
         let mut file = private_open(&path, true).unwrap();
         file.write_all(&[0; 4]).unwrap();
         drop(file);
-        assert!(Log::open(root, None).is_err());
+        let corrupted = std::fs::read(&path).unwrap();
+        assert!(Log::open(root, Some(&first_checkpoint)).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), corrupted);
+        let mut log = Log::open(root, Some(&checkpoint)).unwrap();
+        assert_eq!(log.last.as_ref().unwrap().actor, "scim-actor");
+
+        // The damaged length claims a shorter frame than the remaining bytes.
+        let mut bad_checksum = [0; HEADER as usize + 2];
+        bad_checksum[3] = 1;
+        log.file.write_all(&bad_checksum).unwrap();
+        drop(log);
         let log = Log::open(root, Some(&checkpoint)).unwrap();
         assert_eq!(log.last.unwrap().actor, "scim-actor");
+        assert_eq!(std::fs::read(&path).unwrap(), corrupted);
     }
 }
