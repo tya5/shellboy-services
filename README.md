@@ -55,3 +55,7 @@ before extracting it. Drafts are not public until a maintainer publishes them.
 `shellboy-login` is a one-shot local helper for OAuth authorization-code + PKCE on an interactive machine and OAuth device authorization for SSH/headless sessions. Tokens are keyed by issuer in an owner-only file under the user's home directory (or an absolute custom path outside any working tree). It offers `login`, `device`, `status`, `refresh`, and `with-token`; the latter passes the access token only through an explicitly named child environment variable or caller-named absolute file. Status never reveals secret values. The OAuth2 implementation is pinned to `oauth2` crate 5.0.0. See [GitHub OAuth login](recipes/github-oauth-login/SKILL.md).
 
 This helper is independent of the stdio MCP bridge; that bridge does not use it for remote servers. DCR, CIMD hosting, remote MCP and a token broker daemon are not implemented.
+
+## Slack mention bridge
+
+`shellboy-chat` routes approved Slack channel mentions to Shellboy Threads and posts saved replies in the original Slack thread. See the [Socket Mode setup and recovery guide](recipes/slack-chat/README.md).

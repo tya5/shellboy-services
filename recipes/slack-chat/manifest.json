@@ -1,0 +1,11 @@
+{
+  "display_information": { "name": "Shellboy" },
+  "features": { "bot_user": { "display_name": "Shellboy" } },
+  "oauth_config": {
+    "scopes": { "bot": ["app_mentions:read", "im:history", "chat:write"] }
+  },
+  "settings": {
+    "socket_mode_enabled": true,
+    "event_subscriptions": { "bot_events": ["app_mention"] }
+  }
+}

@@ -1,0 +1,159 @@
+use super::*;
+use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
+use http_body_util::{BodyExt, Full};
+use hyper::{Response, body::Incoming, service::service_fn};
+use hyper_util::rt::TokioIo;
+use std::{
+    convert::Infallible,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use tokio::{net::TcpListener, sync::Notify};
+use tokio_tungstenite::tungstenite::Message;
+
+#[derive(Default)]
+struct FakeCore {
+    messages: Mutex<BTreeMap<String, String>>,
+    started: Notify,
+    release: Notify,
+    replied: AtomicBool,
+}
+impl Owner for FakeCore {
+    async fn call(&self, args: &[&str], input: Option<&str>) -> Result<Value> {
+        Ok(match args {
+            ["status"] => json!({"operation_epoch":"fixture.0"}),
+            [
+                "--operation-id",
+                id,
+                "message",
+                "ask",
+                "--thread",
+                "thread-1",
+                "--text-stdin",
+            ] => {
+                assert!(id.starts_with("fixture.0:slack-"));
+                assert_eq!(input, Some("fixture request"));
+                let new = self
+                    .messages
+                    .lock()
+                    .unwrap()
+                    .insert((*id).into(), "message-1".into())
+                    .is_none();
+                if new {
+                    self.started.notify_one();
+                    self.release.notified().await;
+                    // The owner saved the message but its first receipt did not reach the bridge.
+                    return Err("Fixture lost first receipt");
+                }
+                json!({"message_id":"message-1"})
+            }
+            ["wait", "--conditions-json", conditions, "--timeout-ms", _] => {
+                let ids: Value = serde_json::from_str(conditions).unwrap();
+                assert_eq!(
+                    ids,
+                    json!([{"type":"reply_received","message_id":"message-1"}])
+                );
+                json!({"matched":if self.replied.load(Ordering::Acquire) { ids } else { json!([]) }})
+            }
+            ["message", "get", "--message", "message-1"] => {
+                json!({"reply":{"state":"replied","node_id":"answer-1"}})
+            }
+            ["history", "read", "--node", "answer-1", "--limit-bytes", _] => {
+                json!({"text":"fixture answer"})
+            }
+            _ => panic!("Unexpected Core command: {args:?}"),
+        })
+    }
+}
+
+async fn api(listener: TcpListener, socket: String, posts: mpsc::UnboundedSender<Value>) {
+    while let Ok((connection, _)) = listener.accept().await {
+        let socket = socket.clone();
+        let posts = posts.clone();
+        tokio::spawn(async move {
+            let service = service_fn(move |req: hyper::Request<Incoming>| {
+                let socket = socket.clone();
+                let posts = posts.clone();
+                async move {
+                    let body = match req.uri().path() {
+                        "/api/apps.connections.open" => {
+                            assert_eq!(req.headers()["authorization"], "Bearer xapp-fixture");
+                            json!({"ok":true,"url":socket})
+                        }
+                        "/api/chat.postMessage" => {
+                            assert_eq!(req.headers()["authorization"], "Bearer xoxb-fixture");
+                            let bytes = req.into_body().collect().await.unwrap().to_bytes();
+                            posts.send(serde_json::from_slice(&bytes).unwrap()).unwrap();
+                            json!({"ok":true})
+                        }
+                        other => panic!("Unexpected path: {other}"),
+                    };
+                    Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(body.to_string()))))
+                }
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(connection), service)
+                .await;
+        });
+    }
+}
+
+#[tokio::test]
+async fn socket_redelivery_replays_slow_ask_and_restart_posts_saved_reply() {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let state = tempfile::tempdir().unwrap();
+        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = UrlForTest::http(&listener);
+        let (posts, mut posted) = mpsc::unbounded_channel();
+        let api = tokio::spawn(api(listener, format!("ws://{}/", socket.local_addr().unwrap()), posts));
+        let cfg = Arc::new(Config { core:PathBuf::new(), data_dir:PathBuf::new(), core_config:PathBuf::new(), state_dir:state.path().into(), app_token_file:PathBuf::new(), bot_token_file:PathBuf::new(), team:"T1".into(),channels:BTreeMap::from([("C1".into(),"thread-1".into())]) });
+        let core = Arc::new(FakeCore::default());
+        let start = || {
+            let (cfg, core, base) = (cfg.clone(),core.clone(),base.clone());
+            tokio::spawn(async move {
+                let slack = slack::Slack::new("xapp-fixture".into(),"xoxb-fixture".into()).unwrap().with_fake_origin(base);
+                bridge(&cfg,&slack,&*core,Store::open(&cfg.state_dir).unwrap()).await.unwrap();
+            })
+        };
+        let first = start();
+        let mut ws = tokio_tungstenite::accept_async(socket.accept().await.unwrap().0).await.unwrap();
+        let event = |id| Message::Text(json!({"type":"events_api","envelope_id":id,"payload":{"type":"event_callback","team_id":"T1","event":{"type":"app_mention","user":"U1","channel":"C1","ts":"100.002","thread_ts":"100.001","text":"fixture request"}}}).to_string().into());
+        ws.send(event("first")).await.unwrap();
+        core.started.notified().await;
+        ws.send(event("retry")).await.unwrap();
+        // Ping after redelivery proves the service read the frames while the ask is pending.
+        ws.send(Message::Ping(Bytes::from_static(b"during-ask"))).await.unwrap();
+        assert_eq!(ws.next().await.unwrap().unwrap(),Message::Pong(Bytes::from_static(b"during-ask")));
+        core.release.notify_one();
+        let Message::Text(ack) = ws.next().await.unwrap().unwrap() else { panic!("missing ACK") };
+        assert_eq!(serde_json::from_str::<Value>(&ack).unwrap(),json!({"envelope_id":"retry"}));
+        assert_eq!(core.messages.lock().unwrap().len(),1);
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        drop(ws);
+        core.replied.store(true,Ordering::Release);
+        let second = start();
+        let _ws = tokio_tungstenite::accept_async(socket.accept().await.unwrap().0).await.unwrap();
+        let post = posted.recv().await.unwrap();
+        assert_eq!(post["channel"],"C1");
+        assert_eq!(post["thread_ts"],"100.001");
+        assert_eq!(post["text"],"fixture answer");
+        assert_eq!(core.messages.lock().unwrap().len(),1);
+        let snapshot = std::fs::read_to_string(state.path().join("chat.json")).unwrap();
+        assert!(!snapshot.contains("fixture request") && !snapshot.contains("fixture answer"));
+        second.abort();
+        let _ = second.await;
+        api.abort();
+    }).await.expect("loopback Slack scenario must finish");
+}
+
+struct UrlForTest;
+impl UrlForTest {
+    fn http(listener: &TcpListener) -> url::Url {
+        url::Url::parse(&format!("http://{}/api/", listener.local_addr().unwrap())).unwrap()
+    }
+}
