@@ -1,5 +1,4 @@
 use super::FRAME;
-use futures_util::FutureExt;
 use serde_json::{Value, json};
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
@@ -55,7 +54,7 @@ fn socket_path(dir: &Path, thread: &str) -> io::Result<PathBuf> {
     {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    Ok(dir.join(thread))
+    Ok(dir.join(format!("{thread}.sock")))
 }
 
 fn same_uid(stream: &UnixStream) -> bool {
@@ -105,6 +104,7 @@ pub(super) async fn request(value: Value) -> Result<Value, &'static str> {
 pub struct SessionSocket {
     path: PathBuf,
     accept: JoinHandle<()>,
+    _claim: File,
 }
 
 impl SessionSocket {
@@ -113,29 +113,34 @@ impl SessionSocket {
         F: Fn(Value) -> R + Send + Sync + 'static,
         R: Future<Output = Value> + Send,
     {
-        let (dir, lock) = directory(true)?;
+        let (dir, _) = directory(true)?;
         let path = socket_path(&dir, thread)?;
-        // SAFETY: lock owns the live directory fd. Drop releases the advisory lock.
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let claim = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(dir.join(format!("{thread}.lock")))?;
+        let metadata = claim.metadata()?;
+        if !metadata.is_file()
+            || metadata.uid() != effective_uid()
+            || metadata.mode() & 0o7777 != 0o600
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        // SAFETY: claim owns a live fd, retained until after the socket is unlinked.
+        if unsafe { libc::flock(claim.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        let listener = match UnixListener::bind(&path) {
-            Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
-                if !fs::symlink_metadata(&path)?.file_type().is_socket() {
-                    return Err(error);
-                }
-                // Pending or connected can mean a live listener; only an exact refusal permits unlink.
-                match UnixStream::connect(&path).now_or_never() {
-                    Some(Err(probe)) if probe.kind() == io::ErrorKind::ConnectionRefused => {
-                        fs::remove_file(&path)?;
-                        UnixListener::bind(&path)?
-                    }
-                    _ => return Err(error),
-                }
-            }
-            result => result?,
-        };
-        drop(lock);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_socket() => fs::remove_file(&path)?,
+            Ok(_) => return Err(io::ErrorKind::AddrInUse.into()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => (),
+            Err(err) => return Err(err),
+        }
+        let listener = UnixListener::bind(&path)?;
         let accept = tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 if !same_uid(&stream) {
@@ -155,13 +160,17 @@ impl SessionSocket {
                 .await;
             }
         });
-        Ok(Self { path, accept })
+        Ok(Self {
+            path,
+            accept,
+            _claim: claim,
+        })
     }
 }
 
 impl Drop for SessionSocket {
     fn drop(&mut self) {
-        // Unlink while our listener still owns the name; later attach may then bind it.
+        // Unlink before releasing the claim. Never unlink the reusable lock file.
         let _ = fs::remove_file(&self.path);
         self.accept.abort();
     }

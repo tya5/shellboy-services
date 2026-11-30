@@ -130,7 +130,8 @@ session closes. The directory must be owned by the effective UID with mode
 `0700`. The CLI routes by Core's `SHELLBOY_THREAD_ID`; that value identifies a
 route, not a trusted caller. The channel trusts same-UID processes. If another
 ACP session already owns the channel, a second session opens without taking
-it over and receives one notice.
+it over and receives one notice. Each Thread has its own claim lock. Close
+removes the socket and releases the lock; the empty lock file is reused.
 
 Thread のシェルで `shellboy-editor ping` を実行します。ローカルの ACP セッションが
 その Thread のチャネルを所有していれば `{"ok":true}` を返します。利用できない場合は
@@ -141,7 +142,9 @@ Unix ソケットは `/tmp/shellboy-editor-UID` にあり、ACP セッション�
 所有します。ディレクトリは実効 UID の所有で、モードは `0700` が必要です。Core が渡す
 `SHELLBOY_THREAD_ID` は接続先を選ぶ値で、呼び出し元を認証するものではありません。
 同じ UID のプロセスを信頼します。すでにチャネルがある場合、2 つ目のセッションは
-チャネルを引き継がずに開き、そのことを一度だけ通知します。
+チャネルを引き継がずに開き、そのことを一度だけ通知します。ロックは Thread ごとに
+独立しています。セッションを閉じるとソケットを削除してロックを解放し、空のロック
+ファイルは次回再利用します。
 
 ## Verify / 検証
 
