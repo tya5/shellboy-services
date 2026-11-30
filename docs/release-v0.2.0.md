@@ -16,13 +16,13 @@ integration; upgrading the Services package does not upgrade Core.
 | Obsidian ([#6]): proposed official CLI and Markdown/Docs workflow, not shipped in this candidate. | No Services or Core runtime requirement for the standalone Obsidian CLI. The proposed Docs workflow is not validated here. | No scripted vault workflow passed. The official CLI was not available for the recorded local check; a test on a vault copy remains in [#19]. |
 | [Team-admin decision guide](../recipes/team-admin/SKILL.md) and [Studio runbook](../recipes/team-admin/studio-provisioning.md) separate identity, membership, owner isolation, and contact policy. Unix front and OIDC trial scripts exercise provisioning, routing, and sign-out. | Core v0.20.0 or later for named-recipient team workflows. The runbook does not specify a supported Studio/Core pair for this candidate; upgrading Core alone does not qualify Studio. | The [hosted trial configuration](../.github/workflows/team-trial.yml) pairs Core v0.19.0 with Studio `d876917` for trusted proxy and `f0a0a05` for OIDC. These synthetic fixtures do not establish support with Core v0.20.0 or verify a real company IdP or production deployment. |
 | [Transactional directory](team-directory.md) ([#3]): Linux/macOS service with private SQLite, UID-bound Unix sockets, atomic member/policy publication, and saved receipt recovery. New managed asks fail closed without the directory; no live file fallback. Windows remains a sender, not a directory host. | Core v0.20.0 or later for the managed named-recipient relay. Directory administration itself does not call Core. | The [Services-only hosted trial] runs the opt-in receipt-recovery test with checksum-verified Core v0.20.0 (IPC 71). The separate frozen Studio trials still use Core v0.19.0 (IPC 61). Platform tests cover Windows refusal of live directory commands. A two-member EC2 host trial is pending [#19]. |
-| SCIM and leaver handling ([#15]): the directory commits identity, effective permissions, and per-subject audit changes together. SCIM deactivation or deletion blocks the next new ask and Studio owner lookup without deleting member data; an admin deny takes precedence over SCIM activation. | SCIM administration and resolver lookup do not call Core. Named-recipient routing still needs Core v0.20.0 or later. | The [Services-only hosted trial] passed with Core v0.20.0 and disposable owners, covering receiver and direct resolver refusal after revocation. A real IdP, the Studio front through the resolver, and a two-member EC2 host remain unverified ([#19]). |
-| Container exec transport ([#17]): an admin relay can use fixed `podman exec` or `docker exec` arguments to reach the configured containers instead of restricted SSH. It uses framed stdin, not a shell or PTY. | Core v0.20.0 or later for the sender's exact named-recipient lookup. Podman or Docker is a separate host prerequisite. | The [Services-only hosted trial] checked the exact named-recipient lookup with Core v0.20.0 and the fixed invocation with a fake runtime. Real Podman (including rootless mode) and Docker have not been tested ([#19]). |
+| SCIM and leaver handling ([#15]): the directory commits identity, effective permissions, and per-subject audit changes together. SCIM deactivation or deletion blocks the next new ask and Studio owner lookup without deleting member data; an admin deny takes precedence over SCIM activation. | SCIM administration and resolver lookup do not call Core. Named-recipient routing still needs Core v0.20.0 or later. | The [Services-only hosted trial] passed with Core v0.20.0 and disposable owners, covering receiver and direct resolver refusal after revocation. A real IdP was not tested. The Studio-front resolver integration is tracked in [Studio #232]; the two-member EC2 trial is tracked in [#19]. |
+| Container exec transport ([#17]): an admin relay can use fixed `podman exec` or `docker exec` arguments to reach the configured containers instead of restricted SSH. It uses framed stdin, not a shell or PTY. | Core v0.20.0 or later for the sender's exact named-recipient lookup. Podman or Docker is a separate host prerequisite. | The [Services-only hosted trial] checked the exact named-recipient lookup with Core v0.20.0 and the fixed invocation with a fake runtime. Real Podman (including rootless mode) and Docker have not been tested. |
 
-These observations describe the features and fixtures on the source baseline,
-not a new run on the release candidate. No behavioral tests were run as part of
-release preparation. [#19] tracks real-machine checks; passing scripts do not
-count as those checks.
+The table cites baseline evidence. The preceding candidate (`079e911`) separately
+passed the [locked tests on all three OSes][candidate CI] and the [hosted directory,
+SCIM, and fake-runtime exec rerun][candidate team trial]. These are scripted
+checks, not real-machine acceptance.
 
 ## 日本語
 
@@ -40,12 +40,13 @@ Core の要件は連携機能ごとに異なります。Services を更新して
 | Obsidian（[#6]）。公式 CLI と Markdown/Docs を使う手順は提案段階で、この候補に含みません。 | Obsidian CLI 単体に Services や Core は不要です。Docs 連携案はここでは未検証です。 | vault 操作を検証したスクリプトはありません。記録されたローカル環境では公式 CLI を利用できず、vault のコピーでの確認は [#19] に残っています。 |
 | [チーム管理ガイド](../recipes/team-admin/SKILL.md)と [Studio 運用手順](../recipes/team-admin/studio-provisioning.md)。本人確認、所属、オーナーの分離、連絡ポリシーを個別に扱います。Unix フロントと OIDC の試験では構成、ルーティング、サインアウトを検証します。 | 名前付き受信先のチーム連携は Core v0.20.0 以上。運用手順は、この候補でサポートする Studio/Core の組み合わせを指定していません。Core の更新だけでは Studio の互換性を確認できません。 | [ホスト試験の設定](../.github/workflows/team-trial.yml)では Core v0.19.0 と Studio `d876917`（信頼済みプロキシ）または `f0a0a05`（OIDC）を組み合わせます。合成データを使った試験であり、Core v0.20.0 との互換性や、実際の企業 IdP・本番環境での動作は確認していません。 |
 | [トランザクション型ディレクトリ](team-directory.md)（[#3]）。Linux/macOS 上の非公開 SQLite と UID を照合する Unix ソケットを使い、メンバー情報とポリシーを一括確定し、保存した受理記録から復旧します。ディレクトリ停止時、新規の管理対象依頼は拒否し、ファイルには切り替えません。Windows は送信側として利用できますが、ディレクトリはホストできません。 | 管理対象の名前付き受信先へのリレーは Core v0.20.0 以上。ディレクトリ管理自体は Core を呼び出しません。 | [Services 単体のホスト試験][Services-only hosted trial]では、チェックサムを確認した Core v0.20.0（IPC 71）を使い、通常は実行しない受理記録の復旧テストを明示的に実行しました。別枠の Studio 試験は従来どおり固定の Core v0.19.0（IPC 61）を使います。Windows でライブ用コマンドを拒否することはプラットフォームテストで確認します。2 人での EC2 実機試験は [#19] に残っています。 |
-| SCIM と離任時のアクセス停止（[#15]）。ディレクトリは利用者情報、有効な権限、対象者ごとの監査記録を一括で確定します。SCIM で無効化または削除すると、データを残したまま次の新規依頼と Studio オーナーの照会を拒否します。SCIM で有効でも管理者の拒否が優先されます。 | SCIM 管理とオーナー照会自体は Core を呼び出しません。名前付き受信先へのルーティングは引き続き Core v0.20.0 以上が必要です。 | [Services 単体のホスト試験][Services-only hosted trial]では Core v0.20.0 と一時オーナーを使い、権限取り消し後に受信側とリゾルバーへの直接照会が拒否されることを確認しました。実際の IdP、Studio フロントからリゾルバーを経由する経路、2 人での EC2 実機試験は未確認です（[#19]）。 |
-| コンテナの exec 転送（[#17]）。管理者リレーは制限付き SSH の代わりに、固定引数の `podman exec` または `docker exec` で設定済みコンテナに転送できます。フレーム化した標準入力を使い、シェルや PTY は使いません。 | 送信側で名前付き受信先を厳密に照合するには Core v0.20.0 以上が必要です。ホストには別途 Podman または Docker が必要です。 | [Services 単体のホスト試験][Services-only hosted trial]では Core v0.20.0 で名前付き受信先の照合を、模擬ランタイムで固定引数の呼び出しを確認しました。rootless モードを含む実際の Podman と Docker は未検証です（[#19]）。 |
+| SCIM と離任時のアクセス停止（[#15]）。ディレクトリは利用者情報、有効な権限、対象者ごとの監査記録を一括で確定します。SCIM で無効化または削除すると、データを残したまま次の新規依頼と Studio オーナーの照会を拒否します。SCIM で有効でも管理者の拒否が優先されます。 | SCIM 管理とオーナー照会自体は Core を呼び出しません。名前付き受信先へのルーティングは引き続き Core v0.20.0 以上が必要です。 | [Services 単体のホスト試験][Services-only hosted trial]では Core v0.20.0 と一時オーナーを使い、権限取り消し後に受信側とリゾルバーへの直接照会が拒否されることを確認しました。実際の IdP では未検証です。Studio フロントからリゾルバーを経由する経路は [Studio #232]、2 人での EC2 実機試験は [#19] で追跡しています。 |
+| コンテナの exec 転送（[#17]）。管理者リレーは制限付き SSH の代わりに、固定引数の `podman exec` または `docker exec` で設定済みコンテナに転送できます。フレーム化した標準入力を使い、シェルや PTY は使いません。 | 送信側で名前付き受信先を厳密に照合するには Core v0.20.0 以上が必要です。ホストには別途 Podman または Docker が必要です。 | [Services 単体のホスト試験][Services-only hosted trial]では Core v0.20.0 で名前付き受信先の照合を、模擬ランタイムで固定引数の呼び出しを確認しました。rootless モードを含む実際の Podman と Docker は未検証です。 |
 
-表の検証記録はベースとなる機能と試験のもので、リリース候補での再実行結果では
-ありません。この準備作業では動作テストを実行していません。実機確認は [#19] で
-追跡しており、スクリプトの合格では代替できません。
+表はベースとなる検証記録です。直前のリリース候補（`079e911`）でも、
+[3 OS のロック済み依存関係でのテスト][candidate CI]と、ホスト上での
+[ディレクトリ・SCIM・模擬ランタイムによる exec の再検証][candidate team trial]が
+合格しました。いずれもスクリプト検証であり、実機での受け入れ確認ではありません。
 
 [#3]: https://github.com/tya5/shellboy-services/issues/3
 [#6]: https://github.com/tya5/shellboy-services/issues/6
@@ -57,3 +58,6 @@ Core の要件は連携機能ごとに異なります。Services を更新して
 [#17]: https://github.com/tya5/shellboy-services/issues/17
 [#19]: https://github.com/tya5/shellboy-services/issues/19
 [Services-only hosted trial]: https://github.com/tya5/shellboy-services/actions/runs/46513694245
+[Studio #232]: https://github.com/tya5/shellboy-studio/issues/232
+[candidate CI]: https://github.com/tya5/shellboy-services/actions/runs/46526827697
+[candidate team trial]: https://github.com/tya5/shellboy-services/actions/runs/46526827781
