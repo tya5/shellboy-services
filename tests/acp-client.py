@@ -191,6 +191,7 @@ if argv[2:4] == ['events', 'wait'] and '--output' not in argv and '--change-curs
         sys.exit(1)
     hold('watch-resumed', True)
     hold('watch-before-answer', True)
+    hold('watch-before-turn-end', True)
 if argv[2:4] == ['history', 'window']:
     hold('display-cut', True)
 if argv[2:4] == ['history', 'read'] and (gates / 'candidate-body').exists():
@@ -706,7 +707,7 @@ os.execv(core, [core, *argv])
         assert answer['text'] == 'Already dispatched.', answer
         allow_question_finish.set()
         form, ask = open_form(49)
-        watch_held, release_terminal_watch = arm('watch-before-answer')
+        watch_held, release_terminal_watch = arm('watch-before-turn-end')
         cli('thread', 'set', '--thread', session, '--title', 'Hold question watch through Turn end')
         assert watch_held.get(timeout=10)
         allow_question_finish.set()
