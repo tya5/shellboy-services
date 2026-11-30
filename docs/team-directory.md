@@ -19,8 +19,13 @@ return `unsupported_platform`.
 
 | Command or state / コマンド・状態 | Owner and behavior / 責任と動作 |
 |---|---|
-| `shellboy-directory serve --config CONFIG` | Owns the DB and a fixed set of admin, member, and directional receiver sockets. Each socket has a pinned peer UID and role. / DB と管理・メンバー・方向別受信用ソケットを所有します。ソケットごとに接続元 UID と用途を固定します。 |
-| `shellboy-directory publish --socket ADMIN --members FILE --policy FILE` | Validates both inputs and commits one revision. The current revision changes only on success. / 両方の入力を検証し、成功時だけ新しいリビジョンを確定します。 |
+| `shellboy-directory serve --config CONFIG` | Owns the DB and a fixed set of admin, member, directional receiver and Studio resolver sockets. Each socket has a pinned peer UID and role. / DB と管理・メンバー・方向別受信・Studio 解決用ソケットを所有します。ソケットごとに接続元 UID と用途を固定します。 |
+| `shellboy-directory publish --socket ADMIN [--members FILE] --policy FILE` | Validates inputs and commits one revision. Import members on first publish. In SCIM mode subsequent publishes may change policy but not overwrite the IdP source. / 入力を検証し、初回はメンバーを取り込みます。SCIM モードでは以後の公開で IdP のメンバー情報を上書きしません。 |
+| SCIM `Users` and `Groups` at `/scim/v2` | The configured IdP bearer owns source identity, group membership and `active`. One revision commits source, effective relations and entitlement history before acknowledging a change. An unchanged retry creates no revision or row. / IdP の Bearer トークンで所属・識別子・`active` を更新します。変更は有効な関係と履歴を含めて一度に確定し、同じ状態への再送は記録しません。 |
+| SCIM `active:false` or `DELETE /Users/ID` | Keeps data but refuses the next fresh ask and Studio lookup. / データを残し、次の新規依頼と Studio の照会を拒否します。 |
+| `shellboy-directory disable MEMBER --socket ADMIN` / `enable MEMBER --socket ADMIN` | Admin emergency deny overrides SCIM `active:true`. Enable removes the deny, not an inactive source flag. / 管理者の拒否を優先します。`enable` は管理者の拒否のみを解除し、IdP の無効状態は変更しません。 |
+| Studio resolver | A fresh exact lookup of an already verified identity returns only its active backend socket and UID, explicit denial, or unavailable. Studio still owns authentication and each request’s admission. / 検証済み識別子の照会で、有効なバックエンドのソケットと UID、拒否、または利用不可を返します。認証と各リクエストの受付は Studio が担当します。 |
+| `shellboy-directory entitlement-export --socket ADMIN` | Emits committed actor, revision and before/after entitlement records as JSONL. / 確定済みの実行者、リビジョンと変更前後を JSONL で出力します。 |
 | `shellboy-team reach --socket MEMBER [--incoming]` | Lists bound peers from the current revision, not from a local view. Outgoing entries include the `bridge-<peer>` recipient. / 現在のリビジョンから経路のある相手を表示し、送信方向では `bridge-<peer>` を示します。 |
 | `shellboy-team receive-ask CONFIG`: no saved operation | The service `check` for this fixed route decides whether new work is allowed. A submission saves one Core operation ID and bounds before sending; an allowed observation reports absent. / 固定経路の `check` で新規依頼の可否を判定します。送信前に操作 ID と上限を保存し、許可済みの照会だけなら未受理を返します。 |
 | Saved operation, exact receipt proves unadmitted | Use current `check` again and send the original body under the same ID if allowed; never remint. / 現在の許可を確認し、許可されれば同じ ID で元の本文を送ります。ID は作り直しません。 |
@@ -60,11 +65,11 @@ it does not cancel accepted work, revoke SSH keys, or close open sessions.
 親ディレクトリ、強制コマンド、経路ごとの鍵と固定ホスト鍵は運用側で管理します。経路の
 削除は次の新規判定から効き、判定済みの処理、SSH 鍵、接続済みのセッションには作用しません。
 
-Not included: SCIM service, OIDC, Studio identity lookup, admin `disable`,
-remote database access, workers or polling, migration from experimental state,
-or account/SSH provisioning. / SCIM サービス、OIDC、Studio の識別子検索、管理用
-`disable`、リモート DB、ワーカー・ポーリング、試作状態の移行、アカウントや SSH の
-設定は対象外です。
+Not included: changes to sign-in, closing open streams, account or SSH-key
+provisioning/removal, remote propagation, static live identity maps, a fallback,
+Windows live mode, or access to owner data. / サインインの変更、既存の接続の切断、
+アカウントや SSH 鍵の管理、リモート伝播、静的なライブ識別子マップ、代替経路、
+Windows のライブ動作、オーナーデータへのアクセスは対象外です。
 
 ## Configure and verify / 設定と確認
 
