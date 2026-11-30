@@ -64,6 +64,20 @@ interrupt for that prompt's exact Turn. The Thread remains available.
 いた場合は、その依頼の Turn に中断を一度だけ送ります。終了だけでは Turn や
 Run を停止せず、Thread は残ります。
 
+## Bridge structure / ブリッジの構造
+
+The shared ACP dispatcher only reads, routes, and writes ACP messages; it never
+awaits Core. Each session owns its state and claims Cancel synchronously before
+handling the next frame. Every Core call (including interrupts, reads, and
+replies) is an effect spawned by its owner, with the result returned to that
+owner. Close drops observation without discarding an already claimed Cancel.
+
+共通の ACP ディスパッチャーはメッセージの読み取り・振り分け・書き出しだけを
+行い、Core の応答を待ちません。各セッションが状態を持ち、次のメッセージを
+処理する前にキャンセルを引き受けます。中断・読み取り・返信などの Core 呼び出し
+は、所有者が別タスクで実行し、結果を受け取ります。終了では監視だけを止め、
+受領済みのキャンセルは取り消しません。
+
 ## Verify / 検証
 
 ```sh

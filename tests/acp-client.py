@@ -44,6 +44,10 @@ class Model(http.server.BaseHTTPRequestHandler):
             emit(dict(type='response.output_text.delta', item_id='fixture-answer', output_index=0,
                       content_index=0, delta='detaching'))
             assert allow_detached.wait(25), 'client did not close its active watch'
+        if latest.get('role') == 'user' and 'ACP slow interrupt fixture' in marker:
+            emit(dict(type='response.output_text.delta', item_id='fixture-answer', output_index=0,
+                      content_index=0, delta='interrupt ready'))
+            assert allow_slow_interrupt.wait(25), 'client never released the interrupt fixture'
         if latest.get('role') == 'user' and 'ACP stop then close fixture' in marker:
             assert allow_stop_close.wait(25), 'client never verified Stop followed by Close'
         emit(dict(type='response.output_item.done', output_index=0, item=item))
@@ -69,6 +73,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127
     allow_answer = threading.Event()
     allow_detached = threading.Event()
     allow_stop_close = threading.Event()
+    allow_slow_interrupt = threading.Event()
     threading.Thread(target=server.serve_forever, daemon=True).start()
     data = root / 'owner'
     config = root / 'config.toml'
@@ -78,6 +83,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127
     owner = subprocess.Popen(base + ['serve', '--config', str(config)], env=env, stdout=subprocess.PIPE)
     acp = None
     release_fd = None
+    interrupt_fd = None
     try:
         assert lines(owner.stdout).get(timeout=15)['event'] == 'ready'
         def cli(*args):
@@ -101,6 +107,11 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127
         admitted = root / 'admitted'
         release = root / 'release'
         interrupts = root / 'interrupts'
+        slow_target = root / 'slow-target'
+        interrupt_seen = root / 'interrupt-seen'
+        interrupt_release = root / 'interrupt-release'
+        os.mkfifo(interrupt_seen)
+        os.mkfifo(interrupt_release)
         os.mkfifo(admitted)
         os.mkfifo(release)
         adapter.write_text(f"""#!{sys.executable}
@@ -118,6 +129,12 @@ if argv[2:4] == ['message', 'send']:
     sys.stdout.buffer.write(result.stdout)
     sys.exit(result.returncode)
 if argv[2:5] == ['turn', 'interrupt', '--turn']:
+    target = pathlib.Path({str(slow_target)!r})
+    if target.exists() and target.read_text() == argv[5]:
+        with open({str(interrupt_seen)!r}, 'w') as ready:
+            json.dump(argv[5], ready)
+        with open({str(interrupt_release)!r}, 'rb') as gate:
+            gate.read(1)
     with open({str(interrupts)!r}, 'a') as log:
         log.write(json.dumps(argv[5]) + '\\n')
 os.execv(core, [core, *argv])
@@ -129,6 +146,12 @@ os.execv(core, [core, *argv])
                 admitted_frames.put(json.load(ready))
         threading.Thread(target=read_admission, daemon=True).start()
         release_fd = os.open(release, os.O_RDWR)
+        interrupts_seen = queue.Queue()
+        def read_interrupt():
+            with interrupt_seen.open() as ready:
+                interrupts_seen.put(json.load(ready))
+        threading.Thread(target=read_interrupt, daemon=True).start()
+        interrupt_fd = os.open(interrupt_release, os.O_RDWR)
         acp = subprocess.Popen([bridge, '--shellboy', str(adapter), '--data-dir', str(data)], env=env,
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         output = lines(acp.stdout)
@@ -294,15 +317,53 @@ os.execv(core, [core, *argv])
                      json.dumps([dict(type='turn_completed', turn_id=stopped)]))
         assert result['status'] == 'satisfied', result
         assert cli('turn', 'get', '--turn', stopped)['state'] == 'stopped'
+        tx('session/resume', attach, 25)
+        assert rx() == dict(jsonrpc='2.0', id=25, result={})
+        prompt(26, 'ACP slow interrupt fixture')
+        while True:
+            frame = rx()
+            if frame.get('method') == 'session/update' and frame['params']['update'].get('content', {}).get('text') == 'interrupt ready':
+                break
+        cut = cli('history', 'window', '--thread', session, '--before', '32', '--after', '0')
+        slow = next(row['provenance']['turn_id'] for row in cut['items']
+                    if 'ACP slow interrupt fixture' in (row['excerpt'] or ''))
+        slow_target.write_text(slow)
+        tx('session/cancel', dict(sessionId=session))
+        assert interrupts_seen.get(timeout=10) == slow
+        # Both responses must arrive while the exact interrupt CLI call is still held.
+        tx('session/close', dict(sessionId=session), 27)
+        tx('session/new', dict(cwd=tmp, mcpServers=[]), 28)
+        settled = set()
+        while settled != {26, 27, 28}:
+            frame = output.get(timeout=10)
+            if frame.get('id') == 26:
+                assert 'error' in frame, frame
+            elif frame.get('id') == 27:
+                assert frame['result'] == {}, frame
+            elif frame.get('id') == 28:
+                assert frame['result']['sessionId'] != session, frame
+            else:
+                assert frame.get('method') == 'session/update', frame
+                continue
+            settled.add(frame['id'])
+        assert cli('turn', 'get', '--turn', slow)['state'] == 'running'
+        os.write(interrupt_fd, b'1')
+        result = cli('wait', '--timeout-ms', '5000', '--conditions-json',
+                     json.dumps([dict(type='turn_completed', turn_id=slow)]))
+        assert result['status'] == 'satisfied', result
+        assert cli('turn', 'get', '--turn', slow)['state'] == 'stopped'
         acp.stdin.close()
         assert acp.wait(timeout=10) == 0
         targets = [json.loads(line) for line in interrupts.read_text().splitlines()]
-        assert targets == [shell['turn_id'], stopped], targets
+        assert targets == [shell['turn_id'], stopped, slow], targets
         print('ACP mock client: 1 passed (project list, bounded load, close, resume, live output, saved History)')
     finally:
         allow_answer.set()
         allow_detached.set()
         allow_stop_close.set()
+        allow_slow_interrupt.set()
+        if interrupt_fd is not None:
+            os.close(interrupt_fd)
         if release_fd is not None:
             os.close(release_fd)
         if acp is not None and acp.poll() is None:
