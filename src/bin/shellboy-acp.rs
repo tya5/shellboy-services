@@ -103,9 +103,45 @@ struct Session {
     prompt: Option<ActivePrompt>,
 }
 
+type Target = watch::Receiver<Option<Result<prompt::Admission>>>;
+
 struct ActivePrompt {
-    cancel: watch::Sender<bool>,
-    _watch: oneshot::Sender<()>,
+    detach: oneshot::Sender<()>,
+    cancel: Option<Cancel>,
+}
+
+struct Cancel {
+    target: Target,
+    error: oneshot::Sender<String>,
+}
+
+async fn target(mut rx: Target) -> Result<prompt::Admission> {
+    rx.wait_for(Option::is_some)
+        .await
+        .map_err(|_| "ACP prompt admission closed")?
+        .as_ref()
+        .expect("target available")
+        .clone()
+}
+
+impl Cancel {
+    async fn interrupt(self, args: &Args, admitted: Result<prompt::Admission>) {
+        if let Ok(admission) = admitted
+            && let Err(error) = args
+                .cli(&["turn", "interrupt", "--turn", &admission.turn], None)
+                .await
+            && !error.ends_with("(invalid_state)")
+        {
+            let _ = self.error.send(error);
+        }
+    }
+}
+
+async fn interrupt_error(rx: oneshot::Receiver<String>) -> String {
+    match rx.await {
+        Ok(error) => error,
+        Err(_) => std::future::pending().await,
+    }
 }
 
 async fn send(out: &Output, msg: Value) -> Result<()> {
@@ -158,9 +194,22 @@ async fn serve(args: Args, out: Output) -> Result<()> {
         }
         if method == "session/cancel" && id.is_none() {
             if let Ok(id) = string(p, "sessionId")
-                && let Some(cancel) = sessions.get(id).and_then(|s| s.prompt.as_ref())
+                && let Some(active) = sessions.get_mut(id).and_then(|s| s.prompt.as_mut())
+                && !active.detach.is_closed()
+                && let Some(cancel) = active.cancel.take()
             {
-                cancel.cancel.send_replace(true);
+                // The session claims Cancel before consuming another ACP frame. Close can
+                // drop observation, not an interrupt waiting for its exact admitted Turn.
+                let admitted = cancel.target.borrow().clone();
+                if let Some(admitted) = admitted {
+                    cancel.interrupt(&args, admitted).await;
+                } else {
+                    let args = args.clone();
+                    prompts.spawn(async move {
+                        let admitted = target(cancel.target.clone()).await;
+                        cancel.interrupt(&args, admitted).await;
+                    });
+                }
             }
             continue;
         }
@@ -218,7 +267,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                     if sessions
                         .get(thread)
                         .and_then(|s| s.prompt.as_ref())
-                        .is_some_and(|p| !p.cancel.is_closed())
+                        .is_some_and(|p| !p.detach.is_closed())
                     {
                         return Err("This session already has an open prompt".into());
                     }
@@ -254,29 +303,49 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                     if session
                         .prompt
                         .as_ref()
-                        .is_some_and(|active| !active.cancel.is_closed())
+                        .is_some_and(|active| !active.detach.is_closed())
                     {
                         return Err("This session already has an open prompt".into());
                     }
                     let text = prompt::text(p)?;
-                    let (cancel, rx) = watch::channel(false);
-                    let (watch, detached) = oneshot::channel();
+                    let (admission, rx) = watch::channel(None);
+                    let (detach, detached) = oneshot::channel();
+                    let (error, interrupt_failed) = oneshot::channel();
                     session.prompt = Some(ActivePrompt {
-                        cancel,
-                        _watch: watch,
+                        detach,
+                        cancel: Some(Cancel {
+                            target: rx.clone(),
+                            error,
+                        }),
                     });
-                    Ok((thread, text, rx, detached))
+                    Ok((thread, text, admission, rx, detached, interrupt_failed))
                 })();
                 match start {
-                    Ok((thread, text, rx, detached)) => {
+                    Ok((thread, text, admission, rx, detached, interrupt_failed)) => {
                         let (label, terminal, _) = client.as_ref().expect("initialized").clone();
+                        let start_args = args.clone();
+                        let start_thread = thread.clone();
+                        prompts.spawn(async move {
+                            let submitted = prompt::submit(&start_args, &start_thread, &label, &text).await;
+                            let admitted = match submitted {
+                                Ok(submitted) => tokio::select! {
+                                    admitted = prompt::admit(&start_args, &start_thread, submitted) => admitted,
+                                    _ = admission.closed() => return,
+                                },
+                                Err(error) => Err(error),
+                            };
+                            let _ = admission.send(Some(admitted));
+                        });
                         let args = args.clone();
                         let out = out.clone();
                         prompts.spawn(async move {
                             let result = tokio::select! {
-                                biased;
                                 _ = detached => Err("ACP session closed".into()),
-                                result = prompt::run(&args, &out, &thread, &label, terminal, text, rx) => result,
+                                error = interrupt_error(interrupt_failed) => Err(error),
+                                result = async {
+                                    let admitted = target(rx).await?;
+                                    prompt::observe(&args, &out, &thread, terminal, admitted).await
+                                } => result,
                             };
                             let _ = send(&out, response(id, result)).await;
                         });
