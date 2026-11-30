@@ -1,0 +1,55 @@
+# Transactional team directory / トランザクション型チームディレクトリ
+
+The directory host is a Linux or macOS machine with a local filesystem. The
+service keeps a private SQLite database. Only the service accesses the database;
+all live callers use narrowly scoped local Unix sockets. A roster or offline
+render is not permission to send an ask. The recipient's forced receiver checks
+the current relationship when it admits new work. If the service is unavailable,
+new work fails closed (`directory_unavailable`); there is no file fallback.
+Windows can use existing sender transports; live directory commands on Windows
+return `unsupported_platform`.
+
+ディレクトリのホストには Linux または macOS とローカルファイルシステムが必要です。
+非公開の SQLite データベースに直接アクセスするのはサービスだけです。稼働中の
+クライアントは用途を限定したローカル Unix ソケットを使います。名簿やオフライン
+生成物は依頼の許可ではありません。受信側は新しい依頼の受理時に現在の関係を確認し、
+サービスが利用できなければ `directory_unavailable` を返します。ファイルへの切り替えは
+ありません。Windows から既存の送信経路は利用できますが、Windows でライブ用コマンドを
+実行すると `unsupported_platform` が返ります。
+
+| Command or state / コマンド・状態 | Owner and behavior / 責任と動作 |
+|---|---|
+| `shellboy-directory serve --config CONFIG` | Owns the DB and a fixed set of admin, member, and directional receiver sockets. Each socket has a pinned peer UID and role. / DB と管理・メンバー・方向別受信用ソケットを所有します。ソケットごとに接続元 UID と用途を固定します。 |
+| `shellboy-directory publish --socket ADMIN --members FILE --policy FILE` | Validates both inputs and commits one revision. The current revision changes only on success. / 両方の入力を検証し、成功時だけ新しいリビジョンを確定します。 |
+| `shellboy-team reach --socket MEMBER [--incoming]` | Lists bound peers from the current revision, not from a local view. Outgoing entries include the `bridge-<peer>` recipient. / 現在のリビジョンから経路のある相手を表示し、送信方向では `bridge-<peer>` を示します。 |
+| `shellboy-team receive-ask CONFIG`: no saved operation | The service `check` for this fixed route decides whether new work is allowed. A submission saves one Core operation ID and bounds before sending; an allowed observation reports absent. / 固定経路の `check` で新規依頼の可否を判定します。送信前に操作 ID と上限を保存し、許可済みの照会だけなら未受理を返します。 |
+| Saved operation, exact receipt proves unadmitted | Use current `check` again and send the original body under the same ID if allowed; never remint. / 現在の許可を確認し、許可されれば同じ ID で元の本文を送ります。ID は作り直しません。 |
+| Core accepted, local confirmation missing | Recover with the exact Core receipt under the saved ID. Commit confirmation and one metadata-only activity row together before returning the reply or pending state. / 同じ ID の Core 受理記録から復旧し、確認と本文を含まない活動行を一緒に確定してから回答または保留を返します。 |
+| Receipt unknown or expired | Return pending and keep the saved ID. Do not send another ask under a new ID. / 保留を返して保存済み ID を維持し、新しい ID では再送しません。 |
+| Confirmed admission | Read the exact saved Core message and use the admission's saved answer bound. Later policy edits affect only new work. / 保存済み Core メッセージと受理時の回答上限を使います。後のポリシー変更は新規依頼にだけ適用します。 |
+| `shellboy-directory activity-export --socket ADMIN` | Emits committed metadata rows as JSONL, with no request or answer text. / 確定済みのメタデータを JSONL で出力し、依頼・回答本文は出力しません。 |
+| `shellboy-directory render --members FILE --policy FILE --output DIR` | Offline inspection only; no live reads, writes, or gate configuration. / オフライン確認専用で、稼働中の状態や許可判定には使いません。 |
+
+The pinned receiver config and its restricted-SSH binding determine the route;
+the Unix listener selects that binding and validates the connecting process UID
+using Linux `SO_PEERCRED` or macOS `getpeereid`. A request cannot supply a
+`from`, `to`, or UID to select another role. The UID authenticates the local
+process as the configured account, not a person, model, or Thread. Each member
+owner keeps its own Core and credentials. Operators manage accounts, protected
+socket parents, forced commands, per-route keys and pinned host keys outside this
+service. Do not point a sender at the directory socket over SSH. Removing an
+edge denies the next new check, not an already-authorized in-flight submission;
+it does not cancel accepted work, revoke SSH keys, or close open sessions.
+
+固定の受信設定と制限付き SSH 経路で方向を決め、サービスは接続先のソケットと OS が
+返す接続元 UID を照合します。依頼から送信元・宛先・UID を申告して権限を選ぶことは
+できません。UID はローカルの実行アカウントを識別するもので、人・モデル・Thread の
+認証ではありません。Core と資格情報はメンバー間で共有しません。アカウント、ソケットの
+親ディレクトリ、強制コマンド、経路ごとの鍵と固定ホスト鍵は運用側で管理します。経路の
+削除は次の新規判定から効き、判定済みの処理、SSH 鍵、接続済みのセッションには作用しません。
+
+Not included: SCIM service, OIDC, Studio identity lookup, admin `disable`,
+remote database access, workers or polling, migration from experimental state,
+or account/SSH provisioning. / SCIM サービス、OIDC、Studio の識別子検索、管理用
+`disable`、リモート DB、ワーカー・ポーリング、試作状態の移行、アカウントや SSH の
+設定は対象外です。
