@@ -98,6 +98,13 @@ impl Config {
     }
 }
 
+const MCP_PROTOCOL_VERSIONS: &[&str] = &[
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+];
+
 struct Session {
     child: Child,
     input: BufWriter<ChildStdin>,
@@ -166,8 +173,32 @@ impl Session {
     }
 
     fn initialize(&mut self) -> io::Result<()> {
-        self.send(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"shellboy-mcp","version":env!("CARGO_PKG_VERSION")}}}))?;
-        self.receive_id(1)?;
+        let client_version = MCP_PROTOCOL_VERSIONS[0];
+        let initialize = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": client_version,
+                "capabilities": {},
+                "clientInfo": {
+                    "name": "shellboy-mcp",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }
+        });
+        self.send(&initialize)?;
+        let response = self.receive_id(1)?;
+        let server_version = response
+            .get("protocolVersion")
+            .and_then(Value::as_str)
+            .ok_or_else(|| io::Error::other("MCP initialize response omitted protocolVersion"))?;
+        if !MCP_PROTOCOL_VERSIONS.contains(&server_version) {
+            return Err(io::Error::other(format!(
+                "MCP server selected unsupported protocol version: {server_version}"
+            )));
+        }
+        eprintln!("Negotiated MCP protocol: {server_version}");
         self.send(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
     }
 
