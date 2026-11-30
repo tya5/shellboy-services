@@ -1,6 +1,9 @@
 use super::{INPUT_LIMIT, directory_wire::Result};
 use serde::{Deserialize, Serialize};
-use std::{collections::{BTreeMap, BTreeSet}, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
 pub fn slug(s: &str) -> bool {
     (1..=48).contains(&s.len())
@@ -89,7 +92,10 @@ struct Tuple {
 
 #[derive(Deserialize, Serialize, Clone)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Backend { pub socket: PathBuf, pub uid: u32 }
+pub(super) struct Backend {
+    pub socket: PathBuf,
+    pub uid: u32,
+}
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -109,18 +115,43 @@ pub(super) enum Identity {
 }
 #[derive(Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Principal { pub identity: String }
+pub(super) struct Principal {
+    pub identity: String,
+}
 #[derive(Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Oidc { pub issuer: String, pub subject: String }
+pub(super) struct Oidc {
+    pub issuer: String,
+    pub subject: String,
+}
 
 impl Assignment {
     pub fn identity(&self) -> Option<Identity> {
-        match (&self.principal,&self.issuer,&self.subject) {
-            (Some(identity),None,None) if !identity.is_empty() && clean_text(identity,256) => Some(Identity::Principal(Principal {identity:identity.clone()})),
-            (None,Some(issuer),Some(subject)) if clean_text(issuer,1024) && !subject.is_empty() && clean_text(subject,256)
-                && url::Url::parse(issuer).is_ok_and(|url| url.scheme()=="https" && url.host().is_some() && url.username().is_empty() && url.password().is_none() && url.query().is_none() && url.fragment().is_none()) => Some(Identity::Oidc(Oidc {issuer:issuer.clone(),subject:subject.clone()})),
-            _=>None,
+        match (&self.principal, &self.issuer, &self.subject) {
+            (Some(identity), None, None) if !identity.is_empty() && clean_text(identity, 256) => {
+                Some(Identity::Principal(Principal {
+                    identity: identity.clone(),
+                }))
+            }
+            (None, Some(issuer), Some(subject))
+                if clean_text(issuer, 1024)
+                    && !subject.is_empty()
+                    && clean_text(subject, 256)
+                    && url::Url::parse(issuer).is_ok_and(|url| {
+                        url.scheme() == "https"
+                            && url.host().is_some()
+                            && url.username().is_empty()
+                            && url.password().is_none()
+                            && url.query().is_none()
+                            && url.fragment().is_none()
+                    }) =>
+            {
+                Some(Identity::Oidc(Oidc {
+                    issuer: issuer.clone(),
+                    subject: subject.clone(),
+                }))
+            }
+            _ => None,
         }
     }
 }
@@ -272,18 +303,34 @@ pub(super) fn validate(members: &str, policy: &str) -> Result<Directory> {
     let mut identities = BTreeSet::new();
     let mut member_backends = BTreeMap::new();
     let mut socket_owners = BTreeMap::new();
-    if policy.studio_owners.len() > 256 { return Err("invalid_directory_input"); }
+    if policy.studio_owners.len() > 256 {
+        return Err("invalid_directory_input");
+    }
     for assignment in &policy.studio_owners {
-        let backend=&assignment.backend;
-        let member=assignment.member.as_str();
-        if !slug(member) || !backend.socket.is_absolute()
-            || backend.socket.components().collect::<PathBuf>().as_os_str() != backend.socket.as_os_str()
-            || backend.socket.components().any(|c| matches!(c,std::path::Component::ParentDir))
-            || !backend.socket.to_str().is_some_and(|s| s != "/" && clean_text(s,103))
+        let backend = &assignment.backend;
+        let member = assignment.member.as_str();
+        if !slug(member)
+            || !backend.socket.is_absolute()
+            || backend.socket.components().collect::<PathBuf>().as_os_str()
+                != backend.socket.as_os_str()
+            || backend
+                .socket
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            || !backend
+                .socket
+                .to_str()
+                .is_some_and(|s| s != "/" && clean_text(s, 103))
             || !identities.insert(assignment.identity().ok_or("invalid_directory_input")?)
-            || member_backends.insert(member,(&backend.socket,backend.uid)).is_some_and(|old| old!=(&backend.socket,backend.uid))
-            || socket_owners.insert(&backend.socket,member).is_some_and(|old| old!=member)
-        { return Err("invalid_directory_input"); }
+            || member_backends
+                .insert(member, (&backend.socket, backend.uid))
+                .is_some_and(|old| old != (&backend.socket, backend.uid))
+            || socket_owners
+                .insert(&backend.socket, member)
+                .is_some_and(|old| old != member)
+        {
+            return Err("invalid_directory_input");
+        }
     }
     Ok(Directory {
         team: policy.team,

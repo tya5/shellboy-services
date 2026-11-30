@@ -139,3 +139,65 @@ is gone before removing stale socket files for restart. Do not remove the DB.
 独立経路は従来どおりで、代替経路にはなりません。ソケットを削除する前にサービスを停止し、
 異常終了後は古いプロセスがいないことを確認してから再起動用にソケットを削除します。
 DB は削除しません。
+
+## SCIM and Studio resolver / SCIM と Studio の照会
+
+Enable SCIM in `serve`'s JSON config, for example with
+`"scim":{"listen":"127.0.0.1:8383","token_env":"DIRECTORY_SCIM_TOKEN","actor":"idp-test"}`.
+Select exactly one of `token_env` or an absolute, protected `token_file`. Use
+loopback behind an administrator-owned HTTPS proxy; never expose the listener
+or log the bearer. Publish the initial member/group source and policy before
+sending SCIM requests. In SCIM mode, omit `--members` for later policy updates.
+Without SCIM, the administrator continues to publish members and policy locally.
+The administrator owns route and owner-socket assignments; creating a SCIM User
+alone does not provision an owner, SSH key, account, or route.
+
+`serve` の JSON で `scim` を設定し、`token_env` またはアクセスを保護した絶対パスの
+`token_file` の片方だけを指定します。ループバックで待ち受け、管理者が管理する HTTPS
+プロキシを利用してください。初回はメンバー・グループとポリシーを公開し、以後 SCIM
+でメンバー情報を更新する場合はポリシー公開で `--members` を省きます。SCIM を使わない
+場合は従来どおりローカルファイルを公開します。User の作成では OS アカウント、SSH 鍵、
+受信経路やオーナーは作成されません。
+
+The subset follows [RFC 7643](https://www.rfc-editor.org/rfc/rfc7643) and
+[RFC 7644](https://www.rfc-editor.org/rfc/rfc7644) for User/Group schema
+identifiers, resource responses, lists, and supported PATCH forms. It uses
+stable lowercase `userName` slugs and flat groups of user IDs. Reads, creates,
+PUT and PATCH are supported; User DELETE deactivates without deleting. Duplicate
+POST returns a uniqueness conflict, not a second entitlement entry; retrying an
+unchanged PATCH/PUT or deactivation does not write an entitlement row. No Group
+DELETE, nested groups, bulk, arbitrary filters, password attributes, or full
+schema discovery. Entra and Okta can send unsupported attributes, discovery
+requests, group removals or filter forms; those profiles have not been tested
+against a live provider. Use a local scripted client to verify the subset.
+
+RFC 7643/7644 の一部に対応します。`userName` は固定の小文字名で、グループはユーザー
+ID のみを含みます。取得・作成・PUT・PATCH が利用でき、User DELETE は削除せず無効化します。
+同じ POST は重複を返し、変更のない再送は権限履歴を増やしません。グループ削除、入れ子、
+一括処理、任意のフィルター、パスワード、完全なスキーマ検出は対象外です。Entra・Okta の
+実環境や、未対応の属性・フィルターを使うクライアントは未検証です。
+
+For Studio, add a dedicated `{"kind":"resolver"}` socket role with the front
+process's UID. Publish exact backend assignments in policy:
+
+```toml
+[[studio_owners]]
+member = 'alice'
+principal = 'verified-alice'
+backend = { socket = '/run/studio-alice/backend.sock', uid = 1202 }
+```
+
+Alternatively set `issuer` and `subject` instead of `principal`. The already
+verified identity must match exactly. The assignment is effective only while the
+corresponding source member exists and is active with no admin deny. The
+[Studio resolver contract](https://github.com/tya5/shellboy-studio/issues/232#issuecomment-7280492323)
+uses one bounded JSON request and reply per Unix connection. Studio owns
+sign-in and backend routing, and rechecks every new owner-bound request. The
+Services fixture exercises the live resolver protocol, not the Studio front.
+Combined Studio evidence belongs to #15 and Studio #232 after integration.
+
+Studio 用には接続を許可するフロントの UID と `resolver` 用ソケットを指定します。
+ポリシーで `principal`、または `issuer` と `subject` をバックエンドに割り当てます。
+識別子は完全一致とし、現在有効で管理者に拒否されていないメンバーだけを許可します。
+Studio は認証と転送を担当し、新しいリクエストごとに確認します。Services のテストは
+ソケットを直接検証するもので、Studio と組み合わせた検証は別途行います。

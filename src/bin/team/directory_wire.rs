@@ -28,8 +28,13 @@ pub(super) enum Request {
         operation: String,
         message: String,
     },
-    SetDeny { member: String, deny: bool },
-    Entitlements { after: i64 },
+    SetDeny {
+        member: String,
+        deny: bool,
+    },
+    Entitlements {
+        after: i64,
+    },
     Activity {
         after: i64,
     },
@@ -90,7 +95,6 @@ pub(super) async fn call<T: serde::de::DeserializeOwned>(
             "rejected-inactive" => "rejected-inactive",
             "source_owned_by_scim" => "source_owned_by_scim",
             "unknown_member" => "unknown_member",
-            "member_inactive" => "member_inactive",
             "too-large" => "too-large",
             _ => UNAVAILABLE,
         }),

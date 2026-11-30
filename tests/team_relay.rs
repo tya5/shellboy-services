@@ -712,3 +712,314 @@ exec "$core" "$@"
     assert!(!blocked.status.success());
     assert!(String::from_utf8_lossy(&blocked.stderr).contains("directory_unavailable"));
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires explicit SHELLBOY_TEST_CORE path to Core v0.19.0"]
+async fn scim_and_admin_changes_gate_receiver_and_resolver_on_next_request() {
+    use std::{
+        io::{Read, Write},
+        net::Shutdown,
+        os::unix::{fs::PermissionsExt, net::UnixStream},
+    };
+    const DIRECTORY: &str = env!("CARGO_BIN_EXE_shellboy-directory");
+    struct Service(Child);
+    impl Drop for Service {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let temp = tempfile::Builder::new()
+        .prefix("sbs-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let root = temp.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    let core = PathBuf::from(env::var_os("SHELLBOY_TEST_CORE").unwrap());
+    let path = env::join_paths(
+        std::iter::once(core.parent().unwrap().to_path_buf())
+            .chain(env::split_paths(&env::var_os("PATH").unwrap_or_default())),
+    )
+    .unwrap();
+    let port = start_model(&core, &root.join("release")).await;
+    let b = Owner::new(&core, &path, root.join("b"), port);
+    let thread = b.thread();
+    let uid = unsafe { libc::geteuid() };
+    let admin = root.join("admin");
+    let member = root.join("member");
+    let receive = root.join("receive");
+    let receive_d = root.join("receive-d");
+    let resolver = root.join("resolver");
+    let wrong = root.join("wrong");
+    let config = root.join("config.json");
+    const TOKEN: &str = "local-scripted-scim-fixture-bearer-0001";
+    fs::write(&config,json!({"database":root.join("private.db"),"scim":{"listen":"127.0.0.1:0","token_env":"TEST_SCIM_BEARER","actor":"fixture-idp"},"sockets":[
+        {"path":admin,"uid":uid,"role":{"kind":"admin"}},
+        {"path":member,"uid":uid,"role":{"kind":"member","member":"c"}},
+        {"path":receive,"uid":uid,"role":{"kind":"receiver","from":"c","to":"b"}},
+        {"path":receive_d,"uid":uid,"role":{"kind":"receiver","from":"d","to":"b"}},
+        {"path":resolver,"uid":uid,"role":{"kind":"resolver"}},
+        {"path":wrong,"uid":uid^1,"role":{"kind":"resolver"}}
+    ]}).to_string()).unwrap();
+    let mut service = Service(
+        Command::new(DIRECTORY)
+            .args(["serve", "--config"])
+            .arg(&config)
+            .env("TEST_SCIM_BEARER", TOKEN)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    fn line<R: Read + Send + 'static>(reader: R) -> String {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            BufReader::new(reader).read_line(&mut line).unwrap();
+            let _ = tx.send(line);
+        });
+        rx.recv_timeout(Duration::from_secs(8)).unwrap()
+    }
+    let listening = line(service.0.stderr.take().unwrap());
+    let endpoint = listening.trim().strip_prefix("SCIM listening on ").unwrap();
+    assert_eq!(
+        line(service.0.stdout.take().unwrap()).trim(),
+        "directory_ready"
+    );
+    let members = root.join("members.json");
+    let policy = root.join("policy.toml");
+    fs::write(&members,json!({"schema":1,"users":[{"id":"b","userName":"b","displayName":"B","active":true},{"id":"d","userName":"d","displayName":"D","active":true}],"groups":[{"id":"crew","displayName":"Crew","members":[]}]}).to_string()).unwrap();
+    let backend_c = root.join("owner-c");
+    let backend_d = root.join("owner-d");
+    fs::write(&policy,format!("schema=1\nteam='fixture'\n[[studio_owners]]\nmember='c'\nprincipal='test-c'\nbackend={{socket='{}',uid={uid}}}\n[[studio_owners]]\nmember='d'\nissuer='https://idp.example.test'\nsubject='test-d'\nbackend={{socket='{}',uid={uid}}}\n[[tuples]]\nfrom='group:crew'\nto='member:b'\nrelation='ask'\n[relations.ask]\ntransport='restricted-ssh'\nrequest_bytes=128\nanswer_bytes=128\n",backend_c.display(),backend_d.display())).unwrap();
+    let admin = admin.to_str().unwrap();
+    let cmd = |args: &[&str]| Command::new(DIRECTORY).args(args).output().unwrap();
+    let publish = || {
+        cmd(&[
+            "publish",
+            "--socket",
+            admin,
+            "--members",
+            members.to_str().unwrap(),
+            "--policy",
+            policy.to_str().unwrap(),
+        ])
+    };
+    check(publish());
+    let overwrite = publish();
+    assert!(!overwrite.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&overwrite.stderr).trim(),
+        "source_owned_by_scim"
+    );
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let scim = |method, resource: &str, body: Value| {
+        client
+            .request(method, format!("http://{endpoint}/scim/v2/{resource}"))
+            .bearer_auth(TOKEN)
+            .json(&body)
+            .send()
+    };
+    let entity = |path: &PathBuf| json!({"backend":{"socket":path,"uid":uid}});
+    let denied = json!({"denied":true});
+    let request_c = json!({"identity":"test-c"});
+    let request_d = json!({"issuer":"https://idp.example.test","subject":"test-d"});
+    let resolve = |path: &Path, request: &Value| -> Option<Value> {
+        let mut socket = UnixStream::connect(path).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        socket
+            .write_all(&serde_json::to_vec(request).unwrap())
+            .ok()?;
+        socket.shutdown(Shutdown::Write).ok()?;
+        let mut frame = Vec::new();
+        socket.read_to_end(&mut frame).ok()?;
+        if frame.is_empty() {
+            return None;
+        }
+        Some(serde_json::from_slice(&frame).unwrap())
+    };
+    assert_eq!(resolve(&wrong, &request_c), None);
+    assert_eq!(
+        resolve(&resolver, &json!({"identity":"test-c","extra":true})),
+        None
+    );
+    assert_eq!(resolve(&resolver, &request_c), Some(denied.clone()));
+    let create = scim(
+        reqwest::Method::POST,
+        "Users",
+        json!({"schemas":["urn:ietf:params:scim:schemas:core:2.0:User"],"userName":"c"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(create.status(), 201);
+    let created: Value = create.json().await.unwrap();
+    let id = string(&created["id"]);
+    let patch = |path, value| json!({"schemas":["urn:ietf:params:scim:api:messages:2.0:PatchOp"],"Operations":[{"op":"add","path":path,"value":value}]});
+    let add = patch("members", json!([{"value":id}]));
+    let request = |method, resource, body| scim(method, resource, body);
+    assert_eq!(
+        request(reqwest::Method::PATCH, "Groups/crew", add.clone())
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let export = || {
+        let out = cmd(&["entitlement-export", "--socket", admin]);
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let before = export();
+    assert_eq!(
+        scim(reqwest::Method::PATCH, "Groups/crew", add)
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(export(), before);
+    let rows = || {
+        export()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert!(rows().iter().any(|row| row["actor"] == "fixture-idp"
+        && row["before"]["members"] == json!([])
+        && row["after"]["members"] == json!([{"value":id}])));
+    assert_eq!(resolve(&resolver, &request_c), Some(entity(&backend_c)));
+    assert_eq!(resolve(&resolver, &request_d), Some(entity(&backend_d)));
+    let reach = || {
+        let out = Command::new(TEAM)
+            .args(["reach", "--socket"])
+            .arg(&member)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    assert_eq!(reach()["edges"][0]["peer"], "fixture/b");
+    let receiver=b.config("receive-scim.json",json!({"thread":thread,"route":"fixture/c","directory_socket":receive,"submission_lock_dir":root,"request_bytes":128,"answer_bytes":128}));
+    let receiver_d = b.config("receive-d.json",json!({"thread":thread,"route":"fixture/d","directory_socket":receive_d,"submission_lock_dir":root,"request_bytes":128,"answer_bytes":128}));
+    let exchange = |config: &str, frame: Value| {
+        let mut child = b
+            .command(TEAM)
+            .args(["receive-ask", config])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&serde_json::to_vec(&frame).unwrap())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let deliver = |id| {
+        exchange(
+            &receiver,
+            json!({"kind":"ask","ask":id,"text":"remote_fixture_scim"}),
+        )
+    };
+    let observe_d = || {
+        exchange(
+            &receiver_d,
+            json!({"kind":"observe","ask":"c228793d-abd7-421a-bc47-33768b7b5b92"}),
+        )
+    };
+    let key = "5432aff1-1c9f-423d-adad-a2587753149b";
+    let admitted = deliver(key);
+    assert_eq!(admitted["state"], "pending", "{admitted}");
+    let owed = until(|| {
+        b.cli(&["message", "list", "--awaiting", "--owed-by-thread", &thread])["items"]
+            .as_array()?
+            .first()
+            .map(|r| string(&r["message_id"]))
+    });
+    let deactivate = patch("active", json!(false));
+    assert_eq!(
+        scim(reqwest::Method::PATCH, &format!("Users/{id}"), deactivate)
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(reach()["edges"], json!([]));
+    assert_eq!(
+        deliver("db53efcc-a933-4137-ad9c-05637f9ccfb0")["blocked"],
+        "rejected-inactive"
+    );
+    assert_eq!(resolve(&resolver, &request_c), Some(denied.clone()));
+    assert_eq!(b.message(&owed)["message_id"], owed);
+    assert_eq!(
+        scim(reqwest::Method::GET, &format!("Users/{id}"), Value::Null)
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()["active"],
+        false
+    );
+    assert_eq!(resolve(&resolver, &request_d), Some(entity(&backend_d)));
+    assert_eq!(
+        scim(
+            reqwest::Method::PATCH,
+            "Groups/crew",
+            patch("members", json!([{"value":"d"}]))
+        )
+        .await
+        .unwrap()
+        .status(),
+        200
+    );
+    assert_eq!(observe_d()["state"], "absent");
+    check(cmd(&["disable", "d", "--socket", admin]));
+    assert_eq!(observe_d()["blocked"], "rejected-inactive");
+    assert_eq!(resolve(&resolver, &request_d), Some(denied.clone()));
+    assert_eq!(
+        scim(
+            reqwest::Method::PATCH,
+            "Users/d",
+            patch("active", json!(false))
+        )
+        .await
+        .unwrap()
+        .status(),
+        200
+    );
+    assert_eq!(
+        scim(
+            reqwest::Method::PATCH,
+            "Users/d",
+            patch("active", json!(true))
+        )
+        .await
+        .unwrap()
+        .status(),
+        200
+    );
+    assert_eq!(resolve(&resolver, &request_d), Some(denied));
+    assert_eq!(observe_d()["blocked"], "rejected-inactive");
+    check(cmd(&["enable", "d", "--socket", admin]));
+    assert_eq!(observe_d()["state"], "absent");
+    assert_eq!(resolve(&resolver, &request_d), Some(entity(&backend_d)));
+    assert!(rows().iter().any(|row| row["actor"] == "admin"
+        && row["action"] == "disable"
+        && row["before"]["effective_active"] == true
+        && row["after"]["effective_active"] == false));
+    fs::write(root.join("release"), "").unwrap();
+    service.0.kill().unwrap();
+    service.0.wait().unwrap();
+    assert!(UnixStream::connect(&resolver).is_err());
+}

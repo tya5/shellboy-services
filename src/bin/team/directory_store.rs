@@ -1,3 +1,7 @@
+#[path = "directory_entitlements.rs"]
+mod entitlements;
+#[path = "directory_scim.rs"]
+mod scim;
 use super::{
     directory_policy::{self, Directory, slug},
     directory_wire::{Admission, Check, Request, Response, Result, Submission, WIRE_LIMIT},
@@ -30,6 +34,7 @@ const FORBIDDEN: &str = "directory_forbidden";
 struct Config {
     database: PathBuf,
     sockets: Vec<Endpoint>,
+    scim: Option<scim::Config>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -42,12 +47,15 @@ struct Endpoint {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Role {
     Admin,
+    Resolver,
     Member { member: String },
     Receiver { from: String, to: String },
 }
 
 struct Store {
     db: Connection,
+    admin_actor: String,
+    scim_enabled: bool,
     bindings: BTreeSet<(String, String)>,
 }
 
@@ -56,7 +64,7 @@ fn sql<T>(r: rusqlite::Result<T>) -> Result<T> {
 }
 
 impl Store {
-    fn open(path: &Path, bindings: BTreeSet<(String, String)>) -> Result<Self> {
+    fn open(path: &Path, bindings: BTreeSet<(String, String)>, scim_enabled: bool) -> Result<Self> {
         let parent = fs::symlink_metadata(path.parent().ok_or(INVALID)?).map_err(|_| INVALID)?;
         if !path.is_absolute()
             || !parent.is_dir()
@@ -87,11 +95,17 @@ impl Store {
         sql(db.busy_timeout(Duration::ZERO))?;
         sql(db.execute_batch("PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=DELETE; PRAGMA synchronous=EXTRA; PRAGMA fullfsync=ON;
             BEGIN IMMEDIATE;
-            CREATE TABLE IF NOT EXISTS directory (singleton INTEGER PRIMARY KEY CHECK(singleton=1), revision INTEGER NOT NULL, snapshot TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS directory (singleton INTEGER PRIMARY KEY CHECK(singleton=1), revision INTEGER NOT NULL, snapshot TEXT NOT NULL, inputs TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS entitlement (revision INTEGER PRIMARY KEY, record TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS admission (src TEXT NOT NULL, dst TEXT NOT NULL, request TEXT NOT NULL, operation TEXT NOT NULL, bytes INTEGER NOT NULL, answer INTEGER NOT NULL, message TEXT, PRIMARY KEY(src,dst,request));
             CREATE TABLE IF NOT EXISTS activity (seq INTEGER PRIMARY KEY, time INTEGER NOT NULL, request TEXT NOT NULL, src TEXT NOT NULL, dst TEXT NOT NULL, bytes INTEGER NOT NULL, outcome TEXT NOT NULL);
             COMMIT;"))?;
-        Ok(Self { db, bindings })
+        Ok(Self {
+            db,
+            bindings,
+            scim_enabled,
+            admin_actor: "admin".into(),
+        })
     }
 
     fn directory(&self) -> Result<(i64, Directory)> {
@@ -107,27 +121,19 @@ impl Store {
         ))
     }
 
-    fn publish(&mut self, directory: Directory) -> Result<Value> {
-        let snapshot = serde_json::to_string(&directory).map_err(|_| INVALID)?;
-        let previous: Option<(i64, String)> = sql(self
-            .db
-            .query_row("SELECT revision,snapshot FROM directory", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .optional())?;
-        let revision = match previous {
-            Some((rev, previous)) => {
-                let previous: Directory =
-                    serde_json::from_str(&previous).map_err(|_| UNAVAILABLE)?;
-                if previous.team != directory.team {
-                    return Err(INVALID);
-                }
-                rev.checked_add(1).ok_or(UNAVAILABLE)?
-            }
-            None => 1,
-        };
-        sql(self.db.execute("INSERT INTO directory VALUES(1,?1,?2) ON CONFLICT(singleton) DO UPDATE SET revision=excluded.revision,snapshot=excluded.snapshot", params![revision,snapshot]))?;
-        Ok(json!({"revision":revision}))
+    fn resolve(&self, identity: directory_policy::Identity) -> Result<Value> {
+        let (_, directory) = self.directory()?;
+        let result = directory.studio_owners.iter().find(|assignment| {
+            assignment.identity().as_ref() == Some(&identity)
+                && directory
+                    .members
+                    .get(&assignment.member)
+                    .is_some_and(|member| member.active)
+        });
+        Ok(match result {
+            Some(assignment) => json!({"backend":assignment.backend}),
+            None => json!({"denied":true}),
+        })
     }
 
     fn reach(&self, member: &str, incoming: bool) -> Result<Value> {
@@ -291,9 +297,9 @@ impl Store {
     fn dispatch(&mut self, role: &Role, req: Request) -> Result<Value> {
         let encode = |r: Check| serde_json::to_value(r).map_err(|_| UNAVAILABLE);
         match (role, req) {
-            (Role::Admin, Request::Publish { members, policy }) => {
-                self.publish(directory_policy::validate(&members, &policy)?)
-            }
+            (Role::Admin, Request::Publish { members, policy }) => self.publish(members, policy),
+            (Role::Admin, Request::SetDeny { member, deny }) => self.set_deny(&member, deny),
+            (Role::Admin, Request::Entitlements { after }) => self.entitlements(after),
             (Role::Admin, Request::Activity { after }) => self.activity(after),
             (Role::Member { member }, Request::Reach { incoming }) => self.reach(member, incoming),
             (Role::Receiver { from, to }, Request::Lookup { key }) => {
@@ -372,6 +378,7 @@ pub(super) async fn serve(path: &Path) -> Result<()> {
         match &endpoint.role {
             Role::Admin if !admin => admin = true,
             Role::Member { member } if slug(member) => (),
+            Role::Resolver => (),
             Role::Receiver { from, to }
                 if from != to
                     && slug(from)
@@ -383,7 +390,11 @@ pub(super) async fn serve(path: &Path) -> Result<()> {
     if !admin {
         return Err(INVALID);
     }
-    let store = Arc::new(Mutex::new(Store::open(&config.database, bindings)?));
+    let store = Arc::new(Mutex::new(Store::open(
+        &config.database,
+        bindings,
+        config.scim.is_some(),
+    )?));
     let limit = Arc::new(Semaphore::new(16));
     let mut listeners = Vec::new();
     for endpoint in config.sockets {
@@ -403,8 +414,12 @@ pub(super) async fn serve(path: &Path) -> Result<()> {
         )
         .map_err(|_| UNAVAILABLE)?;
     }
-    println!("directory_ready");
     let mut tasks = JoinSet::new();
+    if let Some(scim) = config.scim {
+        let (listener, state) = scim.bind(store.clone()).await?;
+        tasks.spawn(scim::serve(listener, state));
+    }
+    println!("directory_ready");
     for (listener, endpoint) in listeners {
         let store = store.clone();
         let limit = limit.clone();
@@ -440,6 +455,34 @@ async fn session(
     store: Arc<Mutex<Store>>,
 ) -> Result<()> {
     let authorized = stream.peer_cred().is_ok_and(|peer| peer.uid() == uid);
+    if matches!(role, Role::Resolver) {
+        if !authorized {
+            return Err(FORBIDDEN);
+        }
+        let mut bytes = Vec::new();
+        timeout(
+            Duration::from_secs(4),
+            (&mut stream).take(4097).read_to_end(&mut bytes),
+        )
+        .await
+        .map_err(|_| UNAVAILABLE)?
+        .map_err(|_| UNAVAILABLE)?;
+        if bytes.len() > 4096 {
+            return Err(INVALID);
+        }
+        let identity = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
+        let reply = tokio::task::spawn_blocking(move || {
+            store.lock().map_err(|_| UNAVAILABLE)?.resolve(identity)
+        })
+        .await
+        .map_err(|_| UNAVAILABLE)??;
+        let frame = serde_json::to_vec(&reply).map_err(|_| UNAVAILABLE)?;
+        if frame.len() > 4096 {
+            return Err(UNAVAILABLE);
+        }
+        stream.write_all(&frame).await.map_err(|_| UNAVAILABLE)?;
+        return Ok(());
+    }
     let mut bytes = Vec::new();
     timeout(
         Duration::from_secs(4),
