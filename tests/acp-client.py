@@ -6,12 +6,14 @@ import os
 import pathlib
 import queue
 import shlex
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 
-core, bridge = map(lambda p: str(pathlib.Path(p).resolve()), sys.argv[1:])
+core, bridge = map(lambda p: str(pathlib.Path(p).resolve()), sys.argv[1:3])
+editor = str(pathlib.Path(sys.argv[3]).resolve()) if len(sys.argv) > 3 else None
 
 
 class Model(http.server.BaseHTTPRequestHandler):
@@ -23,7 +25,11 @@ class Model(http.server.BaseHTTPRequestHandler):
         latest = next((item for item in reversed(request['input'])
                        if item.get('role') == 'user' or item.get('type') == 'function_call_output'), {})
         marker = json.dumps(latest)
-        if latest.get('role') == 'user' and 'ACP run shell fixture' in marker:
+        if latest.get('role') == 'user' and 'ACP editor ping fixture' in marker:
+            command = f'{shlex.quote(editor)} ping'
+            item = dict(type='function_call', name='shell', call_id='fixture-editor-ping',
+                        arguments=json.dumps(dict(command=command)))
+        elif latest.get('role') == 'user' and 'ACP run shell fixture' in marker:
             command = f'printf acp-terminal-marker; cat {shlex.quote(str(gate))}'
             item = dict(type='function_call', name='shell', call_id='fixture-shell',
                         arguments=json.dumps(dict(command=command)))
@@ -782,6 +788,60 @@ os.execv(core, [core, *argv])
         allow_question_finish.set()
         finish(52, 'end_turn')
 
+        if editor:
+            def ping(thread):
+                reply = subprocess.run([editor, 'ping'], env=dict(env, SHELLBOY_THREAD_ID=thread),
+                                       capture_output=True, timeout=5)
+                return reply.returncode, json.loads(reply.stdout)
+            def check_no_editor(thread):
+                code, reply = ping(thread)
+                assert code != 0 and reply['error']['code'] == 'no_editor', (code, reply)
+            check_no_editor(session)  # Previous step closed this session.
+            # Simulate an abandoned pathname without leaving a running listener.
+            endpoint = pathlib.Path(f'/tmp/shellboy-editor-{os.geteuid()}') / session
+            assert not endpoint.exists()
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as abandoned:
+                abandoned.bind(str(endpoint))
+            tx('session/resume', attach, 33)
+            assert rx() == dict(jsonrpc='2.0', id=33, result={})
+            second = subprocess.Popen([bridge, '--shellboy', str(adapter), '--data-dir', str(data)],
+                                      env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            try:
+                duplicate_output = lines(second.stdout)
+                def duplicate_request(method, params, id):
+                    frame = dict(jsonrpc='2.0', id=id, method=method, params=params)
+                    second.stdin.write((json.dumps(frame) + '\n').encode())
+                    second.stdin.flush()
+                    reply = duplicate_output.get(timeout=10)
+                    assert reply['id'] == id and 'result' in reply, reply
+                duplicate_request('initialize', dict(protocolVersion=1, clientCapabilities={
+                    'session': {'notices': {}}}), 1)
+                duplicate_request('session/resume', attach, 2)
+                notice = duplicate_output.get(timeout=10)['params']
+                assert notice['sessionId'] == session and notice['update']['sessionUpdate'] == 'notice'
+                duplicate_request('session/close', dict(sessionId=session), 3)
+                second.stdin.close()
+                assert second.wait(timeout=10) == 0
+            finally:
+                if second.poll() is None:
+                    second.kill()
+                    second.wait(timeout=10)
+            prompt(34, 'ACP editor ping fixture')
+            pong = ''
+            while True:
+                frame = rx()
+                if frame.get('id') == 34:
+                    assert frame['result']['stopReason'] == 'end_turn', frame
+                    break
+                assert frame['params']['sessionId'] == session, frame
+                chunk = frame['params']['update'].get('_meta', {}).get('terminal_output')
+                if chunk:
+                    pong += chunk['data']
+            assert json.loads(pong) == {'ok': True}, pong
+            tx('session/close', dict(sessionId=session), 35)
+            assert rx() == dict(jsonrpc='2.0', id=35, result={})
+            check_no_editor(session)
+            print('Editor channel: 1 passed (real Thread shell ping, stale recovery, duplicate refusal, and no_editor)')
         acp.stdin.close()
         assert acp.wait(timeout=10) == 0
         targets = [json.loads(line) for line in interrupts.read_text().splitlines()]
