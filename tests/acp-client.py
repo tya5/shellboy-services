@@ -185,6 +185,18 @@ def hold(name, value):
 def log(op, data):
     with open({str(witnessed)!r}, 'a') as stream:
         stream.write(json.dumps([op, data]) + '\\n')
+if argv[2:4] == ['events', 'wait'] and '--output' in argv and '--change-cursor' in argv:
+    hold('watch-resumed', True)
+    hold('watch-before-answer', True)
+if argv[2:4] == ['history', 'window']:
+    hold('display-cut', True)
+if argv[2:4] == ['history', 'read'] and (gates / 'candidate-body').exists():
+    result = subprocess.run([core, *argv], stdout=subprocess.PIPE)
+    body = json.loads(result.stdout)
+    if body.get('result', {{}}).get('text') == 'Which option should I use for case 48?':
+        hold('candidate-body', argv[5])
+    sys.stdout.buffer.write(result.stdout)
+    sys.exit(result.returncode)
 if argv[2:4] == ['status', '--limit']:
     hold('validation', True)
 if argv[2:4] == ['message', 'cancel']:
@@ -198,8 +210,10 @@ if argv[2] == '--operation-id' and argv[4:6] == ['message', 'reply']:
     hold('reply-receipt', json.loads(result.stdout))
     sys.stdout.buffer.write(result.stdout)
     sys.exit(result.returncode)
-if argv[2:4] == ['message', 'list'] and (gates / 'one-per-page').exists():
-    argv += ['--limit', '1']
+if argv[2:4] == ['message', 'list']:
+    hold('candidate-rescan', True)
+    if (gates / 'one-per-page').exists():
+        argv += ['--limit', '1']
 if argv[2:4] == ['message', 'send']:
     text = sys.stdin.buffer.read()
     # Select Core's public deferred-delivery mode only to reach the queued branches.
@@ -543,8 +557,13 @@ os.execv(core, [core, *argv])
         finish(40, 'end_turn')
 
         form, ask = open_form(41)
+        cut_held, release_cut = arm('display-cut')
+        # A saved change starts a display read that remains held across settlement.
+        cli('thread', 'set', '--thread', session, '--title', 'Display wake-up')
+        assert cut_held.get(timeout=10)
         cli('message', 'reply', '--message', ask['message_id'], '--text', 'Answered elsewhere.')
         dismissal(form)
+        os.write(release_cut, b'1')
         assert cli('turn', 'get', '--turn', ask['sender']['turn_id'])['state'] in {'running', 'waiting'}
         answer_form(form, 'Stale answer')
         allow_question_finish.set()
@@ -638,6 +657,28 @@ os.execv(core, [core, *argv])
         finish(45, 'end_turn')
         (gate_dir / 'one-per-page').unlink()
 
+        # Park the successful body read, settle the ask, then let the watch
+        # consume that change before returning the now-stale body to the actor.
+        allow_question_finish.clear()
+        body_held, release_body = arm('candidate-body')
+        prompt(48, 'ACP question fixture 48')
+        stale_ask = body_held.get(timeout=10)
+        before_answer, release_watch = arm('watch-before-answer')
+        cli('thread', 'set', '--thread', session, '--title', 'Watch wake-up')
+        assert before_answer.get(timeout=10)
+        watch_resumed, release_next_watch = arm('watch-resumed')
+        cli('message', 'reply', '--message', stale_ask, '--text', 'Settled while reading.')
+        os.write(release_watch, b'1')
+        assert watch_resumed.get(timeout=10)
+        # A fresh discovery list cannot start until the held body returns.
+        rescanned, release_rescan = arm('candidate-rescan')
+        os.write(release_body, b'1')
+        assert rescanned.get(timeout=10)
+        os.write(release_rescan, b'1')
+        os.write(release_next_watch, b'1')
+        allow_question_finish.set()
+        finish(48, 'end_turn')
+
         form, ask = open_form(46)
         validation_turn = ask['sender']['turn_id']
         validating, release_validation = arm('validation')
@@ -672,7 +713,7 @@ os.execv(core, [core, *argv])
             (withdrawn, 'cancelled'), (raced, 'already_admitted')], withdrawals
         answers = [value for op, value in writes if op == 'answer']
         assert answers == [settled['message_id'], saved['message_id']], answers
-        print('ACP mock client: 1 passed (project list, bounded load, close, resume, live output, saved History, forms, blocked dismissal, queued withdrawal, admission-wins, later page, validation Cancel, dispatched Cancel)')
+        print('ACP mock client: 1 passed (project list, bounded load, close, resume, live output, saved History, forms, held-display dismissal, stale discovery, blocked dismissal, queued withdrawal, admission-wins, later page, validation Cancel, dispatched Cancel)')
     finally:
         resume_output.set()
         allow_answer.set()
