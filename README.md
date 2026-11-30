@@ -25,6 +25,7 @@ Recipes are instructions, not installers or a registry. They do not grant permis
 
 - Terminal agent (see the bundled guide in `shellboy docs`): join a Shellboy team from an existing interactive Claude Code, Codex, or agy terminal.
 - [Team administration](recipes/team-admin/SKILL.md): set up separate owners, push-only health reports, and approved owner-to-owner routes.
+- [Obsidian](recipes/obsidian/SKILL.md): use the official desktop CLI for vault actions and expose approved Markdown folders to Shellboy Docs.
 
 See [the recipe format](docs/recipe-format.md) before adding a recipe.
 
