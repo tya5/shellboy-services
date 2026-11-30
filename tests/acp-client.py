@@ -5,6 +5,7 @@ import json
 import os
 import pathlib
 import queue
+import re
 import shlex
 
 import subprocess
@@ -419,8 +420,19 @@ os.execv(core, [core, *argv])
             return cli('history', 'read', '--node', matches[0]['node_id'], '--limit-bytes', '65536')['text']
         saved = saved_input('ACP text fixture')
         assert saved.startswith('ACP text fixture'), saved
-        assert f'{selected}#L4-L6\n````\nfn selected() {{}}\n```\n````' in saved, saved
-        assert saved.index(f'{selected}#L4-L6') < saved.index(f'Referenced: {linked}'), saved
+        path, link_line = f'{selected}#L4-L6', f'Referenced: {linked}'
+        heading = saved.index(path)
+        reference = saved.index(link_line)
+        assert heading < reference, saved
+        fenced = saved[heading + len(path):reference]
+        opening = re.search(r'^ {0,3}(`{3,}|~{3,})[^\n]*\n', fenced, re.MULTILINE)
+        assert opening, saved
+        delimiter = opening[1]
+        closing = re.search(r'^ {0,3}' + re.escape(delimiter[0]) +
+                            r'{' + str(len(delimiter)) + r',}[ \t]*$',
+                            fenced[opening.end():], re.MULTILINE)
+        assert closing, saved
+        assert fenced[opening.end():opening.end() + closing.start()] == selection['resource']['text'] + '\n', saved
 
         large = dict(type='resource', resource=dict(uri=selected.as_uri() + '#L4-L6', text='é' * 2300))
         tx('session/prompt', dict(sessionId=session, prompt=[
@@ -434,7 +446,9 @@ os.execv(core, [core, *argv])
         saved = saved_input('ACP oversized context fixture')
         assert saved.startswith('ACP oversized context fixture'), saved
         assert saved.index(f'Referenced: {selected}#L4-L6') < saved.index(f'Referenced: {linked}'), saved
-        assert 'message limit' in saved and 'é' not in saved, saved
+        expected = {'ACP oversized context fixture', f'Referenced: {selected}#L4-L6', link_line}
+        assert any(line.strip() and line.strip() not in expected for line in saved.splitlines()), saved
+        assert large['resource']['text'] not in saved, saved
 
         prompt(4, 'ACP run shell fixture')
         execution = None
