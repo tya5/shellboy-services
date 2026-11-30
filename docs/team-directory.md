@@ -148,12 +148,15 @@ tested.
 `team_relay` の 2 件が成功しました。実際の SSH、稼働中のオーナー、実モデル、
 Studio のログインは検証していません。
 
-A confirmed fresh Core admission is logged before reply lookup. Replaying or
-reconciling a saved handoff does not log a second admission. If the admission
-response or activity write is lost, the log is not proof that Core did not
-admit the ask; those operations are not atomic.
+Current directory checks apply to new work. An already-confirmed Core
+admission can finish under its saved answer bound even after the edge changes.
+A fresh response or recovered receipt records the same accepted activity before
+reply lookup; recovering the mapping again does not add a second accepted row.
+Core admission and the activity write are not atomic. If Core no longer has a
+usable receipt and the mapping is missing, the receiver refuses to guess.
 
-Core が新しい依頼を受理したと確認できた時点で、回答を取得する前に記録します。
-保存済みの引き渡しを照会・復旧しても、受理は再記録しません。受理の応答や
-活動ログへの書き込みが失われた場合、ログに記録がなくても未受理とは限りません。
-Core の受理とログへの書き込みは不可分ではありません。
+現在のディレクトリは新しい依頼に適用します。Core がすでに受理した依頼は、経路が
+変わっても受理時の回答上限で処理します。新しい受理応答でも受理記録からの復旧でも、
+回答の取得前に活動を記録します。再度復旧しても受理の記録は重複しません。Core の
+受理と書き込みは不可分ではありません。対応関係がなく、Core の受理記録も取得
+できない場合は、推測せず拒否します。

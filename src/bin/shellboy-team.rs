@@ -1,11 +1,11 @@
 //! One invocation of a locally configured team route.
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use shellboy_cgi::team_directory::{Receiver, View};
 use std::{
     env,
     fs::{self, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -284,52 +284,38 @@ async fn receive_ask(c: &Config, m: Value) -> Result<Value> {
         Some("observe") if fields(&m, &["kind", "ask"]) => false,
         _ => return Err("invalid bridge request"),
     };
-    let request_bytes = Config::bound(c.request_bytes)?;
-    let answer_bytes = Config::bound(c.answer_bytes)?;
     let text = submitting
         .then(|| m["text"].as_str().ok_or("invalid bridge request"))
         .transpose()?;
-    let Some(route) = &c.directory else {
-        return exchange_ask(c, key, text, request_bytes, answer_bytes, None).await;
-    };
-    let bytes = text.map_or(0, str::len);
-    match route.authorize() {
-        Err(reason) => {
-            let outcome = match reason {
-                "rejected-no-edge" | "rejected-inactive" => reason,
-                _ => "failed",
-            };
-            append_activity(
-                &mut open_activity(&route.activity)?,
-                route,
-                key,
-                bytes,
-                outcome,
-            )?;
-            Err(reason)
-        }
-        Ok(bounds) if bytes > request_bytes.min(bounds.request_bytes) => {
-            append_activity(
-                &mut open_activity(&route.activity)?,
-                route,
-                key,
-                bytes,
-                "too-large",
-            )?;
-            Err("request exceeds the route byte bound")
-        }
-        Ok(bounds) => {
-            exchange_ask(
-                c,
-                key,
-                text,
-                request_bytes.min(bounds.request_bytes),
-                answer_bytes.min(bounds.answer_bytes),
-                Some(route),
-            )
-            .await
+    exchange_ask(c, key, text).await
+}
+
+fn new_admission(c: &Config, key: &str, bytes: usize) -> Result<usize> {
+    let mut request_bytes = Config::bound(c.request_bytes)?;
+    let mut answer_bytes = Config::bound(c.answer_bytes)?;
+    if let Some(route) = &c.directory {
+        match route.authorize() {
+            Ok(bounds) => {
+                request_bytes = request_bytes.min(bounds.request_bytes);
+                answer_bytes = answer_bytes.min(bounds.answer_bytes);
+            }
+            Err(reason) => {
+                let outcome = match reason {
+                    "rejected-no-edge" | "rejected-inactive" => reason,
+                    _ => "failed",
+                };
+                append_activity(route, key, bytes, outcome)?;
+                return Err(reason);
+            }
         }
     }
+    if bytes > request_bytes {
+        if let Some(route) = &c.directory {
+            append_activity(route, key, bytes, "too-large")?;
+        }
+        return Err("request exceeds the route byte bound");
+    }
+    Ok(answer_bytes)
 }
 
 fn open_activity(path: &Path) -> Result<fs::File> {
@@ -337,7 +323,7 @@ fn open_activity(path: &Path) -> Result<fs::File> {
         return Err("activity path must be absolute");
     }
     let mut options = OpenOptions::new();
-    options.create(true);
+    options.create(true).read(true);
     // Windows append-only handles cannot take the whole-file lock.
     #[cfg(windows)]
     options.write(true).truncate(false);
@@ -365,43 +351,71 @@ fn open_activity(path: &Path) -> Result<fs::File> {
     Ok(file)
 }
 
-fn append_activity(
-    file: &mut fs::File,
-    route: &Receiver,
-    request_id: &str,
-    bytes: usize,
-    outcome: &str,
-) -> Result<()> {
-    let time = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+fn append_activity(route: &Receiver, request_id: &str, bytes: usize, outcome: &str) -> Result<()> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let time = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .map_err(|_| "activity clock unavailable")?
         .as_millis() as u64;
-    let data = json!({"time": time, "request_id": request_id,
-        "from": format!("{}/{}", route.team, route.from), "to": format!("{}/{}", route.team, route.to),
-        "relation": "ask", "bytes": bytes, "outcome": outcome});
-    let mut row = encode(&data)?;
-    row.push(b'\n');
-    file.lock()
-        .and_then(|()| {
-            #[cfg(windows)]
-            {
-                use std::io::{Seek, SeekFrom};
-                file.seek(SeekFrom::End(0))?;
-            }
-            file.write_all(&row)
-        })
-        .and_then(|()| file.sync_data())
-        .map_err(|_| "cannot append activity record")
+    let from = format!("{}/{}", route.team, route.from);
+    let to = format!("{}/{}", route.team, route.to);
+    let mut file = open_activity(&route.activity)?;
+    file.lock().map_err(|_| "cannot lock activity log")?;
+    let mut reader = BufReader::new(&mut file);
+    let mut line = Vec::new();
+    let mut accepted = false;
+    loop {
+        let offset = reader
+            .stream_position()
+            .map_err(|_| "cannot locate activity record")?;
+        line.clear();
+        if reader
+            .by_ref()
+            .take(FRAME as u64 + 1)
+            .read_until(b'\n', &mut line)
+            .map_err(|_| "cannot read activity record")?
+            == 0
+        {
+            break;
+        }
+        if line.len() > FRAME {
+            return Err("activity record exceeds the frame bound");
+        }
+        if !line.ends_with(b"\n") {
+            // No incomplete tail is a published activity record.
+            file.set_len(offset)
+                .map_err(|_| "cannot truncate incomplete activity tail")?;
+            break;
+        }
+        if outcome == "accepted" {
+            let row = decode(&line)?;
+            accepted |= row["outcome"] == "accepted"
+                && row["request_id"] == request_id
+                && row["from"] == from
+                && row["to"] == to
+                && row["relation"] == "ask";
+        }
+    }
+    if !accepted {
+        let data = json!({"time": time, "request_id": request_id, "from": from, "to": to,
+            "relation": "ask", "bytes": bytes, "outcome": outcome});
+        let mut row = encode(&data)?;
+        row.push(b'\n');
+        file.seek(SeekFrom::End(0))
+            .and_then(|_| file.write_all(&row))
+            .map_err(|_| "cannot append activity record")?;
+    }
+    file.sync_data().map_err(|_| "cannot sync activity record")
 }
 
-async fn exchange_ask(
-    c: &Config,
-    key: &str,
-    submission: Option<&str>,
-    request_bytes: usize,
+#[derive(Deserialize, Serialize)]
+struct Intent {
+    operation: String,
+    bytes: usize,
     answer_bytes: usize,
-    route: Option<&Receiver>,
-) -> Result<Value> {
+}
+
+async fn exchange_ask(c: &Config, key: &str, submission: Option<&str>) -> Result<Value> {
     let state = c
         .state_dir
         .as_ref()
@@ -415,47 +429,66 @@ async fn exchange_ask(
         .map_err(|_| "cannot open handoff lock")?;
     lock.try_lock()
         .map_err(|_| "handoff state is busy or unavailable")?;
-    let intent = state.join(format!("{key}.op"));
+    let intent_path = state.join(format!("{key}.op"));
     let mapped = state.join(format!("{key}.message"));
-    let op = match fs::read_to_string(&intent) {
-        Ok(op) => op,
-        Err(e) if e.kind() == io::ErrorKind::NotFound && submission.is_none() => {
-            if mapped
-                .try_exists()
-                .map_err(|_| "cannot inspect handoff mapping")?
-            {
-                return Err("handoff intent is missing");
-            }
-            return Ok(json!({"state":"absent"}));
+    let existing = match fs::read_to_string(&mapped) {
+        Ok(id) if exact(Some(&id)).is_some() => Some(id),
+        Ok(_) => return Err("incomplete handoff mapping; reconcile the original receipt"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => return Err("cannot read handoff mapping"),
+    };
+    let (intent, fresh) = match fs::read_to_string(&intent_path) {
+        Ok(raw) => {
+            let intent = if c.directory.is_none() && !raw.starts_with('{') {
+                // Standalone routes previously stored only the operation ID.
+                Intent {
+                    operation: raw,
+                    bytes: 0,
+                    answer_bytes: Config::bound(c.answer_bytes)?,
+                }
+            } else {
+                serde_json::from_str(&raw).map_err(|_| "invalid saved handoff intent")?
+            };
+            (intent, None)
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            if mapped
-                .try_exists()
-                .map_err(|_| "cannot inspect handoff mapping")?
-            {
+            if existing.is_some() {
                 return Err("handoff intent is missing");
             }
-            let text = submission
-                .filter(|s| s.len() <= request_bytes)
-                .ok_or("request exceeds the route byte bound")?;
-            let mut audit = route
-                .map(|route| open_activity(&route.activity))
-                .transpose()?;
-            // A read supplies a fresh same-instance operation ID. No mutation occurs before recording it.
+            let bytes = submission.map_or(0, str::len);
+            let answer_bytes = new_admission(c, key, bytes)?;
+            let Some(text) = submission else {
+                return Ok(json!({"state":"absent"}));
+            };
+            let thread = c.thread()?;
+            let label = c.route()?;
+            // Check the sink before starting new work; the saved intent still
+            // lets recovery account for an admission if it fails after this.
+            if let Some(route) = &c.directory {
+                open_activity(&route.activity)?;
+            }
             let observed = cli(c, &["status", "--limit", "1"], "", None).await?;
             let op = observed["operation_id"]
                 .as_str()
                 .ok_or("owner operation ID unavailable")?;
-            save_new(&intent, op)?;
+            let intent = Intent {
+                operation: op.into(),
+                bytes,
+                answer_bytes,
+            };
+            save_new(
+                &intent_path,
+                &serde_json::to_string(&intent).map_err(|_| "cannot encode handoff intent")?,
+            )?;
             let accepted = cli(
                 c,
                 &[
                     "message",
                     "ask",
                     "--thread",
-                    c.thread()?,
+                    thread,
                     "--sender-label",
-                    c.route()?,
+                    label,
                     "--text-stdin",
                 ],
                 text,
@@ -464,31 +497,37 @@ async fn exchange_ask(
             .await?;
             let id =
                 exact(accepted["result"]["message_id"].as_str()).ok_or("missing admission ID")?;
-            // Record the fresh confirmed admission, not the message/reply lookup.
-            // An existing intent is reconciled below without another delivery row.
-            if let (Some(route), Some(audit)) = (route, &mut audit) {
-                append_activity(audit, route, key, text.len(), "accepted")?;
-            }
-            save_new(&mapped, id)?;
-            op.into()
+            (intent, Some(id.to_owned()))
         }
         Err(_) => return Err("cannot read handoff intent"),
     };
-    let id = match fs::read_to_string(&mapped) {
-        Ok(id) if exact(Some(&id)).is_some() => id,
-        Ok(_) => return Err("incomplete handoff mapping; reconcile the original receipt"),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let receipt = cli(c, &["operation", "get", "--operation", &op], "", None).await?;
+    let answer_bytes = Config::bound(Some(intent.answer_bytes))?;
+    let id = if let Some(id) = existing {
+        id
+    } else {
+        let id = if let Some(id) = fresh {
+            id
+        } else {
+            let receipt = cli(
+                c,
+                &["operation", "get", "--operation", &intent.operation],
+                "",
+                None,
+            )
+            .await?;
             let receipt = &receipt["result"];
-            let id = exact(receipt["outcome"]["result"]["message_id"].as_str())
+            exact(receipt["outcome"]["result"]["message_id"].as_str())
                 .filter(|_| {
                     receipt["result_uncertain"] != true && receipt["result_expired"] != true
                 })
-                .ok_or("remote admission is unresolved; reconcile the original receipt")?;
-            save_new(&mapped, id)?;
-            id.into()
+                .ok_or("remote admission is unresolved; reconcile the original receipt")?
+                .to_owned()
+        };
+        if let Some(route) = &c.directory {
+            append_activity(route, key, intent.bytes, "accepted")?;
         }
-        Err(_) => return Err("cannot read handoff mapping"),
+        save_new(&mapped, &id)?;
+        id
     };
     let detail = cli(c, &["message", "get", "--message", &id], "", None).await?;
     let reply = &detail["result"]["reply"];

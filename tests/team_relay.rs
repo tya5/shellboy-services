@@ -465,51 +465,7 @@ async fn health_and_exact_reply_across_two_disposable_owners() {
     assert!(String::from_utf8_lossy(&blocked.stderr).contains("byte bound"));
     assert_eq!(a.message(&key)["reply"]["state"], "pending");
 
-    // Re-submit the same admitted ask while its reply is still over the bound.
-    // A lookup error is visible to the caller but cannot add a delivery row.
-    let activity_path = root.join("b/activity.jsonl");
-    let before_replay = fs::read(&activity_path).unwrap();
-    let mut replay = b
-        .command(TEAM)
-        .arg("receive-ask")
-        .arg(&receiver)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    replay
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(
-            json!({"kind":"ask", "ask":key, "text":"remote_fixture_two"})
-                .to_string()
-                .as_bytes(),
-        )
-        .unwrap();
-    let replay = replay.wait_with_output().unwrap();
-    assert!(replay.status.success());
-    assert_eq!(
-        serde_json::from_slice::<Value>(&replay.stdout).unwrap()["blocked"],
-        "saved message exceeds the route byte bound"
-    );
-    assert_eq!(fs::read(&activity_path).unwrap(), before_replay);
-    assert_eq!(b.message(&bid)["reply"]["state"], "replied");
-
-    let denied_key = "00000000-0000-0000-0000-000000000003";
-    let pending =
-        || b.cli(&["message", "list", "--awaiting", "--owed-by-thread", &bt])["items"].clone();
-    let before = pending();
-    for (stage, edge, active, expected) in [
-        ("no-edge", false, true, "rejected-no-edge"),
-        ("inactive", true, false, "rejected-inactive"),
-    ] {
-        let updated = render_directory(&root, stage, [(&a, &at), (&b, &bt)], edge, active);
-        fs::copy(updated.join("b/view.json"), &b_view).unwrap();
-        // The sender still has the previous view and fixed route.
-        let output = a.relay("bridge", &sender);
-        assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
+    let receive = |request: Value| {
         let mut child = b
             .command(TEAM)
             .arg("receive-ask")
@@ -522,16 +478,73 @@ async fn health_and_exact_reply_across_two_disposable_owners() {
             .stdin
             .take()
             .unwrap()
-            .write_all(
-                json!({"kind":"ask","ask":denied_key,"text":"refused body"})
-                    .to_string()
-                    .as_bytes(),
-            )
+            .write_all(request.to_string().as_bytes())
             .unwrap();
-        let refused = child.wait_with_output().unwrap();
-        assert!(refused.status.success());
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let activity_path = root.join("b/activity.jsonl");
+    let record = state.join(format!("{key}.message"));
+    let before_replay = fs::read_to_string(&activity_path).unwrap();
+    // Simulate a lost activity append and mapping after confirmed admission.
+    // The receipt must win even after the route is revoked.
+    fs::remove_file(&record).unwrap();
+    let retained = before_replay
+        .split_inclusive('\n')
+        .filter(|line| {
+            let row: Value = serde_json::from_str(line).unwrap();
+            !(row["request_id"] == key && row["outcome"] == "accepted")
+        })
+        .collect::<String>();
+    assert_ne!(retained, before_replay);
+    fs::write(&activity_path, retained).unwrap();
+    let revoked = render_directory(
+        &root,
+        "recovery-no-edge",
+        [(&a, &at), (&b, &bt)],
+        false,
+        true,
+    );
+    fs::copy(revoked.join("b/view.json"), &b_view).unwrap();
+    let observe = || json!({"kind":"observe", "ask":key});
+    assert!(receive(observe())["blocked"].is_string());
+    assert_eq!(fs::read_to_string(&record).unwrap(), bid);
+    let recovered = fs::read_to_string(&activity_path).unwrap();
+    assert!(
+        recovered
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .any(|row| row["request_id"] == key && row["outcome"] == "accepted")
+    );
+    // Simulate a lost mapping alone: a saved activity row must not duplicate.
+    fs::remove_file(&record).unwrap();
+    assert!(receive(observe())["blocked"].is_string());
+    assert_eq!(fs::read_to_string(&record).unwrap(), bid);
+    assert!(
+        receive(json!({"kind":"ask", "ask":key, "text":"ignored replay body"}))["blocked"]
+            .is_string()
+    );
+    assert_eq!(fs::read_to_string(&activity_path).unwrap(), recovered);
+    assert_eq!(b.message(&bid)["reply"]["state"], "replied");
+
+    let denied_key = "00000000-0000-0000-0000-000000000003";
+    let pending =
+        || b.cli(&["message", "list", "--awaiting", "--owed-by-thread", &bt])["items"].clone();
+    let before = pending();
+    for (stage, edge, active, expected) in [
+        ("no-edge", false, true, "rejected-no-edge"),
+        ("inactive", true, false, "rejected-inactive"),
+    ] {
+        let updated = render_directory(&root, stage, [(&a, &at), (&b, &bt)], edge, active);
+        fs::copy(updated.join("b/view.json"), &b_view).unwrap();
+        // The fixed receiver refuses new work using the changed view.
         assert_eq!(
-            serde_json::from_slice::<Value>(&refused.stdout).unwrap()["blocked"],
+            receive(json!({"kind":"observe", "ask":denied_key}))["blocked"],
+            expected
+        );
+        assert_eq!(
+            receive(json!({"kind":"ask", "ask":denied_key, "text":"refused body"}))["blocked"],
             expected
         );
         assert_eq!(pending(), before);
@@ -544,14 +557,16 @@ async fn health_and_exact_reply_across_two_disposable_owners() {
         .collect::<Vec<_>>();
     for (request, outcome, bytes) in [
         (key.as_str(), "accepted", "remote_fixture_two".len()),
-        (key.as_str(), "rejected-no-edge", 0),
-        (key.as_str(), "rejected-inactive", 0),
+        (denied_key, "rejected-no-edge", 0),
+        (denied_key, "rejected-inactive", 0),
         (denied_key, "rejected-no-edge", "refused body".len()),
         (denied_key, "rejected-inactive", "refused body".len()),
     ] {
         let row = rows
             .iter()
-            .find(|row| row["request_id"] == request && row["outcome"] == outcome)
+            .find(|row| {
+                row["request_id"] == request && row["outcome"] == outcome && row["bytes"] == bytes
+            })
             .unwrap();
         assert_eq!(row.as_object().unwrap().len(), 7);
         assert!(row["time"].is_u64());
