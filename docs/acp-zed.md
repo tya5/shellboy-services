@@ -159,8 +159,11 @@ When an editor is attached, use `shellboy-editor plan` from the Thread shell
 at the start of planned work and whenever steps change. Send the whole list on
 stdin, including completed steps you still want shown. Each call replaces the
 previous list; send `[]` to clear it. Keep the request within the editor
-channel's 4,096-byte limit, including its JSON envelope. On `no_editor`, continue
-without an editor plan. Do not repeat the same request to find an editor.
+channel's 4,096-byte frame limit, including its JSON envelope. Success means the
+bridge wrote the ACP update, not that the editor displayed it. On `no_editor`
+or `not_published`, continue without this update. `publication_unknown` means
+there was no conclusive reply and the update may still appear. Do not retry it
+automatically.
 
 ```sh
 shellboy-editor plan <<'JSON'
@@ -177,7 +180,10 @@ cannot be edited by the client through this command.
 Thread のシェルで `shellboy-editor plan` を実行してください。表示を続けたい完了済みの
 項目も含めて、一覧全体を標準入力へ渡します。毎回一覧全体を置き換え、`[]` で消去します。
 JSON の外枠も含めて、チャネルの上限である 4,096 バイト以内に収めてください。
-`no_editor` が返った場合は再試行せず、エディターでの計画表示なしで作業を続けてください。
+成功はブリッジが ACP 更新を書き出したことを示し、エディターでの表示までは保証しません。
+`no_editor` または `not_published` の場合は、この更新なしで作業を続けてください。
+`publication_unknown` の場合は結果を確認できず、更新が表示される可能性があります。
+同じ更新を自動で再試行しないでください。
 優先度は `high`、`medium`、`low`、状態は `pending`、`in_progress`、`completed` です。
 計画は Core の履歴に保存されず、このコマンドでクライアントから編集することもできません。
 
