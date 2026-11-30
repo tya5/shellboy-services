@@ -37,6 +37,10 @@ struct Snapshot {
 
 pub const MIN_REPLAY_WINDOW_HOURS: u64 = 25;
 
+pub fn default_replay_window_hours() -> u64 {
+    MIN_REPLAY_WINDOW_HOURS
+}
+
 pub fn now() -> Result<u64> {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -94,27 +98,31 @@ impl Store {
             _lock: lock,
         })
     }
-    /// Expired completed entries cannot become fresh work even if the clock
-    /// moves back or the configured replay window is increased later.
-    pub fn fresh(&self, created: u64, now: u64, hours: u64) -> bool {
-        let cutoff = now.saturating_sub(hours.saturating_mul(3600));
-        created > cutoff.max(self.retired_through) && created <= now.saturating_add(300)
+    pub fn allows_new(&self, created: u64, now: u64, hours: u64) -> bool {
+        if created > now.saturating_add(300) {
+            eprintln!("shellboy-chat: ignoring new mention with future timestamp");
+            return false;
+        }
+        if created <= cutoff(now, hours).max(self.retired_through) {
+            eprintln!("shellboy-chat: ignoring expired mention");
+            return false;
+        }
+        true
     }
 
-    pub fn prune(&mut self, now: u64, hours: u64) -> Result<()> {
-        let cutoff = now.saturating_sub(hours.saturating_mul(3600));
-        let Some(retired) = self
-            .entries
-            .values()
-            .filter(|entry| matches!(entry.phase, Phase::Finished) && entry.created <= cutoff)
-            .map(|entry| entry.created)
-            .max()
-        else {
-            return Ok(());
-        };
+    pub fn admit(&mut self, key: String, entry: Entry, now: u64, hours: u64) -> Result<()> {
         let mut next = self.entries.clone();
-        next.retain(|_, entry| !matches!(entry.phase, Phase::Finished) || entry.created > cutoff);
-        self.save(next, self.retired_through.max(retired))
+        let mut retired_through = self.retired_through;
+        next.retain(|_, saved| {
+            if matches!(saved.phase, Phase::Finished) && saved.created <= cutoff(now, hours) {
+                retired_through = retired_through.max(saved.created);
+                false
+            } else {
+                true
+            }
+        });
+        next.insert(key, entry);
+        self.save(next, retired_through)
     }
 
     pub fn set(&mut self, key: String, entry: Entry) -> Result<()> {
@@ -124,6 +132,9 @@ impl Store {
     }
 
     fn save(&mut self, entries: BTreeMap<String, Entry>, retired_through: u64) -> Result<()> {
+        if entries.len() > MAX_ENTRIES {
+            return Err("Chat state is full; stop and reconcile before accepting more events");
+        }
         let snapshot = Snapshot {
             retired_through,
             entries,
@@ -156,6 +167,10 @@ impl Store {
         Ok(())
     }
 }
+fn cutoff(now: u64, hours: u64) -> u64 {
+    now.saturating_sub(hours.saturating_mul(3600))
+}
+
 fn options() -> OpenOptions {
     let mut opts = OpenOptions::new();
     opts.read(true).write(true);

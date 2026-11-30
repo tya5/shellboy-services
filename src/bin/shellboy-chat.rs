@@ -37,6 +37,7 @@ struct Config {
     app_token_file: PathBuf,
     bot_token_file: PathBuf,
     team: String,
+    #[serde(default = "state::default_replay_window_hours")]
     replay_window_hours: u64,
     channels: BTreeMap<String, String>,
 }
@@ -187,9 +188,6 @@ async fn bridge(
                     }
                 }
                 _ = tick.tick() => {
-                    if let Err(cause) = state::now().and_then(|now| store.prune(now, cfg.replay_window_hours)) {
-                        eprintln!("shellboy-chat: {cause}");
-                    }
                     if let Err(cause) = replies(owner, slack, &mut store).await {
                         eprintln!("shellboy-chat: {cause}");
                     }
@@ -234,16 +232,12 @@ async fn accept_mention(
         let Some(thread) = cfg.channels.get(mention.channel) else {
             return Ok(());
         };
-        if !store.fresh(created, now, cfg.replay_window_hours) {
+        if !store.allows_new(created, now, cfg.replay_window_hours) {
             return Ok(());
-        }
-        store.prune(now, cfg.replay_window_hours)?;
-        if store.entries.len() >= state::MAX_ENTRIES {
-            return Err("Chat state is full; stop and reconcile before accepting more events");
         }
         let status = owner.call(&["status"], None).await?;
         let epoch = field(&status, "operation_epoch")?;
-        store.set(
+        store.admit(
             key.clone(),
             Entry {
                 created,
@@ -253,6 +247,8 @@ async fn accept_mention(
                 parent: mention.parent.into(),
                 phase: Phase::Admitting,
             },
+            now,
+            cfg.replay_window_hours,
         )?;
     }
     let mut entry = store.entries[&key].clone();
