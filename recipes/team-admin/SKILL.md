@@ -116,8 +116,9 @@ of scope; do not substitute a shared owner or mount a Core socket across users.
    In `owner_routes`, replace the string identity with an object containing
    the exact `issuer` and `subject`, not an email or forwarded identity
    header. Exclude callback queries and authentication headers from proxy logs.
-   The hosted trial covers the trusted gateway configuration, not OIDC or
-   a deployed gateway.
+   The hosted trial keeps separate pinned builds for trusted gateway and
+   OIDC modes. The OIDC job uses a loopback HTTPS fixture, not a real identity
+   provider, browser deployment, or live gateway.
 3. Install compatible, pinned `shellboy-team` and Core binaries. For each
    approved route, arrange a dedicated sender key and pin the receiver's SSH
    host key after verifying its fingerprint out of band. Keep keys outside

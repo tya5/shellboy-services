@@ -228,9 +228,9 @@ def verify_studio_socket(path, owner, front, front_group, other_owner):
     assert (refused.returncode, refused.stdout.strip()) == (13, 'permission denied'), refused
 
 
-def start_studio(argv, user, stack):
+def start_studio(argv, user, stack, *, env=None):
     proc = subprocess.Popen(['runuser', '-u', user, '--', *argv], start_new_session=True,
-                            stdin=subprocess.DEVNULL)
+                            stdin=subprocess.DEVNULL, env=env)
 
     def stop():
         if proc.poll() is None:

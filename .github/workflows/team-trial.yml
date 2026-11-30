@@ -5,6 +5,7 @@ on:
     paths:
       - .github/workflows/team-trial.yml
       - tests/team-trial.py
+      - tests/team-oidc-trial.py
       - src/bin/shellboy-team.rs
       - recipes/team-admin/**
 permissions:
@@ -13,8 +14,16 @@ jobs:
   localhost:
     runs-on: ubuntu-22.04
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: trusted-proxy
+            studio: d87691755b0d612d052df3413471e0669d4541fd
+          - mode: oidc
+            studio: f0a0a05acbc08346f649f23693cdfe02dc8ef0c8
     env:
-      STUDIO_SHA: d87691755b0d612d052df3413471e0669d4541fd
+      STUDIO_SHA: ${{ matrix.studio }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -65,4 +74,8 @@ jobs:
           cargo build --locked --bin shellboy-team
           sudo install -m 0755 target/debug/shellboy-team /opt/team-trial/shellboy-team
       - name: Witness Studio routing, socket permissions, and restricted SSH
+        if: matrix.mode == 'trusted-proxy'
         run: sudo python3 tests/team-trial.py
+      - name: Witness OIDC sign-in, routing, and sign-out drain
+        if: matrix.mode == 'oidc'
+        run: sudo python3 tests/team-oidc-trial.py
