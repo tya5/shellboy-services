@@ -29,12 +29,17 @@ impl Owner for FixtureOwner {
             ] => {
                 assert!(id.starts_with("test.0:teams-"));
                 assert_eq!(input, Some("fixture question"));
-                self.asked
+                let first = self
+                    .asked
                     .lock()
                     .await
-                    .insert((*id).into(), "message-1".into());
-                self.started.notify_one();
-                self.receipt.notified().await;
+                    .insert((*id).into(), "message-1".into())
+                    .is_none();
+                if first {
+                    self.started.notify_one();
+                    self.receipt.notified().await;
+                    return Err("Fixture lost first receipt");
+                }
                 json!({"message_id":"message-1"})
             }
             ["wait", "--conditions-json", conditions, "--timeout-ms", _] => {
@@ -123,14 +128,14 @@ async fn signed_mention_replays_and_restart_posts_to_original_teams_thread() {
             channels:BTreeMap::from([("19:room@thread.tacv2".into(),"target".into())]),
         };
         let owner=Arc::new(FixtureOwner::default());
-        let start=|| async {
+        let start=|routes| async {
             let listener=TcpListener::bind(config.listen).await.unwrap();
             let endpoint=format!("http://{}/api/messages",listener.local_addr().unwrap());
             let mut instance=Teams::new(&config,"fixture-only".into()).unwrap();
             instance.keys_url=base.join("keys").unwrap();
             instance.token_url=base.join("token").unwrap();
             let store=Store::open_named(&config.state_dir,"teams-test").unwrap();
-            let (routes,owner)=(config.channels.clone(),owner.clone());
+            let owner=owner.clone();
             let handle=tokio::spawn(async move { bridge(listener,Arc::new(instance),&routes,&*owner,store).await.unwrap(); });
             (endpoint,handle)
         };
@@ -143,7 +148,7 @@ async fn signed_mention_replays_and_restart_posts_to_original_teams_thread() {
         let mention=json!({"type":"message","channelId":"msteams","serviceUrl":config.service_url,"id":"activity-1","timestamp":chrono::DateTime::from_timestamp(now as i64,0).unwrap().to_rfc3339(),"text":"fixture question",
             "conversation":{"conversationType":"channel"},"recipient":{"id":recipient},"entities":[{"type":"mention","mentioned":{"id":recipient}}],
             "channelData":{"tenant":{"id":config.tenant},"channel":{"id":"19:room@thread.tacv2"},"replyChain":{"id":"thread-root"}}});
-        let (endpoint,first)=start().await;
+        let (endpoint,first)=start(config.channels.clone()).await;
         let client=reqwest::Client::new();
         let request=|token:&str,value:&Value| client.post(&endpoint).bearer_auth(token).json(value);
         assert_eq!(request(&wrong_sig,&mention).send().await.unwrap().status(),StatusCode::UNAUTHORIZED);
@@ -163,13 +168,21 @@ async fn signed_mention_replays_and_restart_posts_to_original_teams_thread() {
         }
         assert!(futures_util::poll!(&mut pending).is_pending());
         owner.receipt.notify_one();
-        assert_eq!(pending.await.unwrap().status(),StatusCode::OK);
-        assert_eq!(request(&token,&mention).send().await.unwrap().status(),StatusCode::OK);
-        assert_eq!(owner.asked.lock().await.len(),1);
+        assert_eq!(pending.await.unwrap().status(),StatusCode::SERVICE_UNAVAILABLE);
         first.abort();
         assert!(first.await.unwrap_err().is_cancelled());
+        let updated_routes = BTreeMap::from([("19:other@thread.tacv2".into(), "other-target".into())]);
+        let (endpoint, recovered)=start(updated_routes.clone()).await;
+        let request=|value:&Value| client.post(&endpoint).bearer_auth(&token).json(value);
+        let mut new=mention.clone();
+        new["id"]=json!("new-activity");
+        assert_eq!(request(&new).send().await.unwrap().status(),StatusCode::OK);
+        assert_eq!(request(&mention).send().await.unwrap().status(),StatusCode::OK);
+        assert_eq!(owner.asked.lock().await.len(),1);
+        recovered.abort();
+        assert!(recovered.await.unwrap_err().is_cancelled());
         owner.replied.store(true,Ordering::Release);
-        let (_,second)=start().await;
+        let (_,second)=start(updated_routes).await;
         let (path,message)=posted.recv().await.unwrap();
         assert_eq!(path,"/connector/v3/conversations/19:room@thread.tacv2/replyChains/thread-root");
         assert_eq!(message["text"],"fixture reply");

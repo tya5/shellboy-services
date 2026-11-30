@@ -476,9 +476,6 @@ fn normalize(
         return Ok(None);
     }
     let channel = super::field(&activity["channelData"]["channel"], "id")?;
-    let Some(thread) = routes.get(channel) else {
-        return Ok(None);
-    };
     let id = super::field(activity, "id")?;
     let parent = super::field(&activity["channelData"]["replyChain"], "id")?;
     let text = super::field(activity, "text")?;
@@ -503,7 +500,7 @@ fn normalize(
         channel: channel.into(),
         parent: parent.into(),
         text: text.into(),
-        thread: thread.clone(),
+        current_route: routes.get(channel).cloned(),
     }))
 }
 

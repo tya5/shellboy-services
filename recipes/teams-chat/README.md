@@ -76,7 +76,8 @@ posts are not retired.
 Restart with the same state and
 Connector binding to resume pending replies. A token acquisition failure leaves the reply pending. An ambiguous post needs manual
 reconciliation rather than an automatic repost. Follow the Slack recipe's
-state retention and Core receipt recovery rules. Do not rotate the configured
+state retention and Core receipt recovery rules. Removing a route stops new
+asks, not recovery of a saved admission on that route. Do not rotate the configured
 Connector URL while there is pending work without reconciling the old state.
 
 Reference: [Microsoft HTTPS delivery and Connector authentication](https://learn.microsoft.com/en-us/microsoftteams/platform/agents-in-teams/connect-agent-without-sdk)
