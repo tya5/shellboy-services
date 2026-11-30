@@ -27,11 +27,13 @@ use tokio::{
 const FRAME: usize = 1024 * 1024;
 const IPC: u64 = 61;
 type Result<T> = std::result::Result<T, String>;
+type Publication = std::result::Result<(), &'static str>;
+
 struct Outbound {
     generation: Option<Weak<u64>>,
     offer: Option<Weak<questions::Publication>>,
     message: Value,
-    published: Option<oneshot::Sender<()>>,
+    published: Option<oneshot::Sender<Publication>>,
 }
 
 #[derive(Clone)]
@@ -176,7 +178,7 @@ impl Session {
                             let update = plan::update(identified_plan, entries);
                             match publish(&out, json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session,"update":update}})).await {
                                 Ok(()) => json!({"ok":true}),
-                                Err(_) => json!({"ok":false,"error":{"code":"no_editor"}}),
+                                Err(code) => json!({"ok":false,"error":{"code":code}}),
                             }
                         }
                         _ => json!({"ok":false,"error":{"code":"invalid_request"}}),
@@ -236,15 +238,20 @@ async fn send_frame(
 }
 
 #[cfg(unix)]
-async fn publish(out: &Output, msg: Value) -> Result<()> {
+async fn publish(out: &Output, msg: Value) -> Publication {
     let (published, receipt) = oneshot::channel();
-    queue(out, msg, Some(published)).await?;
-    receipt.await.map_err(|_| "ACP update not published".into())
+    out.tx.send(Outbound { generation: out.generation.clone(), offer: None, message: msg, published: Some(published) })
+        .await
+        .map_err(|_| "not_published")?;
+    receipt.await.unwrap_or(Err("publication_unknown"))
 }
 
 async fn write_output(mut stdout: impl AsyncWrite + Unpin, mut rx: mpsc::Receiver<Outbound>) -> Result<()> {
     while let Some(Outbound { generation, offer, message, published }) = rx.recv().await {
         if generation.is_some_and(|g| g.upgrade().is_none()) {
+            if let Some(published) = published {
+                let _ = published.send(Err("not_published"));
+            }
             continue;
         }
         if offer.is_some_and(|offer| !offer.upgrade().is_some_and(|offer| offer.begin())) {
@@ -255,7 +262,7 @@ async fn write_output(mut stdout: impl AsyncWrite + Unpin, mut rx: mpsc::Receive
         stdout.write_all(&line).await.map_err(|_| "ACP output failed")?;
         stdout.flush().await.map_err(|_| "ACP output failed")?;
         if let Some(published) = published {
-            let _ = published.send(());
+            let _ = published.send(Ok(()));
         }
     }
     Ok(())
@@ -657,7 +664,7 @@ mod tests {
             drop(generation);
             send(&out, response.clone()).await.unwrap();
             let writer = tokio::spawn(write_output(writer, rx));
-            assert!(pending.await.is_err());
+            assert_eq!(pending.await, Err("not_published"));
             writer
         };
         drop(scoped);
