@@ -148,11 +148,57 @@ async fn send(out: &Output, msg: Value) -> Result<()> {
     out.send(msg).await.map_err(|_| "ACP output closed".into())
 }
 
+type Client = (String, bool, bool);
+
+// Core effects that change routing state return here before their ACP reply.
+enum Effect {
+    Initialize(Value, Result<Client>),
+    Open(Value, Result<String>),
+    Attach(Value, String, Result<()>),
+}
+
+async fn initialize(args: &Args, p: &Value) -> Result<Client> {
+    if p["protocolVersion"] != 1 {
+        return Err("Only ACP protocol version 1 is supported".into());
+    }
+    args.cli(&["status", "--limit", "1"], None)
+        .await
+        .map_err(|e| {
+            format!(
+                "{e}. Start the intended owner with shellboy serve --data-dir {:?}",
+                args.data_dir
+            )
+        })?;
+    let name = p["clientInfo"]["name"].as_str().unwrap_or("ACP editor");
+    let label: String = name.chars().filter(|c| !c.is_control()).take(64).collect();
+    Ok((
+        if label.is_empty() {
+            "ACP editor".into()
+        } else {
+            label
+        },
+        p["clientCapabilities"]["_meta"]["terminal_output"] == true,
+        p["clientCapabilities"]["session"]["notices"].is_object(),
+    ))
+}
+
+async fn open(args: &Args, p: &Value) -> Result<String> {
+    let cwd = string(p, "cwd")?;
+    if !std::path::Path::new(cwd).is_absolute() {
+        return Err("Session cwd must be absolute".into());
+    }
+    let result = args.cli(&["thread", "create", "--cwd", cwd], None).await?;
+    Ok(string(&result, "thread_id")?.into())
+}
+
 async fn serve(args: Args, out: Output) -> Result<()> {
     let mut input = BufReader::new(tokio::io::stdin());
     let mut sessions = HashMap::<String, Session>::new();
     let mut prompts = JoinSet::new();
     let mut client = None;
+    let mut initializing = false;
+    let mut effects = JoinSet::new();
+    let mut attaching = HashMap::<String, Option<oneshot::Sender<()>>>::new();
     loop {
         let mut line = Vec::new();
         let read = async {
@@ -166,6 +212,33 @@ async fn serve(args: Args, out: Output) -> Result<()> {
         let n = loop {
             tokio::select! {
                 read = &mut read => break read.map_err(|_| "ACP input failed")?,
+                done = effects.join_next(), if !effects.is_empty() => {
+                    let (id, result) = match done.expect("nonempty").map_err(|_| "ACP effect task failed")? {
+                        Effect::Initialize(id, result) => {
+                            initializing = false;
+                            (id, result.map(|ready| {
+                                client = Some(ready);
+                                json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"list":{},"resume":{},"close":{}}},"authMethods":[],"agentInfo":{"name":"shellboy-acp","version":env!("CARGO_PKG_VERSION")}})
+                            }))
+                        }
+                        Effect::Open(id, result) => (id, result.map(|thread| {
+                            sessions.insert(thread.clone(), Session { prompt: None });
+                            json!({"sessionId":thread})
+                        })),
+                        Effect::Attach(id, thread, result) => {
+                            let live = attaching.remove(&thread).flatten().is_some();
+                            (id, if live {
+                                result.map(|()| {
+                                    sessions.entry(thread).or_insert(Session { prompt: None });
+                                    json!({})
+                                })
+                            } else {
+                                Err("ACP session closed".into())
+                            })
+                        }
+                    };
+                    send(&out, response(id, result)).await?;
+                }
                 ended = prompts.join_next(), if !prompts.is_empty() => {
                     ended.expect("nonempty").map_err(|_| "ACP prompt task failed")?;
                 }
@@ -200,98 +273,85 @@ async fn serve(args: Args, out: Output) -> Result<()> {
             {
                 // The session claims Cancel before consuming another ACP frame. Close can
                 // drop observation, not an interrupt waiting for its exact admitted Turn.
-                let admitted = cancel.target.borrow().clone();
-                if let Some(admitted) = admitted {
+                let args = args.clone();
+                prompts.spawn(async move {
+                    let admitted = target(cancel.target.clone()).await;
                     cancel.interrupt(&args, admitted).await;
-                } else {
-                    let args = args.clone();
-                    prompts.spawn(async move {
-                        let admitted = target(cancel.target.clone()).await;
-                        cancel.interrupt(&args, admitted).await;
-                    });
-                }
+                });
             }
             continue;
         }
         let Some(id) = id else { continue };
         let result = match method {
-            "initialize" if client.is_none() => {
-                if p["protocolVersion"] != 1 {
-                    Err("Only ACP protocol version 1 is supported".into())
-                } else {
-                    match args.cli(&["status", "--limit", "1"], None).await {
-                        Ok(_) => {
-                            let name = p["clientInfo"]["name"].as_str().unwrap_or("ACP editor");
-                            let label: String =
-                                name.chars().filter(|c| !c.is_control()).take(64).collect();
-                            client = Some((
-                                if label.is_empty() {
-                                    "ACP editor".into()
-                                } else {
-                                    label
-                                },
-                                p["clientCapabilities"]["_meta"]["terminal_output"] == true,
-                                p["clientCapabilities"]["session"]["notices"].is_object(),
-                            ));
-                            Ok(
-                                json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"list":{},"resume":{},"close":{}}},"authMethods":[],"agentInfo":{"name":"shellboy-acp","version":env!("CARGO_PKG_VERSION")}}),
-                            )
-                        }
-                        Err(e) => Err(format!(
-                            "{e}. Start the intended owner with shellboy serve --data-dir {:?}",
-                            args.data_dir
-                        )),
-                    }
-                }
+            "initialize" if client.is_none() && !initializing => {
+                initializing = true;
+                let args = args.clone();
+                let p = p.clone();
+                effects.spawn(async move { Effect::Initialize(id, initialize(&args, &p).await) });
+                continue;
             }
             "authenticate" if client.is_some() => {
                 Err("Shellboy does not advertise an ACP authentication method".into())
             }
             "session/new" if client.is_some() => {
-                let created = async {
-                    let cwd = string(p, "cwd")?;
-                    if !std::path::Path::new(cwd).is_absolute() {
-                        return Err("Session cwd must be absolute".into());
-                    }
-                    let result = args.cli(&["thread", "create", "--cwd", cwd], None).await?;
-                    let thread = string(&result, "thread_id")?;
-                    sessions.insert(thread.into(), Session { prompt: None });
-                    Ok(json!({"sessionId":thread}))
-                };
-                created.await
+                let args = args.clone();
+                let p = p.clone();
+                effects.spawn(async move { Effect::Open(id, open(&args, &p).await) });
+                continue;
             }
-            "session/list" if client.is_some() => lifecycle::list(&args, p).await,
-            "session/load" | "session/resume" if client.is_some() => {
-                async {
-                    let thread = string(p, "sessionId")?;
+            "session/list" if client.is_some() => {
+                let args = args.clone();
+                let out = out.clone();
+                let p = p.clone();
+                prompts.spawn(async move {
+                    let result = lifecycle::list(&args, &p).await;
+                    let _ = send(&out, response(id, result)).await;
+                });
+                continue;
+            }
+            "session/load" | "session/resume" if client.is_some() => match string(p, "sessionId") {
+                Err(error) => Err(error),
+                Ok(thread) if attaching.contains_key(thread) => {
+                    Err("This session is already opening".into())
+                }
+                Ok(thread)
                     if sessions
                         .get(thread)
                         .and_then(|s| s.prompt.as_ref())
-                        .is_some_and(|p| !p.detach.is_closed())
-                    {
-                        return Err("This session already has an open prompt".into());
-                    }
-                    lifecycle::existing(&args, p, thread).await?;
-                    if method == "session/load" {
-                        lifecycle::replay(
-                            &args,
-                            &out,
-                            thread,
-                            client.as_ref().expect("initialized").2,
-                        )
-                        .await?;
-                    }
-                    sessions
-                        .entry(thread.into())
-                        .or_insert(Session { prompt: None });
-                    Ok(json!({}))
+                        .is_some_and(|p| !p.detach.is_closed()) =>
+                {
+                    Err("This session already has an open prompt".into())
                 }
-                .await
-            }
+                Ok(thread) => {
+                    let thread = thread.to_owned();
+                    let (watch, detached) = oneshot::channel();
+                    attaching.insert(thread.clone(), Some(watch));
+                    let args = args.clone();
+                    let out = out.clone();
+                    let p = p.clone();
+                    let load = method == "session/load";
+                    let notices = client.as_ref().expect("initialized").2;
+                    effects.spawn(async move {
+                        let result = tokio::select! {
+                            _ = detached => Err("ACP session closed".into()),
+                            result = async {
+                                lifecycle::existing(&args, &p, &thread).await?;
+                                if load { lifecycle::replay(&args, &out, &thread, notices).await?; }
+                                Ok(())
+                            } => result,
+                        };
+                        Effect::Attach(id, thread, result)
+                    });
+                    continue;
+                }
+            },
             "session/close" if client.is_some() => {
                 async {
                     let thread = string(p, "sessionId")?;
                     sessions.remove(thread);
+                    if let Some(watch) = attaching.get_mut(thread) {
+                        watch.take();
+                    }
                     Ok(json!({}))
                 }
                 .await
@@ -299,6 +359,9 @@ async fn serve(args: Args, out: Output) -> Result<()> {
             "session/prompt" if client.is_some() => {
                 let start = (|| {
                     let thread = string(p, "sessionId")?.to_owned();
+                    if attaching.contains_key(&thread) {
+                        return Err("This session is already opening".into());
+                    }
                     let session = sessions.get_mut(&thread).ok_or("Unknown session")?;
                     if session
                         .prompt
