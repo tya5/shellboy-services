@@ -445,8 +445,9 @@ os.execv(core, [core, *argv])
         assert saved.startswith('ACP oversized context fixture'), saved
         assert saved.index(f'Referenced: {selected}#L4-L6') < saved.index(f'Referenced: {linked}'), saved
         expected = {'ACP oversized context fixture', f'Referenced: {selected}#L4-L6', link_line}
+        # Even one payload character must not survive or count as the notice.
+        assert large['resource']['text'][0] not in saved, saved
         assert any(line.strip() and line.strip() not in expected for line in saved.splitlines()), saved
-        assert large['resource']['text'] not in saved, saved
 
         prompt(4, 'ACP run shell fixture')
         execution = None
