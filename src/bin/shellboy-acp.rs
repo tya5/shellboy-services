@@ -143,10 +143,40 @@ enum Session {
     Open {
         generation: Arc<u64>,
         prompt: Option<ActivePrompt>,
+        #[cfg(unix)]
+        _editor: Option<shellboy_cgi::editor_channel::SessionSocket>,
     },
 }
 
 impl Session {
+    fn open(generation: Arc<u64>, thread: &str) -> (Self, bool) {
+        #[cfg(unix)]
+        let editor =
+            shellboy_cgi::editor_channel::SessionSocket::bind(thread, |request| async move {
+                match request["method"].as_str() {
+                    Some("ping") if request["params"] == json!({}) => json!({"ok":true}),
+                    _ => json!({"ok":false,"error":{"code":"invalid_request"}}),
+                }
+            })
+            .ok();
+        #[cfg(unix)]
+        let unavailable = editor.is_none();
+        #[cfg(not(unix))]
+        let unavailable = {
+            let _ = thread;
+            false
+        };
+        (
+            Self::Open {
+                generation,
+                prompt: None,
+                #[cfg(unix)]
+                _editor: editor,
+            },
+            unavailable,
+        )
+    }
+
     fn active_prompt(&mut self) -> Option<&mut ActivePrompt> {
         match self {
             Self::Open { prompt, .. } => prompt.as_mut().filter(|p| !p.detach.is_closed()),
@@ -248,6 +278,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
             tokio::select! {
                 read = &mut read => break read.map_err(|_| "ACP input failed")?,
                 done = effects.join_next(), if !effects.is_empty() => {
+                    let mut editor_notice = None;
                     let (id, result) = match done.expect("nonempty").map_err(|_| "ACP effect task failed")? {
                         Effect::Initialize(id, result) => {
                             initializing = false;
@@ -257,7 +288,9 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                             }))
                         }
                         Effect::Open(id, generation, result) => (id, result.map(|thread| {
-                            sessions.insert(thread.clone(), Session::Open { generation, prompt: None });
+                            let (session, unavailable) = Session::open(generation.clone(), &thread);
+                            if unavailable { editor_notice = Some((thread.clone(), out.scoped(&generation))); }
+                            sessions.insert(thread.clone(), session);
                             json!({"sessionId":thread})
                         })),
                         Effect::Attach(id, thread, g, result) => {
@@ -266,7 +299,9 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                                     match result {
                                         Ok(()) => {
                                             let generation = generation.clone();
-                                            sessions.insert(thread, Session::Open { generation, prompt: None });
+                                            let (session, unavailable) = Session::open(generation.clone(), &thread);
+                                            if unavailable { editor_notice = Some((thread.clone(), out.scoped(&generation))); }
+                                            sessions.insert(thread, session);
                                             Ok(json!({}))
                                         }
                                         Err(error) => {
@@ -289,6 +324,15 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                         ),
                     };
                     send(&out, response(id, result)).await?;
+                    if let Some((thread, scoped)) = editor_notice {
+                        let title = "Shellboy editor channel unavailable for this session";
+                        let update = if client.as_ref().is_some_and(|ready| ready.2) {
+                            json!({"sessionUpdate":"notice","severity":"warning","title":title})
+                        } else {
+                            json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":format!("[{title}.]")}})
+                        };
+                        send(&scoped, json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":thread,"update":update}})).await?;
+                    }
                 }
                 ended = prompts.join_next(), if !prompts.is_empty() => {
                     ended.expect("nonempty").map_err(|_| "ACP prompt task failed")?;
@@ -423,7 +467,9 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                 let start = (|| {
                     let thread = string(p, "sessionId")?.to_owned();
                     let (generation, prompt) = match sessions.get_mut(&thread) {
-                        Some(Session::Open { generation, prompt }) => (generation, prompt),
+                        Some(Session::Open {
+                            generation, prompt, ..
+                        }) => (generation, prompt),
                         Some(Session::Opening { .. }) => {
                             return Err("This session is already opening".into());
                         }

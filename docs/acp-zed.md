@@ -117,10 +117,36 @@ already claimed for an exact Turn still runs after Close; it cannot alter the
 new session. / 新規 Thread は作成に成功した時点で `Open(g)` になります。対象の
 Turn に対して受領済みのキャンセルは終了後も実行され、新しいセッションには影響しません。
 
+## Editor channel / エディターチャネル
+
+Run `shellboy-editor ping` from a Thread's shell. While a local ACP session
+owns that Thread's editor channel, it returns `{"ok":true}`. If no channel
+is available, the command exits nonzero with `error.code: "no_editor"`; use
+ordinary files instead. Windows returns the same refusal. No plan or buffer
+commands are implemented here.
+
+The bridge owns a Unix socket under `/tmp/shellboy-editor-UID` until the ACP
+session closes. The directory must be owned by the effective UID with mode
+`0700`. The CLI routes by Core's `SHELLBOY_THREAD_ID`; that value identifies a
+route, not a trusted caller. The channel trusts same-UID processes. If another
+ACP session already owns the channel, a second session opens without taking
+it over and receives one notice.
+
+Thread のシェルで `shellboy-editor ping` を実行します。ローカルの ACP セッションが
+その Thread のチャネルを所有していれば `{"ok":true}` を返します。利用できない場合は
+`error.code: "no_editor"` と非ゼロの終了コードを返すため、通常のファイル操作を
+使ってください。Windows も同じ結果を返します。計画やバッファのコマンドはありません。
+
+Unix ソケットは `/tmp/shellboy-editor-UID` にあり、ACP セッションを閉じるまでブリッジが
+所有します。ディレクトリは実効 UID の所有で、モードは `0700` が必要です。Core が渡す
+`SHELLBOY_THREAD_ID` は接続先を選ぶ値で、呼び出し元を認証するものではありません。
+同じ UID のプロセスを信頼します。すでにチャネルがある場合、2 つ目のセッションは
+チャネルを引き継がずに開き、そのことを一度だけ通知します。
+
 ## Verify / 検証
 
 ```sh
-python3 -B tests/acp-client.py /absolute/path/to/shellboy target/debug/shellboy-acp
+python3 -B tests/acp-client.py /absolute/path/to/shellboy target/debug/shellboy-acp target/debug/shellboy-editor
 ```
 
 **Scripted witness, passed (2026-11-30 UTC):** macOS arm64, Core v0.19.0,
