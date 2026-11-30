@@ -400,19 +400,75 @@ async fn health_and_exact_reply_across_two_disposable_owners() {
                 .map(|item| string(&item["message_id"]))
         })
     };
+    let activity_path = root.join("b/activity.jsonl");
+    let path = state.join("admissions.json");
+    let confirmation = |key: &str| string(&read_json(&path)[key]["confirmed"]);
+    let save_confirmation = |key: &str, marker: Value| {
+        let mut saved = read_json(&path);
+        saved[key]["confirmed"] = marker;
+        fs::write(&path, saved.to_string()).unwrap();
+    };
     let key = ask("ask_fixture_1");
     b.stop();
     assert!(!a.relay("bridge", &sender).status.success());
     assert_eq!(a.message(&key)["reply"]["state"], "pending");
     b.start();
+    let receive = |request: Value| {
+        let mut child = b
+            .command(TEAM)
+            .arg("receive-ask")
+            .arg(&receiver)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(request.to_string().as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let epoch = string(&b.cli(&["status", "--limit", "1"])["operation_epoch"]);
+    let operation = format!("{epoch}:team/demo/alice/{bt}/{key}");
+    // Crash before Core saw the mutation: only the saved intent exists.
+    fs::write(
+        &path,
+        json!({&key:{"operation":operation,"bytes":1,"answer_bytes":64,"confirmed":null}})
+            .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        receive(json!({"kind":"observe","ask":key}))["state"],
+        "absent"
+    );
     check(a.relay("bridge", &sender));
-    let record = state.join(format!("{key}.message"));
-    let bid = fs::read_to_string(&record).unwrap();
+    let bid = confirmation(&key);
+    assert_eq!(
+        b.cli(&["operation", "get", "--operation", &operation])["outcome"]["result"]["message_id"],
+        bid
+    );
     until(|| (b.message(&bid)["delivery_status"] == "applied").then_some(()));
-    // Simulate lost mapping publication after B's committed admission.
-    fs::remove_file(&record).unwrap();
-    check(a.relay("bridge", &sender));
-    assert_eq!(fs::read_to_string(&record).unwrap(), bid);
+    // Crash after admission but before any activity row or confirmation survives.
+    fs::remove_file(&activity_path).unwrap();
+    save_confirmation(&key, Value::Null);
+    let original =
+        string(&a.cli(&["history", "read", "--node", &key, "--limit-bytes", "4096"])["text"]);
+    assert_eq!(
+        receive(json!({"kind":"ask","ask":key,"text":original}))["state"],
+        "pending"
+    );
+    assert_eq!(confirmation(&key), bid);
+    assert!(
+        fs::read_to_string(&activity_path)
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .any(|row| row["request_id"] == key && row["outcome"] == "accepted")
+    );
     let pending = b.cli(&["message", "list", "--awaiting", "--owed-by-thread", &bt]);
     assert_eq!(
         pending["items"]
@@ -449,7 +505,7 @@ async fn health_and_exact_reply_across_two_disposable_owners() {
     fs::remove_file(&backing).unwrap();
     let key = ask("ask_fixture_2");
     check(a.relay("bridge", &sender));
-    let bid = fs::read_to_string(state.join(format!("{key}.message"))).unwrap();
+    let bid = confirmation(&key);
     until(|| (b.message(&bid)["delivery_status"] == "applied").then_some(()));
     b.cli(&[
         "message",
@@ -465,31 +521,9 @@ async fn health_and_exact_reply_across_two_disposable_owners() {
     assert!(String::from_utf8_lossy(&blocked.stderr).contains("byte bound"));
     assert_eq!(a.message(&key)["reply"]["state"], "pending");
 
-    let receive = |request: Value| {
-        let mut child = b
-            .command(TEAM)
-            .arg("receive-ask")
-            .arg(&receiver)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(request.to_string().as_bytes())
-            .unwrap();
-        let output = child.wait_with_output().unwrap();
-        assert!(output.status.success());
-        serde_json::from_slice::<Value>(&output.stdout).unwrap()
-    };
-    let activity_path = root.join("b/activity.jsonl");
-    let record = state.join(format!("{key}.message"));
     let before_replay = fs::read_to_string(&activity_path).unwrap();
-    // The append survived, but the confirmation tore before mapping publication.
-    fs::remove_file(&record).unwrap();
-    fs::write(state.join(format!("{key}.accounted")), &bid[..8]).unwrap();
+    // The append survived without a valid confirmation.
+    save_confirmation(&key, json!(&bid[..8]));
     // Preserve the last complete row and leave an interrupted append at EOF.
     let torn = r#"{"request_id":"#;
     let original = format!("{before_replay}{torn}");
@@ -504,7 +538,7 @@ async fn health_and_exact_reply_across_two_disposable_owners() {
     fs::copy(revoked.join("b/view.json"), &b_view).unwrap();
     let observe = || json!({"kind":"observe", "ask":key});
     assert!(receive(observe())["blocked"].is_string());
-    assert_eq!(fs::read_to_string(&record).unwrap(), bid);
+    assert_eq!(confirmation(&key), bid);
     let recovered = fs::read_to_string(&activity_path).unwrap();
     let appended = recovered.strip_prefix(&original).unwrap();
     let (fragment_end, row) = appended.split_once('\n').unwrap();
@@ -522,6 +556,12 @@ async fn health_and_exact_reply_across_two_disposable_owners() {
         .output()
         .unwrap();
     assert!(export.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&export.stderr)
+            .split_whitespace()
+            .last(),
+        Some("1")
+    );
     let logical = String::from_utf8(export.stdout).unwrap();
     let admissions: Vec<Value> = logical
         .lines()
@@ -530,10 +570,9 @@ async fn health_and_exact_reply_across_two_disposable_owners() {
         .collect();
     assert_eq!(admissions.len(), 1);
     assert_eq!(admissions[0]["outcome"], "accepted");
-    // Simulate a lost mapping alone: a saved activity row must not duplicate.
-    fs::remove_file(&record).unwrap();
+    // A confirmed route admission does not append again.
     assert!(receive(observe())["blocked"].is_string());
-    assert_eq!(fs::read_to_string(&record).unwrap(), bid);
+    assert_eq!(confirmation(&key), bid);
     assert!(
         receive(json!({"kind":"ask", "ask":key, "text":"ignored replay body"}))["blocked"]
             .is_string()
@@ -542,6 +581,9 @@ async fn health_and_exact_reply_across_two_disposable_owners() {
     assert_eq!(b.message(&bid)["reply"]["state"], "replied");
 
     let denied_key = "00000000-0000-0000-0000-000000000003";
+    let mut saved = read_json(&path);
+    saved[denied_key] = json!({"operation":format!("{epoch}:team/demo/alice/{bt}/{denied_key}"),"bytes":12,"answer_bytes":64,"confirmed":null});
+    fs::write(&path, saved.to_string()).unwrap();
     let pending =
         || b.cli(&["message", "list", "--awaiting", "--owed-by-thread", &bt])["items"].clone();
     let before = pending();

@@ -77,7 +77,14 @@ fn exact(s: Option<&str>) -> Option<&str> {
     })
 }
 
-async fn exchange(mut cmd: Command, input: &[u8], max: usize) -> Result<Vec<u8>> {
+async fn exchange(cmd: Command, input: &[u8], max: usize) -> Result<Vec<u8>> {
+    let (success, output) = command_output(cmd, input, max).await?;
+    success
+        .then_some(output)
+        .ok_or("command did not confirm the exchange")
+}
+
+async fn command_output(mut cmd: Command, input: &[u8], max: usize) -> Result<(bool, Vec<u8>)> {
     for (key, _) in env::vars_os() {
         if key.to_string_lossy().starts_with("SHELLBOY_") {
             cmd.env_remove(key);
@@ -112,10 +119,7 @@ async fn exchange(mut cmd: Command, input: &[u8], max: usize) -> Result<Vec<u8>>
     .await
     .map_err(|_| "command timed out")?
     .map_err(|_| "command exchange failed")?;
-    if !status.success() {
-        return Err("command did not confirm the exchange");
-    }
-    Ok(output)
+    Ok((status.success(), output))
 }
 
 fn decode(data: &[u8]) -> Result<Value> {
@@ -288,7 +292,10 @@ async fn receive_ask(c: &Config, m: Value) -> Result<Value> {
     let text = submitting
         .then(|| m["text"].as_str().ok_or("invalid bridge request"))
         .transpose()?;
-    exchange_ask(c, key, text).await
+    match &c.directory {
+        Some(route) => directory_ask(c, route, key, text).await,
+        None => exchange_ask(c, key, text).await,
+    }
 }
 
 fn new_admission(c: &Config, key: &str, bytes: usize) -> Result<usize> {
@@ -448,39 +455,89 @@ fn append_activity(route: &Receiver, request_id: &str, bytes: usize, outcome: &s
     file.sync_data().map_err(|_| "cannot sync activity record")
 }
 
-fn account_admission(
-    path: &Path,
-    route: &Receiver,
-    key: &str,
-    id: &str,
-    bytes: usize,
-) -> Result<()> {
-    if fs::read_to_string(path).is_ok_and(|saved| saved == id) {
-        return Ok(());
-    }
-    append_activity(route, key, bytes, "accepted")?;
-    // This marker only suppresses duplicate output. Failure cannot revoke admission.
-    let _ = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(path)
-        .and_then(|mut file| file.write_all(id.as_bytes()).and_then(|()| file.sync_all()));
-    Ok(())
-}
-
 #[derive(Deserialize, Serialize)]
-struct Intent {
+struct Admission {
     operation: String,
     bytes: usize,
     answer_bytes: usize,
+    confirmed: Option<String>,
 }
 
-async fn exchange_ask(c: &Config, key: &str, submission: Option<&str>) -> Result<Value> {
-    let state = c
-        .state_dir
-        .as_ref()
-        .ok_or("missing private route state directory")?;
+type RouteAdmissions = BTreeMap<String, Admission>;
+
+fn save_admissions(path: &Path, admissions: &RouteAdmissions) -> Result<()> {
+    let dir = path.parent().ok_or("missing route state directory")?;
+    let mut temp =
+        tempfile::NamedTempFile::new_in(dir).map_err(|_| "cannot prepare route admission state")?;
+    serde_json::to_writer(&mut temp, admissions)
+        .map_err(|_| "cannot write route admission state")?;
+    temp.as_file()
+        .sync_all()
+        .map_err(|_| "cannot sync route admission state")?;
+    temp.persist(path)
+        .map_err(|_| "cannot publish route admission state")?;
+    #[cfg(unix)]
+    fs::File::open(dir)
+        .and_then(|file| file.sync_all())
+        .map_err(|_| "cannot sync route state directory")?;
+    Ok(())
+}
+
+async fn exact_receipt(c: &Config, op: &str) -> Result<Option<String>> {
+    let mut cmd = Command::new(&c.shellboy);
+    cmd.arg("--data-dir")
+        .arg(&c.data_dir)
+        .args(["operation", "get", "--operation", op]);
+    let (success, output) = command_output(cmd, b"", 8 * FRAME).await?;
+    let value = decode(&output)?;
+    let receipt = &value["result"];
+    if success
+        && value["ok"] == true
+        && receipt["operation_id"] == op
+        && receipt["result_uncertain"] == false
+        && receipt["result_expired"] == false
+        && let Some(id) = exact(receipt["outcome"]["result"]["message_id"].as_str())
+    {
+        return Ok(Some(id.into()));
+    }
+    // An old operation might have been applied and its receipt reclaimed.
+    if value["ok"] == false
+        && value["error"]["code"] == "operation_not_found"
+        && epoch(op)
+            .is_some_and(|saved| value["operation_id"].as_str().and_then(epoch) == Some(saved))
+    {
+        return Ok(None);
+    }
+    Err("remote admission is unresolved; reconcile the original receipt")
+}
+
+fn epoch(op: &str) -> Option<&str> {
+    let (prefix, _) = op.split_once(':')?;
+    (!prefix.is_empty()).then_some(prefix)
+}
+
+async fn ask_core(c: &Config, op: &str, text: &str) -> Result<String> {
+    let accepted = cli(
+        c,
+        &[
+            "message",
+            "ask",
+            "--thread",
+            c.thread()?,
+            "--sender-label",
+            c.route()?,
+            "--text-stdin",
+        ],
+        text,
+        Some(op),
+    )
+    .await?;
+    exact(accepted["result"]["message_id"].as_str())
+        .map(str::to_owned)
+        .ok_or("missing admission ID")
+}
+
+fn lock_admissions(state: &Path) -> Result<fs::File> {
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
@@ -490,6 +547,93 @@ async fn exchange_ask(c: &Config, key: &str, submission: Option<&str>) -> Result
         .map_err(|_| "cannot open handoff lock")?;
     lock.try_lock()
         .map_err(|_| "handoff state is busy or unavailable")?;
+    Ok(lock)
+}
+
+async fn directory_ask(
+    c: &Config,
+    route: &Receiver,
+    key: &str,
+    submission: Option<&str>,
+) -> Result<Value> {
+    let state = c
+        .state_dir
+        .as_deref()
+        .ok_or("missing private route state directory")?;
+    let _lock = lock_admissions(state)?;
+    let path = state.join("admissions.json");
+    let mut admissions: RouteAdmissions = match fs::File::open(&path) {
+        Ok(file) => serde_json::from_reader(BufReader::new(file))
+            .map_err(|_| "invalid route admission state")?,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
+        Err(_) => return Err("cannot open route admission state"),
+    };
+    if let Some(admission) = admissions.get(key) {
+        if let Some(id) = exact(admission.confirmed.as_deref()) {
+            return read_reply(c, id, admission.answer_bytes).await;
+        }
+        if let Some(id) = exact_receipt(c, &admission.operation).await? {
+            let id = if let Some(text) = submission {
+                ask_core(c, &admission.operation, text).await?
+            } else {
+                id
+            };
+            return finish_admission(c, route, &path, &mut admissions, key, id).await;
+        }
+    }
+    let bytes = submission.map_or(0, str::len);
+    let answer_bytes = new_admission(c, key, bytes)?;
+    let Some(text) = submission else {
+        return Ok(json!({"state":"absent"}));
+    };
+    let operation = match admissions.get(key) {
+        Some(admission) => admission.operation.clone(),
+        None => {
+            let status = cli(c, &["status", "--limit", "1"], "", None).await?;
+            let epoch = status["operation_id"]
+                .as_str()
+                .and_then(epoch)
+                .ok_or("owner operation epoch unavailable")?;
+            format!("{epoch}:team/{}/{}/{key}", c.route()?, c.thread()?)
+        }
+    };
+    admissions.insert(
+        key.into(),
+        Admission {
+            operation: operation.clone(),
+            bytes,
+            answer_bytes,
+            confirmed: None,
+        },
+    );
+    save_admissions(&path, &admissions)?;
+    let id = ask_core(c, &operation, text).await?;
+    finish_admission(c, route, &path, &mut admissions, key, id).await
+}
+
+async fn finish_admission(
+    c: &Config,
+    route: &Receiver,
+    path: &Path,
+    admissions: &mut RouteAdmissions,
+    key: &str,
+    id: String,
+) -> Result<Value> {
+    let admission = admissions.get_mut(key).ok_or("missing route admission")?;
+    append_activity(route, key, admission.bytes, "accepted")?;
+    let answer_bytes = admission.answer_bytes;
+    admission.confirmed = Some(id.clone());
+    // An unrecorded confirmation can repeat the append, but cannot revoke the ask.
+    let _ = save_admissions(path, admissions);
+    read_reply(c, &id, answer_bytes).await
+}
+
+async fn exchange_ask(c: &Config, key: &str, submission: Option<&str>) -> Result<Value> {
+    let state = c
+        .state_dir
+        .as_ref()
+        .ok_or("missing private route state directory")?;
+    let _lock = lock_admissions(state)?;
     let intent_path = state.join(format!("{key}.op"));
     let mapped = state.join(format!("{key}.message"));
     let existing = match fs::read_to_string(&mapped) {
@@ -498,73 +642,27 @@ async fn exchange_ask(c: &Config, key: &str, submission: Option<&str>) -> Result
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(_) => return Err("cannot read handoff mapping"),
     };
-    let (intent, fresh) = match fs::read_to_string(&intent_path) {
-        Ok(raw) => {
-            let intent = if c.directory.is_some() {
-                serde_json::from_str(&raw).map_err(|_| "invalid saved handoff intent")?
-            } else {
-                Intent {
-                    operation: raw,
-                    bytes: 0,
-                    answer_bytes: Config::bound(c.answer_bytes)?,
-                }
-            };
-            (intent, None)
-        }
+    let (operation, fresh) = match fs::read_to_string(&intent_path) {
+        Ok(raw) => (raw, None),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             if existing.is_some() {
                 return Err("handoff intent is missing");
             }
-            let bytes = submission.map_or(0, str::len);
-            let answer_bytes = new_admission(c, key, bytes)?;
+            new_admission(c, key, submission.map_or(0, str::len))?;
             let Some(text) = submission else {
                 return Ok(json!({"state":"absent"}));
             };
-            let thread = c.thread()?;
-            let label = c.route()?;
-            // Check the sink before starting new work; the saved intent still
-            // lets recovery account for an admission if it fails after this.
-            if let Some(route) = &c.directory {
-                open_activity(&route.activity)?;
-            }
             let observed = cli(c, &["status", "--limit", "1"], "", None).await?;
             let op = observed["operation_id"]
                 .as_str()
                 .ok_or("owner operation ID unavailable")?;
-            let intent = Intent {
-                operation: op.into(),
-                bytes,
-                answer_bytes,
-            };
-            if c.directory.is_some() {
-                let encoded =
-                    serde_json::to_string(&intent).map_err(|_| "cannot encode handoff intent")?;
-                save_new(&intent_path, &encoded)?;
-            } else {
-                save_new(&intent_path, op)?;
-            }
-            let accepted = cli(
-                c,
-                &[
-                    "message",
-                    "ask",
-                    "--thread",
-                    thread,
-                    "--sender-label",
-                    label,
-                    "--text-stdin",
-                ],
-                text,
-                Some(op),
-            )
-            .await?;
-            let id =
-                exact(accepted["result"]["message_id"].as_str()).ok_or("missing admission ID")?;
-            (intent, Some(id.to_owned()))
+            save_new(&intent_path, op)?;
+            let id = ask_core(c, op, text).await?;
+            (op.into(), Some(id))
         }
         Err(_) => return Err("cannot read handoff intent"),
     };
-    let answer_bytes = Config::bound(Some(intent.answer_bytes))?;
+    let answer_bytes = Config::bound(c.answer_bytes)?;
     let id = if let Some(id) = existing {
         id
     } else {
@@ -573,7 +671,7 @@ async fn exchange_ask(c: &Config, key: &str, submission: Option<&str>) -> Result
         } else {
             let receipt = cli(
                 c,
-                &["operation", "get", "--operation", &intent.operation],
+                &["operation", "get", "--operation", &operation],
                 "",
                 None,
             )
@@ -586,19 +684,15 @@ async fn exchange_ask(c: &Config, key: &str, submission: Option<&str>) -> Result
                 .ok_or("remote admission is unresolved; reconcile the original receipt")?
                 .to_owned()
         };
-        if let Some(route) = &c.directory {
-            account_admission(
-                &state.join(format!("{key}.accounted")),
-                route,
-                key,
-                &id,
-                intent.bytes,
-            )?;
-        }
         save_new(&mapped, &id)?;
         id
     };
-    let detail = cli(c, &["message", "get", "--message", &id], "", None).await?;
+    read_reply(c, &id, answer_bytes).await
+}
+
+async fn read_reply(c: &Config, id: &str, answer_bytes: usize) -> Result<Value> {
+    let answer_bytes = Config::bound(Some(answer_bytes))?;
+    let detail = cli(c, &["message", "get", "--message", id], "", None).await?;
     let reply = &detail["result"]["reply"];
     match reply["state"].as_str() {
         Some("replied") => {

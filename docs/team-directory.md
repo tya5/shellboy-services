@@ -150,8 +150,12 @@ Studio のログインは検証していません。
 
 Current directory checks apply to new work. An already-confirmed Core
 admission can finish under its saved answer bound even after the edge changes.
-A fresh response or recovered receipt records accepted activity before reply
-lookup. The JSONL log is at-least-once: a missing or incomplete confirmation
+The receiver atomically replaces one private admission file per route. It saves
+the Core operation epoch and a request-derived ID before submitting. On recovery,
+an exact Core receipt distinguishes an existing admission from fresh work. If
+unadmitted, the sender supplies the original body and current routing applies.
+An earlier epoch is never replaced with a new one. Accepted activity is synced
+before confirmation and reply lookup. The JSONL log is at-least-once: a missing or incomplete confirmation
 can cause another accepted row for the same request ID, but cannot refuse an
 already-confirmed ask. The receiver never reads the log for decisions. Run
 `shellboy-team activity-export PATH` locally against a private activity JSONL
@@ -163,8 +167,11 @@ not to count logical admissions. If neither a usable receipt nor a mapping
 remains, the receiver refuses to guess.
 
 現在のディレクトリは新しい依頼に適用します。Core がすでに受理した依頼は、経路が
-変わっても受理時の回答上限で処理します。新しい受理応答でも受理記録からの復旧でも、
-回答の取得前に活動を記録します。確認記録がないか途中で切れた場合、同じ依頼 ID の
+変わっても受理時の回答上限で処理します。受信側は経路ごとに非公開の状態ファイルを
+一つ持ち、原子的に差し替えます。Core に送る前に操作エポックと依頼から導いた ID を
+保存し、復旧時には Core の正確な受理記録を調べます。未受理なら送信側が元の本文を
+再送し、現在の経路設定を適用します。古いエポックを新しいエポックに置き換えることは
+ありません。受理行を同期してから、確認を保存し、回答を取得します。確認記録がないか途中で切れた場合、同じ依頼 ID の
 受理行を再度追記しますが、受理済みの依頼は拒否しません。受信側は判定のために
 ログを読みません。非公開の活動ログに対してローカルで `shellboy-team activity-export PATH`
 を実行すると、依頼 ID ごとに一行を出力します。最初の受理行を優先し、受理がなければ
