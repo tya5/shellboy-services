@@ -27,6 +27,8 @@ Recipes are instructions, not installers or a registry. They do not grant permis
 
 See [the recipe format](docs/recipe-format.md) before adding a recipe.
 
+For live team discovery and receipt-backed ask admission, see the [transactional directory guide](docs/team-directory.md).
+
 ## Build and releases
 
 With Rust 1.99.1 installed, run `cargo +1.99.1 build --release --locked --bins`.

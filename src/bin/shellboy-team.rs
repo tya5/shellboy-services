@@ -1,4 +1,7 @@
 //! One invocation of a locally configured team route.
+#[path = "team/directory_wire.rs"]
+mod directory_wire;
+use directory_wire::{Admission, Check, Request as DirectoryRequest, Submission};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -41,6 +44,7 @@ struct Config {
     route: Option<String>,
     recipient: Option<String>,
     state_dir: Option<PathBuf>,
+    directory_socket: Option<PathBuf>,
     request_bytes: Option<usize>,
     answer_bytes: Option<usize>,
 }
@@ -74,7 +78,14 @@ fn exact(s: Option<&str>) -> Option<&str> {
     })
 }
 
-async fn exchange(mut cmd: Command, input: &[u8], max: usize) -> Result<Vec<u8>> {
+async fn exchange(cmd: Command, input: &[u8], max: usize) -> Result<Vec<u8>> {
+    let (success, output) = command_output(cmd, input, max).await?;
+    success
+        .then_some(output)
+        .ok_or("command did not confirm the exchange")
+}
+
+async fn command_output(mut cmd: Command, input: &[u8], max: usize) -> Result<(bool, Vec<u8>)> {
     for (key, _) in env::vars_os() {
         if key.to_string_lossy().starts_with("SHELLBOY_") {
             cmd.env_remove(key);
@@ -109,10 +120,7 @@ async fn exchange(mut cmd: Command, input: &[u8], max: usize) -> Result<Vec<u8>>
     .await
     .map_err(|_| "command timed out")?
     .map_err(|_| "command exchange failed")?;
-    if !status.success() {
-        return Err("command did not confirm the exchange");
-    }
-    Ok(output)
+    Ok((status.success(), output))
 }
 
 fn decode(data: &[u8]) -> Result<Value> {
@@ -155,6 +163,11 @@ async fn remote(c: &Config, request: Value) -> Result<Value> {
             Err("saved answer exceeds the route byte bound")
         }
         Some("remote duty closed without an answer") => Err("remote duty closed without an answer"),
+        Some("directory_unavailable") => Err("directory_unavailable"),
+        Some("rejected-no-edge") => Err("rejected-no-edge"),
+        Some("rejected-inactive") => Err("rejected-inactive"),
+        Some("too-large") => Err("too-large"),
+        Some("unsupported_platform") => Err("unsupported_platform"),
         Some(_) => Err("receiver could not confirm the exchange"),
         None => Ok(response),
     }
@@ -280,6 +293,14 @@ async fn receive_ask(c: &Config, m: Value) -> Result<Value> {
         Some("observe") if fields(&m, &["kind", "ask"]) => false,
         _ => return Err("invalid bridge request"),
     };
+    if let Some(socket) = &c.directory_socket {
+        let text = if submitting {
+            Some(m["text"].as_str().ok_or("invalid bridge request")?)
+        } else {
+            None
+        };
+        return receive_directory_ask(c, socket, key, text).await;
+    }
     let state = c
         .state_dir
         .as_ref()
@@ -361,17 +382,166 @@ async fn receive_ask(c: &Config, m: Value) -> Result<Value> {
         }
         Err(_) => return Err("cannot read handoff mapping"),
     };
-    let detail = cli(c, &["message", "get", "--message", &id], "", None).await?;
+    read_reply(c, &id, Config::bound(c.answer_bytes)?).await
+}
+
+async fn read_reply(c: &Config, id: &str, bound: usize) -> Result<Value> {
+    let detail = cli(c, &["message", "get", "--message", id], "", None).await?;
     let reply = &detail["result"]["reply"];
     match reply["state"].as_str() {
         Some("replied") => {
             let node = exact(reply["node_id"].as_str()).ok_or("missing reply node")?;
-            Ok(
-                json!({"state":"replied", "text":body(c, node, Config::bound(c.answer_bytes)?).await?}),
-            )
+            Ok(json!({"state":"replied", "text":body(c, node, bound).await?}))
         }
         Some("pending" | "awaiting_own_ask") => Ok(json!({"state":"pending"})),
         _ => Err("remote duty closed without an answer"),
+    }
+}
+
+enum Receipt {
+    Admitted(String),
+    Absent,
+    Unknown,
+}
+
+async fn receipt(c: &Config, operation: &str) -> Receipt {
+    let mut cmd = Command::new(&c.shellboy);
+    cmd.arg("--data-dir")
+        .arg(&c.data_dir)
+        .args(["operation", "get", "--operation", operation]);
+    let Ok((success, bytes)) = command_output(cmd, b"", 8 * FRAME).await else {
+        return Receipt::Unknown;
+    };
+    let Ok(value) = decode(&bytes) else {
+        return Receipt::Unknown;
+    };
+    let result = &value["result"];
+    if success
+        && value["ok"] == true
+        && result["operation_id"] == operation
+        && result["result_expired"] == false
+        && result["result_uncertain"] == false
+        && let Some(id) = exact(result["outcome"]["result"]["message_id"].as_str())
+    {
+        return Receipt::Admitted(id.into());
+    }
+    if value["ok"] == false
+        && value["error"]["code"] == "operation_not_found"
+        && operation.split_once(':').is_some_and(|(saved, _)| {
+            value["operation_id"]
+                .as_str()
+                .and_then(|id| id.split_once(':'))
+                .is_some_and(|(epoch, _)| epoch == saved)
+        })
+    {
+        return Receipt::Absent;
+    }
+    Receipt::Unknown
+}
+
+async fn saved_reply(c: &Config, admission: Admission) -> Result<Value> {
+    let message = exact(admission.message.as_deref()).ok_or("directory_unavailable")?;
+    read_reply(c, message, Config::bound(Some(admission.answer_bytes))?).await
+}
+
+async fn confirm(
+    c: &Config,
+    socket: &Path,
+    key: &str,
+    operation: String,
+    message: String,
+) -> Result<Value> {
+    let confirmed = directory_wire::call(
+        socket,
+        DirectoryRequest::Confirm {
+            key: key.into(),
+            operation,
+            message,
+        },
+    )
+    .await?;
+    match confirmed {
+        Check::Confirmed { admission } => saved_reply(c, admission).await,
+        _ => Err("directory_unavailable"),
+    }
+}
+
+async fn receive_directory_ask(
+    c: &Config,
+    socket: &Path,
+    key: &str,
+    text: Option<&str>,
+) -> Result<Value> {
+    let pending = || Ok(json!({"state":"pending"}));
+    let state = directory_wire::call(socket, DirectoryRequest::Lookup { key: key.into() }).await?;
+    let saved_operation = match state {
+        Check::Confirmed { admission } => return saved_reply(c, admission).await,
+        Check::Prepared { admission } => match receipt(c, &admission.operation).await {
+            Receipt::Admitted(message) => {
+                return confirm(c, socket, key, admission.operation, message).await;
+            }
+            Receipt::Unknown => return pending(),
+            Receipt::Absent => Some(admission.operation),
+        },
+        Check::Absent => None,
+        Check::Pending => return pending(),
+    };
+    let submission =
+        if let Some(text) = text {
+            let epoch=match &saved_operation {
+            Some(op)=>op.split_once(':').ok_or("directory_unavailable")?.0.to_owned(),
+            None=>cli(c, &["status","--limit","1"], "", None).await?["result"]["operation_epoch"]
+                .as_str().ok_or("owner operation epoch unavailable")?.to_owned(),
+        };
+            Some(Submission {
+                epoch,
+                saved_operation,
+                bytes: text.len(),
+                request_limit: Config::bound(c.request_bytes)?,
+                answer_limit: Config::bound(c.answer_bytes)?,
+            })
+        } else {
+            None
+        };
+    let checked = directory_wire::call(
+        socket,
+        DirectoryRequest::Check {
+            key: key.into(),
+            submission,
+        },
+    )
+    .await?;
+    match checked {
+        Check::Absent => Ok(json!({"state":"absent"})),
+        Check::Pending => pending(),
+        Check::Confirmed { admission } => saved_reply(c, admission).await,
+        Check::Prepared { admission } => {
+            let text = text.ok_or("directory_unavailable")?;
+            let result = cli(
+                c,
+                &[
+                    "message",
+                    "ask",
+                    "--thread",
+                    c.thread()?,
+                    "--sender-label",
+                    c.route()?,
+                    "--text-stdin",
+                ],
+                text,
+                Some(&admission.operation),
+            )
+            .await;
+            if result.is_err() {
+                return pending();
+            }
+            match receipt(c, &admission.operation).await {
+                Receipt::Admitted(message) => {
+                    confirm(c, socket, key, admission.operation, message).await
+                }
+                Receipt::Unknown | Receipt::Absent => pending(),
+            }
+        }
     }
 }
 
@@ -450,7 +620,8 @@ CONFIG is a JSON file. All modes require absolute shellboy and data_dir paths.
   receive-health CONFIG   Receiver: admin thread and sender route label.
   bridge CONFIG           Sender: bridge-* recipient, transport argv, and byte bounds.
   receive-ask CONFIG      Receiver: destination thread, sender route label,
-                          private state_dir, and byte bounds.
+                          directory_socket (or standalone state_dir), and byte bounds.
+  reach --socket PATH [--incoming]  Live directory discovery (JSON).
 
 Byte bounds are request_bytes and answer_bytes (1 through 8192).
 ";
@@ -468,6 +639,22 @@ async fn run() -> Result<()> {
         return Ok(());
     }
     let mode = mode.expect("mode checked above");
+    if mode == "reach" {
+        directory_wire::live_platform()?;
+        if args.next().as_deref() != Some(std::ffi::OsStr::new("--socket")) {
+            return Err("expected reach --socket PATH [--incoming]");
+        }
+        let socket = args.next().ok_or("missing directory socket")?;
+        let incoming = match args.next().as_deref() {
+            None => false,
+            Some(arg) if arg == "--incoming" && args.next().is_none() => true,
+            _ => return Err("expected reach --socket PATH [--incoming]"),
+        };
+        let reach: Value =
+            directory_wire::call(Path::new(&socket), DirectoryRequest::Reach { incoming }).await?;
+        println!("{reach}");
+        return Ok(());
+    }
     let path = args.next().ok_or("missing route config")?;
     if args.next().is_some() {
         return Err("unexpected command arguments");

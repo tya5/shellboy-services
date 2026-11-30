@@ -17,6 +17,7 @@ import time
 
 CORE = '/opt/team-trial/shellboy'
 TEAM = '/opt/team-trial/shellboy-team'
+DIRECTORY = '/opt/team-trial/shellboy-directory'
 STUDIO = '/opt/team-trial/shellboy-studio'
 FRONT = 'team-front'
 GATEWAY = 'team-gateway'
@@ -340,6 +341,51 @@ def verify_front(root, alice, bob, backends, stack):
     print('Studio front: Alice and Bob reached their own backends; unknown is Not ready; Bob down is Unreachable', flush=True)
 
 
+def directory_trial(root, alice, bob, stack):
+    private = root / 'directory-private'
+    private.mkdir(mode=0o700)
+    admin_sock, reach_sock, receiver_sock = (root / name for name in ('d-admin', 'd-reach', 'd-recv'))
+    config = private / 'directory.json'
+    config.write_text(json.dumps(dict(database=str(private / 'directory.sqlite'), sockets=[
+        dict(path=str(admin_sock), uid=os.geteuid(), role=dict(kind='admin')),
+        dict(path=str(reach_sock), uid=pwd.getpwnam(alice.user).pw_uid,
+             role=dict(kind='member', member=alice.user)),
+        dict(path=str(receiver_sock), uid=pwd.getpwnam(bob.user).pw_uid,
+             role=dict(kind='receiver', **{'from': alice.user, 'to': bob.user})),
+    ])))
+    service = subprocess.Popen([DIRECTORY, 'serve', '--config', str(config)],
+                               stdout=subprocess.PIPE, text=True)
+
+    def stop():
+        service.terminate()
+        service.wait(timeout=5)
+        service.stdout.close()
+
+    stack.callback(stop)
+    import select
+    assert select.select([service.stdout], [], [], 10)[0], 'directory readiness timed out'
+    assert service.stdout.readline().strip() == 'directory_ready'
+    members, policy = private / 'members.json', private / 'team.toml'
+    members.write_text(json.dumps(dict(schema=1, groups=[], users=[
+        dict(id=owner.user, userName=owner.user, displayName=owner.user, active=True)
+        for owner in (alice, bob)])))
+
+    def publish(allow):
+        tuples = "[[tuples]]\nfrom='member:alice'\nto='member:bob'\nrelation='ask'\n" if allow else ''
+        policy.write_text("schema=1\nteam='trial'\n" + tuples +
+                          "[relations.ask]\ntransport='restricted-ssh'\nrequest_bytes=128\nanswer_bytes=128\n")
+        run([DIRECTORY, 'publish', '--socket', str(admin_sock), '--members', str(members),
+             '--policy', str(policy)])
+        reach = json.loads(run([TEAM, 'reach', '--socket', str(reach_sock)], user=alice.user).stdout)
+        assert [edge['peer'] for edge in reach['edges']] == (['trial/bob'] if allow else [])
+
+    def export():
+        return [json.loads(line) for line in
+                run([DIRECTORY, 'activity-export', '--socket', str(admin_sock)]).stdout.splitlines()]
+
+    return receiver_sock, publish, export
+
+
 def main():
     with ExitStack() as stack:
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='team-trial-', dir='/run')))
@@ -358,10 +404,10 @@ def main():
         verify_front(root, alice, bob, backends, stack)
         bob_ssh = Ingress(root, bob, 22231, stack)
         admin_ssh = Ingress(root, admin, 22232, stack)
-        state = bob.home / 'handoffs'
-        run(['mkdir', '-m', '0700', str(state)], user=bob.user)
+        receiver_sock, publish, activity = directory_trial(root, alice, bob, stack)
+        publish(True)
         limits = dict(request_bytes=128, answer_bytes=128)
-        receive = bob.config('receive', thread=bob.thread, route='alice', state_dir=str(state), **limits)
+        receive = bob.config('receive', thread=bob.thread, route='trial/alice', directory_socket=str(receiver_sock), **limits)
         transport = bob_ssh.route(alice, 'receive-ask', receive)
         bridge = alice.config('bridge', recipient='bridge-bob', transport=transport, **limits)
         collect = admin.config('collector', thread=admin.thread, route='bob')
@@ -398,6 +444,7 @@ def main():
         assert run([TEAM, 'bridge', bridge], user=alice.user, ok=False).returncode != 0
         assert alice.message(aid)['reply']['state'] == 'pending'
         bob_ssh.start()
+        publish(False)
         run([TEAM, 'bridge', bridge], user=alice.user)
         assert [d['message_id'] for d in bob.duties('--owed-by-thread', bob.thread)] == [bid]
         bob.cli('message', 'reply', '--message', bid, '--text', 'Exact SSH trial answer')
@@ -407,7 +454,15 @@ def main():
         assert reply['state'] == 'replied'
         assert alice.cli('history', 'read', '--node', reply['node_id'],
                          '--limit-bytes', '128')['text'] == 'Exact SSH trial answer'
-        print('SSH outage recovered; one Bob admission, exact answer recorded by Alice', flush=True)
+        accepted = [row for row in activity() if row['outcome'] == 'accepted' and row['request_id'] == aid]
+        assert len(accepted) == 1 and accepted[0]['from'] == 'trial/alice' and accepted[0]['to'] == 'trial/bob'
+        alice.cli('message', 'send', '--thread', alice.thread, '--text', 'fixture_begin')
+        denied_id = until(lambda: alice.duties('--to', 'bridge-bob'))[0]['message_id']
+        refused = run([TEAM, 'bridge', bridge], user=alice.user, ok=False)
+        assert refused.returncode != 0 and 'rejected-no-edge' in refused.stderr
+        assert alice.message(denied_id)['reply']['state'] == 'pending'
+        assert not bob.duties('--owed-by-thread', bob.thread)
+        print('Directory commit: SSH ask and exact reply survived revoke; next ask refused', flush=True)
 
         run([TEAM, 'report', report], user=bob.user)
         def report_node():

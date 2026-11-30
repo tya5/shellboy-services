@@ -7,6 +7,8 @@ on:
       - tests/team-trial.py
       - tests/team-oidc-trial.py
       - src/bin/shellboy-team.rs
+      - src/bin/shellboy-directory.rs
+      - src/bin/team/directory_*.rs
       - recipes/team-admin/**
 permissions:
   contents: read
@@ -71,8 +73,8 @@ jobs:
           sudo install -m 0755 "${archive%.tar.gz}/shellboy" /opt/team-trial/shellboy
           cd "$GITHUB_WORKSPACE"
           rustup default stable
-          cargo build --locked --bin shellboy-team
-          sudo install -m 0755 target/debug/shellboy-team /opt/team-trial/shellboy-team
+          cargo build --locked --bin shellboy-team --bin shellboy-directory
+          sudo install -m 0755 target/debug/shellboy-team target/debug/shellboy-directory /opt/team-trial/
       - name: Witness Studio routing, socket permissions, and restricted SSH
         if: matrix.mode == 'trusted-proxy'
         run: sudo python3 tests/team-trial.py

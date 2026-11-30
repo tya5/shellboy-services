@@ -53,3 +53,65 @@ remote database access, workers or polling, migration from experimental state,
 or account/SSH provisioning. / SCIM サービス、OIDC、Studio の識別子検索、管理用
 `disable`、リモート DB、ワーカー・ポーリング、試作状態の移行、アカウントや SSH の
 設定は対象外です。
+
+## Configure and verify / 設定と確認
+
+Use absolute paths. Put the database in a service-owned `0700` directory. Put
+sockets in service-owned directories that peers may traverse but cannot write.
+Configure a separate admin/service account; do not give its UID to a member.
+The following paths and numeric UIDs are examples, not installation commands.
+
+絶対パスを使います。DB はサービス所有の `0700` ディレクトリに置きます。ソケットの
+親はサービスが所有し、接続元に通過は許可しても書き込みは許可しません。管理用の UID は
+メンバーに割り当てません。以下のパスと UID は例です。
+
+```json
+{
+  "database": "/srv/team-private/directory.sqlite",
+  "sockets": [
+    {"path":"/run/team/admin.sock","uid":1001,"role":{"kind":"admin"}},
+    {"path":"/run/team/alice.sock","uid":1002,"role":{"kind":"member","member":"alice"}},
+    {"path":"/run/team/alice-to-bob.sock","uid":1003,"role":{"kind":"receiver","from":"alice","to":"bob"}}
+  ]
+}
+```
+
+Use SCIM-shaped `users` (`id`, `userName`, `displayName`, `active`) and flat
+`groups` (`id`, `members` with `value` referencing a user `id`) in `members.json`
+with `schema: 1`. A policy can grant an `ask` to a member or flat group, but a
+configured receiver socket for the direction must also exist. For example:
+
+`members.json` は `schema: 1` とし、`users` の `id`、`userName`、`displayName`、
+`active` と、`groups` の `id`、`members` を指定します。`members` の `value` は
+ユーザーの `id` を参照します。ポリシーで許可しても、その方向の受信用ソケットが
+設定されていない経路は表示・受理されません。
+
+```toml
+schema = 1
+team = "demo"
+[[tuples]]
+from = "member:alice"
+to = "member:bob"
+relation = "ask"
+[relations.ask]
+transport = "restricted-ssh"
+request_bytes = 1024
+answer_bytes = 1024
+```
+
+In the pinned receiver config, set `directory_socket` to the directional
+socket, `route` to the fixed sender label, and `thread` to the recipient's
+exact Thread ID. Keep `shellboy`, `data_dir`, `request_bytes` and `answer_bytes`
+as in the [bridge guide](team-bridge.md); omit `state_dir`. Keep the existing
+sender transport argv and forced receiver binding. A separate standalone route
+without `directory_socket` is unchanged; it is not a fallback. Stop the service
+before removing its socket files; after an unclean stop, verify the old process
+is gone before removing stale socket files for restart. Do not remove the DB.
+
+固定の受信設定では `directory_socket` に方向別ソケット、`route` に固定の送信元ラベル、
+`thread` に受信先の正確な Thread ID を指定します。`shellboy`、`data_dir`、
+`request_bytes`、`answer_bytes` は既存の設定と同じで、`state_dir` は省きます。
+送信側のコマンドと受信側の強制コマンドは変更しません。`directory_socket` のない
+独立経路は従来どおりで、代替経路にはなりません。ソケットを削除する前にサービスを停止し、
+異常終了後は古いプロセスがいないことを確認してから再起動用にソケットを削除します。
+DB は削除しません。
