@@ -1,191 +1,143 @@
 ---
 name: team-admin
-description: Provision and operate separate Shellboy owners and restricted team routes on a shared server.
+description: Help a non-expert administrator choose and operate a Shellboy team setup.
 ---
 
-# Set up a team on a shared server
+# Choose a Shellboy team setup
 
-Use an approved user list and a separate admin owner. Each person gets one
-Core owner with its own OS identity, filesystem, model settings, shell, and
-resource limits. This recipe is a checklist for the admin Thread, not an
-installer. Show the proposed accounts, endpoints, routes, and privileges to the
-operator before making changes. A container or VM without an SSH entry is out
-of scope; do not substitute a shared owner or mount a Core socket across users.
+You are the admin's agent. Ask the questions below in order, explain the trade-offs in plain words, and record the answers before changing anything. Do not imply that a proposed Shellboy feature exists. **[EXISTS]** means available now; **[PROPOSED]** means planned, not usable yet; **[STANDARD]** means provided by the operating system or vendor, not Shellboy.
 
-## Decide before provisioning
+The recommended small-team choices are starting points, not permission to make security, legal, or IT decisions. Ask the human to involve IT for company identity, internet access, isolation, secrets, and audit retention.
 
-- For each person, record the account identity, environment type, private
-  network address, data/backup locations, and resource limits. Record which
-  maintenance operations the admin may take automatically. Until approved,
-  ask for every maintenance mutation; data-directory access is not implied
-  by the authority to restart or upgrade.
-- Record any explicit content-access consent separately. Health collection
-  never grants content access, and an admin inspection is a separate action.
-- List approved reporting and bridge routes: source environment, fixed
-  destination Thread, interval, and request/answer bounds. Do not create an
-  unrestricted bidirectional route or ask for anyone's model API key.
+## Ask in this order
 
-## Provision and connect
+1. Who may sign in, and where does the member list come from?
+2. Where will each person's Shellboy run, and who may administer it?
+3. How will people reach the service and each other?
+4. What data must be protected, backed up, and audited?
+5. Should new accounts and environments be created automatically or approved first?
 
-1. Set up the admin owner and a collector Thread under a separate admin OS
-   identity. Give its Studio entry only to the authorized admin. Create each
-   approved isolated environment with private owner data and explicit CPU,
-   memory, and disk limits. Start the pinned Core with the platform's service
-   manager under that identity, wait for its ready record, and check the local
-   CLI. Do not share provider secrets or owner data directories.
-2. Give each person only their own Studio entry. For a shared Studio front,
-   create a dedicated front service group and add only the front service
-   account to it, not the personal owner accounts or gateway. Provision one
-   protected socket directory per person: the person must be able to create
-   and remove their socket, the front group may traverse it, and other
-   users have no access. Keep parent directories admin-controlled.
-   On Linux, an admin can set the socket directory to `PERSON:FRONT_GROUP`
-   and mode `2750` so the socket inherits the front group at creation.
-   Start the pinned Studio binary in personal mode under that person's UID,
-   beside their Core, with their exact owner data directory and a separate
-   Studio config directory. Run it as a user unit or a service of their
-   owner. Select Studio's explicit personal Unix-socket listener, with no
-   TCP listener; never substitute `--no-auth` on loopback. For example, run
-   this under Alice's UID with paths and the allowed Host selected by the admin:
+Resolve sign-in and membership before provisioning. Decide isolation and admin power before putting data on a host. Approve contact rules before enabling routes. Do not create accounts, containers, network access, or contact permissions based on an unanswered question.
 
-   ```sh
-   shellboy-studio --team-backend-socket /run/team/alice/studio.sock \
-     --data-dir /srv/alice/owner --config-dir /srv/alice/studio-config \
-     --allow-host studio.example.test
-   ```
+## Choices
 
-   Start with an absent socket; Studio sets mode `0660` and removes its own
-   socket on clean shutdown. Omit `--listen`, `--no-auth`, and `--debug`.
-   Require a socket owned by the person and the front group, mode `0660`, before assigning it.
-   The person sets their model connection privately. Unix sockets must be
-   reachable in the same filesystem/OS namespace. SSH-only VMs do not gain a
-   Studio route; do not make the personal backend listen on TCP.
+### 1. How should people sign in?
 
-   Start the team front as a separate service UID with
-   `shellboy-studio --team-config /etc/studio/team.json`. For a trusted HTTPS
-   gateway, the admin writes this config (example UID; verify the actual UID):
+Ask: **“How should each person open their Shellboy workspace?”**
 
-   ```json
-   {
-     "listen_socket": "/run/studio-front/gateway.sock",
-     "public_host": "studio.example.test",
-     "gateway_url": "https://gateway.example.test/",
-     "trusted_proxy": {"uid": 1201, "identity_header": "X-Team-Identity"},
-     "owner_routes": "/etc/studio/owners.json"
-   }
-   ```
+- **A. Individual token link / pairing QR [EXISTS]:** Admin hands each person their own Studio entry. Easiest for a small team with no identity service; access is based on possession. Rotate/revoke a person's token if exposed or when they leave. Replace the sign-in method later without changing team membership or contact rules. **Shellboy:** Studio personal entry.
+- **B. Reverse-proxy password [EXISTS mapping; proxy is STANDARD]:** Caddy/nginx checks a separate password per person and forwards the verified identity to Studio's trusted-proxy team front. Familiar and independent of an identity provider, but the team must issue, protect, rotate, and revoke passwords. Later replace the proxy login with OIDC; keep the Studio owner mapping. **Shellboy:** Studio team front; proxy is external.
+- **C. Amazon Cognito [STANDARD]:** Managed AWS user sign-in. Adds AWS setup and service cost; useful if the team wants hosted accounts without its own IdP. Later switch identity provider; keep membership and contact policy separate. **Shellboy:** Studio gateway integration is not established; confirm support before selecting.
+- **D. Company identity provider via OIDC [STANDARD; gateway verification PROPOSED]:** Entra ID, Okta, or Google Workspace sign-in. Best fit when IT requires company accounts and central offboarding; needs an IT-managed app and gateway configuration. Group claims are not the member directory. Can change providers later, but coordinate user identity mapping with IT. **Shellboy:** Studio gateway verification is proposed.
 
-   The admin writes `owner_routes` as a JSON array, readable but not writable
-   by the front. Protect the containing directory and use atomic replacement
-   to update the file. Map verified stable principals to personal sockets and
-   the actual backend UID (not the gateway or front UID):
+**Default:** A for a small team without company identity; D for company use. Do not publish a login endpoint until IT approves it. Studio's existing trusted-proxy mapping is not proof that a proxy identity is verified; gateway verification is **[PROPOSED]**.
 
-   ```json
-   [
-     {"identity":"alice-example","backend":{"socket":"/run/team/alice/studio.sock","uid":1001}}
-   ]
-   ```
+### 2. Where does the member list come from?
 
-   Use a separate gateway-facing parent directory owned by the front service
-   UID, with a dedicated gateway peer group and mode `2750` on Linux. Start
-   with an absent socket; the front creates it as `0660` and verifies the
-   gateway's peer UID. The gateway preserves the allowed Host, strips incoming
-   copies of the identity header, and sets its own verified identity on each
-   request and upgrade. Do not cache or rewrite owner responses. No front TCP
-   origin listener is needed. Verify that an unassigned principal sees Not
-   ready, and that a disconnected backend shows Unreachable without routing to
-   another owner.
+Ask: **“Who keeps the list of people, teams, and who has left?”**
 
-   Once Studio ships the branch-2 OIDC alternative, keep `listen_socket`,
-   `public_host`, and `owner_routes`, but **replace** `gateway_url` and
-   `trusted_proxy` with:
+- **A. Local member file [PROPOSED]:** Admin maintains a simple file. Low setup and works without an IdP; the admin must update it when people join, move, or leave. Switch to SCIM later using the same member/group model. **Shellboy:** proposed directory reads the file.
+- **B. SCIM from Entra ID, Okta, or Google Workspace [PROPOSED; IdP endpoint is STANDARD]:** Company identity system sends joiner/mover/leaver changes. Less duplicate work and better offboarding, but IT must configure provisioning and test its timing and group behavior. SCIM supports deactivation; it does not decide who may contact whom. Can return to a file, but reconcile all changes made since the last sync. **Shellboy:** proposed directory implements the SCIM endpoint.
 
-   ```json
-   "oidc": {
-     "peer_uid": 1201,
-     "issuer": "https://identity.example.test",
-     "client_id": "studio",
-     "callback": "https://studio.example.test/_team/callback"
-   }
-   ```
+**Default:** A for a small team; B for company use after IT approves the app, groups, and deprovisioning. Google custom SCIM profiles may require beta access and a super administrator. Do not use OIDC group claims as the directory: they can be incomplete or stale.
 
-   `peer_uid` is still the HTTPS reverse proxy's UID, not a user's identity.
-   Register the exact HTTPS callback for authorization code with S256 PKCE.
-   For a confidential client, `client_secret_env` names an environment
-   variable set by the service manager; never put the secret in either file.
-   In `owner_routes`, replace the string identity with an object containing
-   the exact `issuer` and `subject`, not an email or forwarded identity
-   header. Exclude callback queries and authentication headers from proxy logs.
-   The hosted trial keeps separate pinned builds for trusted gateway and
-   OIDC modes. The OIDC job uses a loopback HTTPS fixture, not a real identity
-   provider, browser deployment, or live gateway.
-3. Install compatible, pinned `shellboy-team` and Core binaries. For each
-   approved route, arrange a dedicated sender key and pin the receiver's SSH
-   host key after verifying its fingerprint out of band. Keep keys outside
-   model-visible files and, where possible, outside the model shell identity.
-   Verify the sender owns the private key and give it owner-only access
-   (`0600` on Unix); OpenSSH rejects overly broad private-key permissions.
-   If relay and model share an OS identity, the key authenticates the whole
-   environment; obtain approval for that boundary before enabling the route.
-4. On the receiver, use an admin-managed authorized-key entry with `restrict`
-   and a fixed `command=` invoking the absolute `shellboy-team` path, mode,
-   and config path. Disallow interactive shell, PTY, all forwarding, agent
-   forwarding, and user startup hooks for the route. Ignore the requested
-   remote command (`SSH_ORIGINAL_COMMAND`). Use `receive-health` for reports
-   and `receive-ask` for bridges; use separate keys for separate routes.
-   Keep `StrictModes` enabled. Put authorized-key files in a trusted path
-   with no group/world-writable ancestors (not under a shared temp directory),
-   and make the file readable by the target account but writable only by the
-   admin. The target account must allow key login even though password and
-   keyboard-interactive authentication are disabled.
-5. On the sender, set `transport` to the argv for the approved SSH client
-   invocation, using batch mode, identities-only, the dedicated identity,
-   `StrictHostKeyChecking=yes`, and the pinned `UserKnownHostsFile`. Use an
-   explicit bounded connect timeout and disable multiplexing for route keys.
-   Configure fixed local paths and Thread IDs as documented in
-   [health reporting](../../docs/team-reporting.md) and
-   [owner-to-owner asks](../../docs/team-bridge.md). The route config is not
-   writable by incoming requests. Keep a separate private bridge state
-   directory per inbound route; do not reuse it for a different route.
-6. Under each local owner, register an interval schedule for
-   `shellboy-team report <config>` and, only where authorized,
-   `shellboy-team bridge <config>`. Quote the fixed paths for that owner's
-   shell. The report route is push-only; the admin never uses it to enter
-   another owner's socket. Configure the collector Thread to treat route
-   labels as environment identities, not as proof of an individual sender.
+### 3. How isolated should each person's work be?
 
-## Verify and operate
+Ask: **“What level of separation does your IT policy require between people's data and processes?”**
 
-- For each Studio route, verify the listener is a Unix socket with the
-  assigned owner UID, front GID and exact mode `0660`. As the front service
-  account, send `GET /_team/backend-status` with the allowed Host over the
-  socket and require `204` for a connected owner (`502` means unreachable). As a different personal owner outside the front group, verify
-  the OS refuses `connect` with permission denied. A missing or stopped
-  socket is not evidence of denial. The front must not have access to Core's
-  owner socket or data. Check the gateway and front identities separately.
-- Verify the receiver rejects unauthorized keys and has no interactive or
-  forwarding access via an approved key. On disposable accounts first, send
-  a synthetic report and confirm only the agreed facts reach the collector;
-  then verify an approved bridge route with a synthetic ask and the exact
-  reply. Check both local duties separately. The Cargo witness checks the
-  local duty contract, not the SSH setup or Studio identity routing.
-- Missing reports mean the last facts are stale. Check the sender schedule,
-  SSH reachability and host pin, and each owner separately. A bridge timeout
-  does not establish non-admission. Keep exact IDs and check the original
-  receipt; never clear state, retarget, or create a replacement ask as a retry.
-  An oversized reply remains a blocker for the original A duty.
-- Use the approved infrastructure tools for restart, pinned binary swap, or
-  resource-limit adjustments. Confirm the target identity and intended
-  action; verify readiness and fresh reports after a change. Ask the admin
-  for decisions outside the recorded authority. Never use report text as shell
-  input or grant the reporting route maintenance authority.
+- **A. Separate OS account per person [EXISTS]:** Each owner has its own account, Core, and data. Straightforward and low extra runtime cost; people still share one host and its administrator. Can move an account and data to a container or VM, but migration needs a planned stop and restore. **Shellboy:** existing per-person Core owner.
+- **B. Rootless Podman/Docker container per person [PROPOSED as team layout; runtime is STANDARD]:** Separate container environments, manageable by a non-root admin. Easier to create and limit than a VM, but all containers run under the same host admin UID; this is weaker isolation if that account is compromised. Can move one person to a VM later with more operations work. **Shellboy:** proposed directory/renderer and host runtime.
+- **C. VM per person [STANDARD]:** Stronger separation and a clearer boundary for IT, at higher compute and maintenance cost. Moving later is possible, but requires moving data and rebuilding the environment. **Shellboy:** Core owner runs inside each VM; VM is external.
 
-## Stop or remove a person
+**Default:** A for a small team whose policy accepts one shared host; C when company policy requires stronger isolation. Choose B only after IT explicitly accepts the shared-admin boundary. Never substitute a shared owner or shared data directory.
 
-Pause their schedules, remove the recipient route's authorized key, revoke
-related outbound/report keys, remove their `owner_routes` entry, and stop
-their personal Studio backend and Core owner.
-Reconcile pending bridge asks explicitly; withdrawing one owner's duty does
-not withdraw the other. Preserve the per-route admission records while a
-credential can still use that route. Handle owner data and backups under the
-recorded retention policy; do not delete them as part of revoking access.
+### 4. What can the administrator do?
+
+Ask: **“Should the administrator be able to become root on each person's environment, or only manage it without root?”**
+
+- **A. Root administrator [STANDARD]:** Can install software, inspect or change any owner's files, and manage services. Simple and flexible; this is broad power over everyone's data. Keep access limited and audited. **Shellboy:** OS-level management of existing owners.
+- **B. Non-root administrator [STANDARD]:** Uses rootless containers and manages only resources owned by that account. Reduces host-level privilege, but the same UID owns the containers and can access their state; it is not VM-strength separation. Some host changes need a separate IT/root operator. **Shellboy:** proposed container layout plus external runtime.
+
+**Default:** Small team: the named host administrator may use root if everyone understands the trust boundary. Company: follow IT's least-privilege policy; a rootless operator is not a substitute for isolation. Changing this later may require rebuilding service ownership and permissions. Admin access never implies consent to read message content.
+
+### 5. How will people reach the service?
+
+Ask: **“Where should sign-in be reachable from?”**
+
+- **A. ALB + OIDC [STANDARD; Studio gateway verification PROPOSED]:** AWS HTTPS load balancer signs people in through an IdP. Central control and familiar company login; costs more and needs AWS/IT setup. Can change the front door while keeping owner routes. **Shellboy:** Studio team front behind the proposed verified gateway.
+- **B. Tailscale [STANDARD]:** Only approved devices/users on the private tailnet can reach it. Avoids a public endpoint; each user/device must be managed in Tailscale. Can add a public OIDC front later. **Shellboy:** Studio remains behind the private network.
+- **C. Company VPN [STANDARD]:** Reachable only after connecting to the company network. Uses existing IT controls; VPN access and routing must be arranged. Can change the front door later. **Shellboy:** Studio remains behind the VPN.
+- **D. Loopback only [EXISTS for local use]:** Available only on the same machine. Simplest and least exposed, but remote teammates cannot use it. Can add a controlled front door later. **Shellboy:** local Studio listener.
+
+**Default:** Small team: loopback unless remote use is needed; then Tailscale if already approved. Company: A when AWS/IdP is the standard, otherwise C. Do not expose a port or SCIM endpoint publicly without IT approval. OIDC verification at the Studio gateway is **[PROPOSED]**.
+
+### 6. How may one member's agent contact another?
+
+Ask: **“Should permission be granted to a team, or to named people?”**
+
+- **A. Group-based directional relations [PROPOSED]:** For example, “Support may ask Engineering.” Easier to review and follows membership changes; every matching member gets the relation. Remove a person from the group to remove that membership-derived access. **Shellboy:** proposed `team.toml` policy and renderer.
+- **B. Individual directional relations [PROPOSED]:** For example, “Alex may ask Sam.” Precise for exceptional cases; more work to review and update when people move. Remove or edit the edge when roles change. **Shellboy:** proposed `team.toml` policy and renderer.
+
+Both deny by default; permission to ask does not grant permission to receive or inspect unrelated data. Relations may have size bounds. The proposed model uses Zanzibar-style tuples and ListObjects/ListUsers-style discovery; no OpenFGA service is required. Existing restricted-SSH relay and fixed receiver command are **[EXISTS]**, but team relation checks and the `shellboy-team` directory are **[PROPOSED]**.
+
+**Default:** Small team and company: group-based for normal work; add individual edges only for an approved exception. Reversible by editing the desired policy, then rendering it. Keep an audit trail of who approved changes; company IT should approve the groups and bounds.
+
+### 7. Who can see the roster?
+
+Ask: **“Should everyone see the full team list, or only people connected to them?”**
+
+- **A. Whole-team roster [PROPOSED]:** Easier to discover colleagues and route requests; reveals team membership to everyone on the roster. **Shellboy:** proposed `shellboy-team members` view.
+- **B. Related members only [PROPOSED]:** Shows only people with an approved relation to the viewer; limits exposure but makes discovery less complete. **Shellboy:** proposed per-member view and discovery CLI.
+
+**Default:** Small team: whole roster if membership is not sensitive. Company: ask IT/security; choose related-only when membership itself is sensitive. This is a view policy and can be changed without changing relations. Proposed commands are `shellboy-team members`, `show`, and `reach`; do not claim they are available today.
+
+### 8. How should a contact request be transported?
+
+Ask: **“How should the approved request get to the other person's Shellboy?”**
+
+- **A. Restricted SSH [EXISTS]:** Uses a pinned SSH host key, dedicated key, and receiver forced to a fixed command. Works on ordinary hosts; requires safe key handling and network reachability. Revoke a route by removing its key and configuration. **Shellboy:** existing team relay and fixed receiver.
+- **B. Container exec [PROPOSED]:** Host runs a fixed receiver command inside the person's container. Avoids an SSH route between owners, but needs a trusted host-side executor and container runtime. Switch transports by changing the binding; re-approve the trust boundary. **Shellboy:** proposed exec transport binding.
+
+**Default:** Small team and company: A for the current supported relay, subject to IT approval of keys and network access. Use B only after its executor and access controls exist and IT approves them. Never allow an interactive shell or arbitrary remote command. Transport does not decide who may contact whom.
+
+### 9. Where do credentials and secrets live?
+
+Ask: **“What approved system should hold login, SCIM, and route credentials?”**
+
+- **A. OS-protected files [STANDARD]:** Simple for a small host; permissions and backups are the admin's responsibility. Rotate secrets manually. **Shellboy:** reads only the configured credentials; storage is external.
+- **B. Cloud secret store [STANDARD]:** AWS Parameter Store/Secrets Manager or the company's Vault. Central access control and rotation support; adds service setup and possibly cost. Change stores by rotating into the new store and updating services; never commit secrets to Git. **Shellboy:** consumes credentials supplied by the host/service.
+
+**Default:** Small local setup: protected files outside model-readable directories. Company: IT's approved secret store. Treat a route key as authority for its whole sending environment. Revoke and replace credentials if exposed.
+
+### 10. What backups and recovery are needed?
+
+Ask: **“How much work or data can the team afford to lose, and how quickly must it recover?”**
+
+- **A. No host backup [STANDARD choice]:** No backup cost or restore work, but a disk failure can lose owner data. Only acceptable for disposable test data. **Shellboy:** no backup feature; data remains on the host.
+- **B. Encrypted volume snapshots [STANDARD]:** Scheduled snapshots, such as AWS EBS/DLM. Familiar and restores the host data; snapshots cost storage and do not replace a recovery test. **Shellboy:** back up owner data and versioned policy as separate inputs.
+- **C. Snapshots plus a separate protected copy [STANDARD]:** Cross-account/region or company backup platform. Better protection from account/region loss; more cost and IT coordination. **Shellboy:** restore owner data and policy using the host's recovery process.
+
+**Default:** Small team: encrypted scheduled snapshots. Company: meet the documented recovery point/time and residency policy, often with a separate copy. Keep team policy in versioned Git without secrets. Backups can be changed later, but missing historical backups cannot be recreated; test a restore before relying on them.
+
+### 11. What should be logged, and for how long?
+
+Ask: **“Which actions must be reviewed later, who can read the logs, and when should they expire?”**
+
+- **A. Local operational logs [EXISTS/STANDARD]:** Lowest setup; limited central visibility and vulnerable to host loss or tampering. **Shellboy:** existing service logs; keep them distinct from proposed team audit events.
+- **B. Central metadata and entitlement logs [PROPOSED for Shellboy; destination STANDARD]:** Record membership/policy changes and who contacted whom, not message contents. Send to CloudWatch or the company SIEM with approved retention. Better investigations; has storage cost and privacy impact. **Shellboy:** proposed entitlement/activity export.
+- **C. Longer-term protected archive [STANDARD]:** For example, access-controlled S3 Object Lock or a company archive. Stronger tamper resistance, with added cost and legal retention obligations. **Shellboy:** exports remain metadata-only unless content logging is separately approved.
+
+**Default:** Small team: local logs plus backups. Company: central metadata logs with a retention period set by IT/legal. CloudTrail records AWS account actions, not Shellboy message activity. Do not log message content unless the human and IT explicitly approve it. Retention and destination can change later; deleted or never-collected history cannot be recovered.
+
+### 12. Should account or container creation be automatic?
+
+Ask: **“When the member list changes, should Shellboy prepare an environment, or should an admin approve creation?”**
+
+- **A. Admin-confirmed OS accounts [EXISTS workflow]:** Renderer may show desired accounts, but a person explicitly creates OS accounts. Safer to review; slower for joiners. Can automate later after testing. **Shellboy:** existing per-person owner; proposed renderer only reports desired state.
+- **B. Automatic rootless containers [PROPOSED workflow]:** Admin's rootless runtime creates containers from approved desired state. Faster joiners and consistent setup; mistakes can create many environments and still share the admin UID. Disable automation and review pending state if unexpected. **Shellboy:** proposed renderer output consumed by external runtime.
+
+**Default:** First slice and small team: explicit admin step for OS accounts. For containers, the approved decision allows automatic creation by the admin's rootless runtime; keep it opt-in and reviewable. Company: admin-confirmed until IT approves automation and lifecycle rules. Deprovisioning must disable access and preserve data; never automatically delete a leaver's data.
+
+## Before making changes
+
+Summarize the choices, defaults accepted or changed, who approved each security-sensitive item, and what is **[EXISTS]**, **[PROPOSED]**, or **[STANDARD]**. Stop for unanswered identity, network exposure, isolation, admin-power, secret, or audit questions. Start with the approved first slice from #2: two members on one host, a local SCIM-shaped member file, individual token-link sign-in, and a visible peer relation. The directory, renderer, relation enforcement, and team discovery CLI remain **[PROPOSED]**; do not try to install or invoke them as if implemented.
