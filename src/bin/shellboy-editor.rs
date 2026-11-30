@@ -36,7 +36,8 @@ fn plan_request() -> Result<Value, &'static str> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
-    let request = match Args::parse().command {
+    let command = Args::parse().command;
+    let request = match command {
         Command::Ping => Ok(json!({"method":"ping","params":{}})),
         Command::Plan => plan_request(),
     };
@@ -44,7 +45,14 @@ async fn main() -> ExitCode {
         Ok(request) => editor_channel::request(request).await,
         Err(code) => Err(code),
     }
-    .unwrap_or_else(|code| json!({"ok":false,"error":{"code":code}}));
+    .unwrap_or_else(|code| {
+        let code = match (command, code) {
+            (Command::Plan, "reply_unknown") => "publication_unknown",
+            (Command::Ping, "reply_unknown") => "no_editor",
+            (_, code) => code,
+        };
+        json!({"ok":false,"error":{"code":code}})
+    });
     println!("{reply}");
     if reply["ok"] == true {
         ExitCode::SUCCESS
