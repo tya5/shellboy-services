@@ -1,0 +1,52 @@
+# Shellboy Services v0.2.0
+
+Release candidate. Changes since Services v0.1.0, based on Services main at
+`f6d0fb14d0dc6463f3a58ef171c10dfa0d6dc789`. Core versions below apply per
+integration; upgrading the Services package does not upgrade Core.
+
+## English
+
+| Change | Core requirement | Scripted and real-world evidence |
+| --- | --- | --- |
+| `shellboy-team --help` and empty invocation now show route usage without configuration. | None for help. Use Core v0.20.0 or later for team workflows using named recipients. | CLI tests cover usage without configuration. No live team host is needed for help. |
+| Slack Socket Mode bot mentions and Teams Bot Connector messages can become Thread asks. The connector saves confirmed admission before acknowledging, recovers redelivery by its original operation ID, and does not repeat an uncertain outbound post. See the [Slack](../recipes/slack-chat/README.md) and [Teams](../recipes/teams-chat/README.md) recipes. | Core v0.19.0 or later for the direct Thread routes in these recipes. | Loopback transport, fake Core, and receipt-store witnesses cover intake and recovery. No real Slack workspace or Teams tenant was tested. |
+| ACP v1 bridge for Zed ([#11], [#13]): prompt, live text and shell output, Turn-only Stop, project-scoped listing, bounded load, Close without interrupt, and resume without replay. | **Core v0.19.0 exactly**: this bridge checks IPC 61 and does not accept Core v0.20.0's IPC 71. | The [scripted ACP client](acp-zed.md) passed on macOS arm64 with a disposable Core owner and fake model. Real Zed rendering, Stop, project listing, load notice, and resume are pending [#19]. Question forms ([#16]) are not in this candidate. |
+| MCP stdio negotiation ([#9]) requests `2025-11-25`, validates the selected version, and accepts supported older revisions through `2024-11-05`. | None for standalone MCP commands; server/runtime prerequisites are separate. | Scripted negotiation includes the `2024-11-05` fallback. In [macOS real-server trials](../recipes/playwright-mcp/REAL-SERVER-TRIAL.md), Playwright `0.0.40` selected `2025-06-18`; Chrome DevTools `1.14.0` and Context7 `4.9.1` selected `2025-11-25`. Listing, schema, and sample calls worked in stdio. An external Streamable HTTP client also navigated and took a snapshot with Playwright; the HTTP schema check was not recorded. Linux and Windows were not tried in these trials. |
+| [Office documents recipe](../recipes/office-documents/SKILL.md): local extraction, editing, and conversion using copies and separate outputs. | No Core version floor for the local tools. | Synthetic document smoke checks ran with real tools on macOS arm64, including spreadsheet recalculation and selected PDF exports. A Windows 11 work PC and real Office/OneDrive workflows were not verified. |
+| Obsidian ([#6]): proposed official CLI and Markdown/Docs workflow, not shipped in this candidate. | No Services or Core runtime requirement for the standalone Obsidian CLI. The proposed Docs workflow is not validated here. | No scripted vault workflow passed. The official CLI was not available for the recorded local check; a test on a vault copy remains in [#19]. |
+| [Team-admin decision guide](../recipes/team-admin/SKILL.md) and [Studio runbook](../recipes/team-admin/studio-provisioning.md) separate identity, membership, owner isolation, and contact policy. Unix front and OIDC trial scripts exercise provisioning, routing, and sign-out. | Core v0.20.0 or later for named-recipient team workflows; Studio provisioning also needs the compatible Studio/Core pair specified in the runbook. | The hosted synthetic multi-owner and OIDC fixtures are not a real company IdP or production deployment. |
+| [Transactional directory](team-directory.md) ([#3]): Linux/macOS service with private SQLite, UID-bound Unix sockets, atomic member/policy publication, and saved receipt recovery. New managed asks fail closed without the directory; no live file fallback. Windows remains a sender, not a directory host. | Core v0.20.0 or later for the managed named-recipient relay. Directory administration itself does not call Core. | Scripted relay tests cover policy and receipt recovery at Core admission boundaries; platform coverage includes Windows refusal of live directory commands. A two-member EC2 host trial is pending [#19]. |
+
+These observations describe the features and fixtures on the source baseline,
+not a new run on the release candidate. No behavioral tests were run as part of
+release preparation. [#19] tracks real-machine checks; passing scripts do not
+count as those checks.
+
+## 日本語
+
+これはリリース候補です。Services v0.1.0 以降、Services main の
+`f6d0fb14d0dc6463f3a58ef171c10dfa0d6dc789` までの変更をまとめています。
+Core の要件は連携機能ごとに異なります。Services を更新しても Core は更新されません。
+
+| 変更 | Core の要件 | スクリプト検証・実機確認 |
+| --- | --- | --- |
+| `shellboy-team --help` と引数なしの起動で、設定なしでも経路ごとの使い方を表示します。 | ヘルプ表示には不要です。名前付き受信先を使うチーム連携は Core v0.20.0 以上が必要です。 | 設定なしのヘルプ表示を CLI テストで確認しています。実チーム環境は不要です。 |
+| Slack Socket Mode のボット宛てメンションと Teams Bot Connector のメッセージを Thread への依頼にできます。受理を保存してから応答し、再配信は元の操作 ID で復旧します。送信結果が不明な投稿は繰り返しません。[Slack](../recipes/slack-chat/README.md)・[Teams](../recipes/teams-chat/README.md) の手順を参照してください。 | 手順にある Thread への直接ルーティングは Core v0.19.0 以上。 | ループバックの通信、模擬 Core、受理記録ストアで受信と復旧を確認しています。実際の Slack ワークスペースや Teams テナントでは未確認です。 |
+| Zed 用 ACP v1 ブリッジ（[#11]、[#13]）。プロンプト送信、テキストとシェル出力の逐次表示、Turn だけを止める Stop、プロジェクト別一覧、範囲を限定した読み込み、中断しない Close、再送しない再開に対応します。 | **Core v0.19.0 専用**です。IPC 61 を要求するため Core v0.20.0 の IPC 71 は使えません。 | macOS arm64 で、一時 Core オーナーと模擬モデルを使った[スクリプト](acp-zed.md)は合格しました。Zed での表示、Stop、一覧、読み込み時の通知、再開は [#19] で未確認です。質問フォーム（[#16]）はこの候補に含みません。 |
+| MCP の stdio バージョン交渉（[#9]）。`2025-11-25` を提示し、サーバーが選んだ版を検証します。対応する旧版は `2024-11-05` までです。 | 単独の MCP コマンドには不要です。サーバーや実行環境の要件は別です。 | スクリプトで `2024-11-05` の選択を確認しました。[macOS 実サーバー試験](../recipes/playwright-mcp/REAL-SERVER-TRIAL.md)では Playwright `0.0.40` が `2025-06-18`、Chrome DevTools `1.14.0` と Context7 `4.9.1` が `2025-11-25` を選択し、stdio で一覧・スキーマ・サンプル呼び出しが動作しました。Playwright の外部 Streamable HTTP クライアントでもページ移動とスナップショットは成功しましたが、HTTP のスキーマ確認は記録されていません。Linux と Windows の実サーバー試験は未実施です。 |
+| [Office 文書レシピ](../recipes/office-documents/SKILL.md)。原本のコピーと別の出力先を使い、ローカルで抽出・編集・変換します。 | ローカルツールに Core の最低バージョン要件はありません。 | macOS arm64 で実ツールと合成文書を使い、表計算の再計算や一部の PDF 変換を確認しました。Windows 11 の業務端末や実際の Office・OneDrive 運用は未確認です。 |
+| Obsidian（[#6]）。公式 CLI と Markdown/Docs を使う手順は提案段階で、この候補に含みません。 | Obsidian CLI 単体に Services や Core は不要です。Docs 連携案はここでは未検証です。 | vault 操作を検証したスクリプトはありません。記録されたローカル環境では公式 CLI を利用できず、vault のコピーでの確認は [#19] に残っています。 |
+| [チーム管理ガイド](../recipes/team-admin/SKILL.md)と [Studio 運用手順](../recipes/team-admin/studio-provisioning.md)。本人確認、所属、オーナーの分離、連絡ポリシーを個別に扱います。Unix フロントと OIDC の試験では構成、ルーティング、サインアウトを検証します。 | 名前付き受信先のチーム連携は Core v0.20.0 以上。Studio の構成には手順で指定された互換性のある Studio/Core の組み合わせも必要です。 | ホスト上の合成データによる複数オーナー・OIDC 試験であり、実際の企業 IdP や本番環境での確認ではありません。 |
+| [トランザクション型ディレクトリ](team-directory.md)（[#3]）。Linux/macOS 上の非公開 SQLite と UID を照合する Unix ソケットを使い、メンバー情報とポリシーを一括確定し、保存した受理記録から復旧します。ディレクトリ停止時、新規の管理対象依頼は拒否し、ファイルには切り替えません。Windows は送信側として利用できますが、ディレクトリはホストできません。 | 管理対象の名前付き受信先へのリレーは Core v0.20.0 以上。ディレクトリ管理自体は Core を呼び出しません。 | ポリシーと Core 受理前後の記録復旧をスクリプトで検証し、Windows ではライブ用コマンドを拒否することをテストします。2 人での EC2 実機試験は [#19] に残っています。 |
+
+表の検証記録はベースとなる機能と試験のもので、リリース候補での再実行結果では
+ありません。この準備作業では動作テストを実行していません。実機確認は [#19] で
+追跡しており、スクリプトの合格では代替できません。
+
+[#3]: https://github.com/tya5/shellboy-services/issues/3
+[#6]: https://github.com/tya5/shellboy-services/issues/6
+[#9]: https://github.com/tya5/shellboy-services/issues/9
+[#11]: https://github.com/tya5/shellboy-services/issues/11
+[#13]: https://github.com/tya5/shellboy-services/issues/13
+[#16]: https://github.com/tya5/shellboy-services/issues/16
+[#19]: https://github.com/tya5/shellboy-services/issues/19
