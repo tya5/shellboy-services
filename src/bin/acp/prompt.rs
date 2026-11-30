@@ -295,7 +295,7 @@ impl Display {
     fn shell_page(&mut self, id: &str, fact: Value, page: &Value) -> Result<()> {
         if page["raw_bytes"] != 0 {
             let data = page["text"].as_str().ok_or("Missing shell output text")?;
-            let cursor = string(&page, "cursor")?;
+            let cursor = string(page, "cursor")?;
             if self.shells[id].cursor.as_deref() == Some(cursor) {
                 return Err("Shell output cursor did not advance".into());
             }
