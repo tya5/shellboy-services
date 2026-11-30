@@ -37,6 +37,7 @@ struct Config {
     app_token_file: PathBuf,
     bot_token_file: PathBuf,
     team: String,
+    replay_window_hours: u64,
     channels: BTreeMap<String, String>,
 }
 
@@ -91,6 +92,7 @@ async fn run(args: Args) -> Result<()> {
     ]
     .iter()
     .any(|p| !p.is_absolute())
+        || cfg.replay_window_hours < state::MIN_REPLAY_WINDOW_HOURS
         || cfg.channels.is_empty()
         || cfg.channels.len() > 64
         || !slack::id(&cfg.team)
@@ -185,6 +187,9 @@ async fn bridge(
                     }
                 }
                 _ = tick.tick() => {
+                    if let Err(cause) = state::now().and_then(|now| store.prune(now, cfg.replay_window_hours)) {
+                        eprintln!("shellboy-chat: {cause}");
+                    }
                     if let Err(cause) = replies(owner, slack, &mut store).await {
                         eprintln!("shellboy-chat: {cause}");
                     }
@@ -204,6 +209,21 @@ async fn accept(
     let Some(mention) = slack::mention(payload, &cfg.team) else {
         return Ok(());
     };
+    accept_mention(cfg, owner, store, mention, state::now()?).await
+}
+
+async fn accept_mention(
+    cfg: &Config,
+    owner: &impl Owner,
+    store: &mut Store,
+    mention: slack::Mention<'_>,
+    now: u64,
+) -> Result<()> {
+    let created = mention
+        .ts
+        .split_once('.')
+        .and_then(|(seconds, _)| seconds.parse().ok())
+        .ok_or("Invalid Slack timestamp")?;
     let digest = Sha256::digest(format!("{}:{}:{}", cfg.team, mention.channel, mention.ts));
     let key = format!("{digest:x}");
     if let Some(entry) = store.entries.get(&key) {
@@ -214,6 +234,10 @@ async fn accept(
         let Some(thread) = cfg.channels.get(mention.channel) else {
             return Ok(());
         };
+        if !store.fresh(created, now, cfg.replay_window_hours) {
+            return Ok(());
+        }
+        store.prune(now, cfg.replay_window_hours)?;
         if store.entries.len() >= state::MAX_ENTRIES {
             return Err("Chat state is full; stop and reconcile before accepting more events");
         }
@@ -222,6 +246,7 @@ async fn accept(
         store.set(
             key.clone(),
             Entry {
+                created,
                 thread: thread.clone(),
                 operation: format!("{epoch}:slack-{key}"),
                 channel: mention.channel.into(),

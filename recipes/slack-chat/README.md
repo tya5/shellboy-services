@@ -31,6 +31,7 @@ history, relay attachments, or support Teams.
   "state_dir": "/srv/chat/state",
   "app_token_file": "/srv/chat/private/app-token",
   "bot_token_file": "/srv/chat/private/bot-token",
+  "replay_window_hours": 25,
   "team": "T0123456789",
   "channels": { "C0123456789": "YOUR_FULL_SHELLBOY_THREAD_ID" }
 }
@@ -68,9 +69,7 @@ boundaries and a note. An uncertain or partial Slack post is not automatically
 repeated; compare the saved `posting` entry to the destination thread before
 manual reconciliation. `chat.json` stores identifiers, route and status only.
 Use one bridge per state directory and preserve that directory across restarts.
-Intake refuses when it reaches 4,096 entries or the state size limit; operators
-must reconcile and archive the state with the bridge stopped, not delete
-undelivered entries or discard deduplication data while events can redeliver.
+Set `replay_window_hours` to at least **25**: [Slack's Delayed Events option](https://docs.slack.dev/apis/events-api/#delayed-events-retry) adds hourly retries for 24 hours after the initial retries; the extra hour is margin for initial retries and clock skew. This is a local age limit measured from the Slack message timestamp, not a Slack delivery guarantee. Longer incident delays can exceed it. Unseen messages outside the window are acknowledged without starting a request. Completed entries expire; unresolved asks and uncertain posts do not. The store saves its retirement boundary so a clock rollback or a larger window cannot readmit pruned messages. Keep the state directory across restarts; the capacity guard still applies to recent and unresolved entries.
 
 Validation: loopback Socket Mode and fake Core fixture. Real Slack workspace
 and deployment on a real Windows or EC2 host: **not run**.

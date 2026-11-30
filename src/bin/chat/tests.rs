@@ -110,7 +110,7 @@ async fn socket_redelivery_replays_slow_ask_and_restart_posts_saved_reply() {
         let base = UrlForTest::http(&listener);
         let (posts, mut posted) = mpsc::unbounded_channel();
         let api = tokio::spawn(api(listener, format!("ws://{}/", socket.local_addr().unwrap()), posts));
-        let cfg = Arc::new(Config { core:PathBuf::new(), data_dir:PathBuf::new(), core_config:PathBuf::new(), state_dir:state.path().into(), app_token_file:PathBuf::new(), bot_token_file:PathBuf::new(), team:"T1".into(),channels:BTreeMap::from([("C1".into(),"thread-1".into())]) });
+        let cfg = Arc::new(Config { core:PathBuf::new(), data_dir:PathBuf::new(), core_config:PathBuf::new(), state_dir:state.path().into(), app_token_file:PathBuf::new(), bot_token_file:PathBuf::new(), team:"T1".into(),replay_window_hours:25,channels:BTreeMap::from([("C1".into(),"thread-1".into())]) });
         let core = Arc::new(FakeCore::default());
         let start = || {
             let (cfg, core, base) = (cfg.clone(),core.clone(),base.clone());
@@ -121,7 +121,8 @@ async fn socket_redelivery_replays_slow_ask_and_restart_posts_saved_reply() {
         };
         let first = start();
         let mut ws = tokio_tungstenite::accept_async(socket.accept().await.unwrap().0).await.unwrap();
-        let event = |id| Message::Text(json!({"type":"events_api","envelope_id":id,"payload":{"type":"event_callback","team_id":"T1","event":{"type":"app_mention","user":"U1","channel":"C1","ts":"100.002","thread_ts":"100.001","text":"fixture request"}}}).to_string().into());
+        let created = format!("{}.002", state::now().unwrap());
+        let event = |id| Message::Text(json!({"type":"events_api","envelope_id":id,"payload":{"type":"event_callback","team_id":"T1","event":{"type":"app_mention","user":"U1","channel":"C1","ts":created,"thread_ts":"100.001","text":"fixture request"}}}).to_string().into());
         ws.send(event("first")).await.unwrap();
         core.started.notified().await;
         ws.send(event("retry")).await.unwrap();
@@ -156,4 +157,92 @@ impl UrlForTest {
     fn http(listener: &TcpListener) -> url::Url {
         url::Url::parse(&format!("http://{}/api/", listener.local_addr().unwrap())).unwrap()
     }
+}
+
+#[tokio::test]
+async fn expired_finished_receipts_free_capacity_without_readmitting_old_mentions() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        core: PathBuf::new(),
+        core_config: PathBuf::new(),
+        data_dir: PathBuf::new(),
+        state_dir: dir.path().into(),
+        app_token_file: PathBuf::new(),
+        bot_token_file: PathBuf::new(),
+        team: "T1".into(),
+        replay_window_hours: 25,
+        channels: BTreeMap::from([("C1".into(), "thread-1".into())]),
+    };
+    let core = FakeCore::default();
+    let mut store = Store::open(dir.path()).unwrap();
+    let now = 200_000;
+    let old = now - 25 * 3600;
+    let old_ts = format!("{old}.001");
+    let key = format!("{:x}", Sha256::digest(format!("T1:C1:{old_ts}")));
+    let entry = |phase| Entry {
+        created: old,
+        thread: "thread-1".into(),
+        operation: "test.0:saved".into(),
+        channel: "C1".into(),
+        parent: "100.001".into(),
+        phase,
+    };
+    for index in 0..state::MAX_ENTRIES - 4 {
+        store
+            .entries
+            .insert(index.to_string(), entry(Phase::Finished));
+    }
+    store.set(key, entry(Phase::Finished)).unwrap();
+    store
+        .set("admitting".into(), entry(Phase::Admitting))
+        .unwrap();
+    store
+        .set(
+            "waiting".into(),
+            entry(Phase::Waiting {
+                message: "waiting-id".into(),
+            }),
+        )
+        .unwrap();
+    store
+        .set(
+            "uncertain".into(),
+            entry(Phase::Posting {
+                message: "uncertain-id".into(),
+            }),
+        )
+        .unwrap();
+    let mention = |ts| slack::Mention {
+        channel: "C1",
+        ts,
+        parent: ts,
+        text: "fixture request",
+    };
+    let fresh = format!("{now}.001");
+    core.release.notify_one();
+    assert_eq!(
+        accept_mention(&cfg, &core, &mut store, mention(&fresh), now).await,
+        Err("Fixture lost first receipt")
+    );
+    assert_eq!(
+        accept_mention(&cfg, &core, &mut store, mention(&fresh), now).await,
+        Ok(())
+    );
+    drop(store);
+    let mut store = Store::open(dir.path()).unwrap();
+    let mut wider = cfg;
+    wider.replay_window_hours = 48;
+    accept_mention(&wider, &core, &mut store, mention(&old_ts), now)
+        .await
+        .unwrap();
+    assert_eq!(core.messages.lock().unwrap().len(), 1);
+    assert!(matches!(store.entries["admitting"].phase, Phase::Admitting));
+    assert!(matches!(
+        store.entries["waiting"].phase,
+        Phase::Waiting { .. }
+    ));
+    assert!(matches!(
+        store.entries["uncertain"].phase,
+        Phase::Posting { .. }
+    ));
 }
