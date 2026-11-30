@@ -84,6 +84,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127
     acp = None
     release_fd = None
     interrupt_fd = None
+    opening_fd = None
     try:
         assert lines(owner.stdout).get(timeout=15)['event'] == 'ready'
         def cli(*args):
@@ -110,6 +111,11 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127
         slow_target = root / 'slow-target'
         interrupt_seen = root / 'interrupt-seen'
         interrupt_release = root / 'interrupt-release'
+        hold_open = root / 'hold-open'
+        opening_seen = root / 'opening-seen'
+        opening_release = root / 'opening-release'
+        os.mkfifo(opening_seen)
+        os.mkfifo(opening_release)
         os.mkfifo(interrupt_seen)
         os.mkfifo(interrupt_release)
         os.mkfifo(admitted)
@@ -128,6 +134,14 @@ if argv[2:4] == ['message', 'send']:
             gate.read(1)
     sys.stdout.buffer.write(result.stdout)
     sys.exit(result.returncode)
+if argv[2:5] == ['thread', 'get', '--thread']:
+    hold = pathlib.Path({str(hold_open)!r})
+    if hold.exists() and hold.read_text() == argv[5]:
+        hold.unlink()
+        with open({str(opening_seen)!r}, 'w') as ready:
+            json.dump(argv[5], ready)
+        with open({str(opening_release)!r}, 'rb') as gate:
+            gate.read(1)
 if argv[2:5] == ['turn', 'interrupt', '--turn']:
     target = pathlib.Path({str(slow_target)!r})
     if target.exists() and target.read_text() == argv[5]:
@@ -152,6 +166,12 @@ os.execv(core, [core, *argv])
                 interrupts_seen.put(json.load(ready))
         threading.Thread(target=read_interrupt, daemon=True).start()
         interrupt_fd = os.open(interrupt_release, os.O_RDWR)
+        openings_seen = queue.Queue()
+        def read_opening():
+            with opening_seen.open() as ready:
+                openings_seen.put(json.load(ready))
+        threading.Thread(target=read_opening, daemon=True).start()
+        opening_fd = os.open(opening_release, os.O_RDWR)
         acp = subprocess.Popen([bridge, '--shellboy', str(adapter), '--data-dir', str(data)], env=env,
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         output = lines(acp.stdout)
@@ -219,6 +239,24 @@ os.execv(core, [core, *argv])
         tx('session/resume', attach, 13)
         assert rx() == dict(jsonrpc='2.0', id=13, result={})
         assert cli('thread', 'get', '--thread', existing)['title'] == 'Outside editor'
+        # Retire a held attachment, then resume the same Thread without waiting for
+        # the retired effect, its request error, or any Core completion.
+        tx('session/close', dict(sessionId=existing), 29)
+        assert rx()['id'] == 29
+        hold_open.write_text(existing)
+        tx('session/load', attach, 30)
+        assert openings_seen.get(timeout=10) == existing
+        batch = [dict(jsonrpc='2.0', id=31, method='session/close', params=dict(sessionId=existing)),
+                 dict(jsonrpc='2.0', id=32, method='session/resume', params=attach)]
+        acp.stdin.write(''.join(json.dumps(frame) + '\n' for frame in batch).encode())
+        acp.stdin.flush()
+        replies = {}
+        while replies.keys() != {30, 31, 32}:
+            frame = output.get(timeout=10)
+            assert frame.get('id') in (30, 31, 32), frame
+            replies[frame['id']] = frame
+        assert 'error' in replies[30], replies[30]
+        assert replies[31]['result'] == replies[32]['result'] == {}, replies
         session = existing
         prompt(3, 'ACP text fixture')
         text = ''
@@ -364,6 +402,8 @@ os.execv(core, [core, *argv])
         allow_slow_interrupt.set()
         if interrupt_fd is not None:
             os.close(interrupt_fd)
+        if opening_fd is not None:
+            os.close(opening_fd)
         if release_fd is not None:
             os.close(release_fd)
         if acp is not None and acp.poll() is None:
