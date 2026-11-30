@@ -233,8 +233,12 @@ reads only the committed directory revision. This is not a member runtime API.
 | Binding missing, directory unavailable, or exact recipient not confirmed | No fallback; the bridge does not authorize a read or a reply from discovery. |
 
 Keep the helpers and their configs at fixed paths on an admin-owned read-only
-mount. Mount the directional receiver socket read-only in the destination
-container and configure its expected host-side peer UID. Use the existing
+mount. Put the directional receiver socket in its own protected, service-owned
+parent directory and bind-mount that directory read-only in the destination
+container. Mount the directory, not the socket file, so the replacement socket
+is visible after the directory service restarts. Keep the mounted directory
+itself in place across restarts. Point `directory_socket` at the socket inside
+that mount and configure the expected host-side peer UID. Use the existing
 private receiver submission lock directory. Do not mount the relay socket or
 container runtime socket into member containers. The relay invokes only
 `exec -i -- CONTAINER BINARY MODE CONFIG` with framed stdin. `MODE` is
@@ -255,7 +259,11 @@ there is no compatibility fallback. Real rootless Podman and Docker were not run
 | バインドやディレクトリが利用できない、または宛先を確認できない | 代替経路はありません。一覧から読み取りや返信を許可しません。 |
 
 ヘルパーと設定は管理者所有の読み取り専用マウントに置きます。宛先のコンテナに
-は方向専用の受信ソケットだけを読み取り専用でマウントし、ホスト側で見える UID
-を設定します。転送用やランタイム用のソケットはメンバーのコンテナに渡しません。
+は方向専用の受信ソケットを置く、サービス所有の保護された親ディレクトリだけを
+読み取り専用でマウントします。ソケットファイル自体ではなく親ディレクトリを
+マウントし、サービスを再起動してもそのディレクトリは維持してください。再作成
+されたソケットがコンテナから見えるようになります。`directory_socket` には
+マウント内のソケットを指定し、ホスト側で見える UID を設定します。転送用や
+ランタイム用のソケットはメンバーのコンテナに渡しません。
 シェルも PTY も使いません。宛先の確認には Core v0.20.0 が必要です。実機の
 rootless Podman と Docker は未検証です。

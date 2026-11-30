@@ -113,9 +113,11 @@ Ask: **“Should everyone see the full team list, or only people connected to th
 Ask: **“How should the approved request get to the other person's Shellboy?”**
 
 - **A. Restricted SSH [EXISTS]:** Uses a pinned SSH host key, dedicated key, and receiver forced to a fixed command. Works on ordinary hosts; requires safe key handling and network reachability. Revoke a route by removing its key and configuration. **Shellboy:** existing team relay and fixed receiver.
-- **B. Container exec [PROPOSED]:** Host runs a fixed receiver command inside the person's container. Avoids an SSH route between owners, but needs a trusted host-side executor and container runtime. Switch transports by changing the binding; re-approve the trust boundary. **Shellboy:** proposed exec transport binding.
+- **B. Container exec [EXISTS in the #17 change; fake runtime verified]:** The admin host relay reads a committed directory binding and runs fixed helper commands inside existing containers. Container creation and orchestration are out of scope. Requires tagged Core v0.20.0 with the exact `message get` named-recipient field; real rootless Podman and Docker have not been verified. Re-approve the trust boundary before changing transports.
 
-**Default:** Small team and company: A for the current supported relay, subject to IT approval of keys and network access. Use B only after its executor and access controls exist and IT approves them. Never allow an interactive shell or arbitrary remote command. Transport does not decide who may contact whom.
+  コンテナの exec 転送は #17 で実装済みで、模擬ランタイムで確認しました。コンテナの作成・管理は対象外です。タグ付き Core v0.20.0 が必要で、実機の rootless Podman と Docker は未検証です。
+
+**Default:** Small team and company: A for the current supported relay, subject to IT approval of keys and network access. Use B only after the tagged Core prerequisite is met and IT approves the host executor and its access controls. Never allow an interactive shell or arbitrary remote command. Transport does not decide who may contact whom.
 
 ### 9. Where do credentials and secrets live?
 
