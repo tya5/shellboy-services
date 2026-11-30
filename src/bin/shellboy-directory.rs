@@ -59,9 +59,36 @@ enum Action {
     },
 }
 
+#[derive(Debug)]
+struct UnsupportedLivePlatform;
+
+impl std::fmt::Display for UnsupportedLivePlatform {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("unsupported_platform: live directory mode requires Linux or macOS")
+    }
+}
+
+impl std::error::Error for UnsupportedLivePlatform {}
+
+impl Action {
+    fn check_platform(&self) -> Result<(), UnsupportedLivePlatform> {
+        if cfg!(any(target_os = "linux", target_os = "macos"))
+            || matches!(self, Self::Render { .. })
+        {
+            Ok(())
+        } else {
+            Err(UnsupportedLivePlatform)
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let action = Args::parse().command;
+    if let Err(error) = action.check_platform() {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
     let result = match action {
         Action::Render {
             members,

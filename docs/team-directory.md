@@ -151,7 +151,9 @@ Studio のログインは検証していません。
 ## Live directory and SCIM / ライブディレクトリと SCIM
 
 `render` still writes a new staging directory; it does not change admission on
-its own. To manage live files on one host, run `publish`, `serve`, `disable
+its own. The live directory host must run Linux or macOS. Windows members can
+still use their PCs as clients, but live commands on Windows return
+`unsupported_platform`. To manage live files on one host, run `publish`, `serve`, `disable
 MEMBER`, and `enable MEMBER` with the same absolute `--members`, `--policy`,
 `--output`, and `--state` paths. Each command takes `--actor LABEL`; for `serve`
 this is the configured name of the bearer client, not a request header. Keep
@@ -168,7 +170,10 @@ and do not replace its lock file. The local JSON source still works without an
 IdP. Do not edit it while `serve` or another directory writer is active.
 
 `render` は従来どおり新しいステージング先に書き込み、それだけではアクセスの
-可否を変えません。同一ホストでライブ出力を管理するには、`publish`、`serve`、
+可否を変えません。ライブディレクトリを運用するホストには Linux または macOS が
+必要です。メンバーは Windows PC をクライアントとして使えますが、Windows 上で
+ライブ用コマンドを実行すると `unsupported_platform` が返ります。
+同一ホストでライブ出力を管理するには、`publish`、`serve`、
 `disable MEMBER`、`enable MEMBER` に同じ絶対パスの `--members`、`--policy`、
 `--output`、`--state` を指定します。`--actor LABEL` は監査用の名前で、`serve`
 では設定済みクライアントの名前です。リクエストヘッダーは使いません。入力と
@@ -214,10 +219,10 @@ atomically replaced individually and obsolete generated routes removed. The priv
 with the source and policy needed to recover it. The directory syncs this
 checksummed record before replacing live files; success means all replacements
 also completed. If I/O interrupts publication, the next directory operation
-finishes the same logged revision before doing new work. The applied revision
-includes a checkpoint so this reads only the applied frame and pending tail; it
-retains the earlier audit history. It discards and reports
-an incomplete unacknowledged tail; it does not guess or rewrite an acknowledged
+syncs the checkpoint directory before adopting the checkpoint, then replays
+every complete pending record in order before doing new work. It reads only the
+applied frame and pending tail and retains the earlier audit history. It
+discards and reports an incomplete or bad-checksum unacknowledged tail; it does not guess or rewrite an acknowledged
 transition. Keep ingress closed if revocation cannot be confirmed. Back up and
 protect the private state, which includes personal data.
 
@@ -231,9 +236,11 @@ SCIM の無効化または管理者による拒否で、Studio の割り当て�
 に差し替えた後、不要になった経路を削除します。非公開の
 `entitlements.wal` には、操作主体と変更前後の状態、復旧に必要な入力とポリシーを
 記録します。チェックサム付きの記録を同期してから生成物を差し替え、すべて完了
-してから成功を返します。I/O エラーで中断した場合は、次の処理の前に同じ記録を
-使って復旧します。適用済みの位置を記録し、適用済みの行とその後の末尾だけを
-確認します。以前の監査履歴は保持します。未確認の不完全な末尾は取り除いて報告し、完了した記録は変更
+してから成功を返します。I/O エラーで中断した場合は、チェックポイントの親
+ディレクトリを同期してから適用済みの位置を採用し、未適用の完全な記録を
+順に適用してから新しい処理を行います。適用済みの行とその後の末尾だけを
+確認し、以前の監査履歴は保持します。未確認の不完全な末尾やチェックサムが
+一致しない末尾は取り除いて報告し、完了した記録は変更
 しません。アクセス停止を確認できない間は入口を閉じ、個人情報を含む非公開の
 状態ディレクトリは保護してバックアップしてください。
 

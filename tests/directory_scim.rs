@@ -1,3 +1,5 @@
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+
 use reqwest::{Client, Method, StatusCode};
 use serde_json::{Value, json};
 use std::{

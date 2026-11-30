@@ -36,7 +36,6 @@ pub(super) struct Checkpoint {
 pub(super) struct Log {
     file: File,
     pub last: Option<Record>,
-    pub last_offset: u64,
 }
 
 impl Log {
@@ -48,7 +47,6 @@ impl Log {
             .map_err(|_| "cannot inspect entitlement log")?
             .len();
         let mut last = None;
-        let mut last_offset = 0;
         if let Some(checkpoint) = applied {
             file.seek(SeekFrom::Start(checkpoint.offset))
                 .map_err(|_| INCONSISTENT)?;
@@ -61,38 +59,44 @@ impl Log {
                 return Err(INCONSISTENT);
             }
             last = Some(record);
-            last_offset = checkpoint.offset;
         }
-        let offset = file
-            .stream_position()
-            .map_err(|_| "cannot locate entitlement record")?;
-        if offset < len {
-            // Only one pending append is possible: every writer recovers it before writing.
-            if let Some(record) = read_frame(&mut file, len - offset)? {
-                if record.state.revision <= last.as_ref().map_or(0, |last| last.state.revision) {
-                    return Err("entitlement revisions are not strictly increasing");
-                }
-                let end = file
-                    .stream_position()
-                    .map_err(|_| "cannot locate entitlement record")?;
-                if end < len {
-                    truncate(&mut file, end)?;
-                }
-                // A complete pending frame can remain after an unsuccessful fsync.
-                file.sync_all().map_err(|_| "cannot sync entitlement log")?;
-                sync_parent(&path)?;
-                last_offset = offset;
-                last = Some(record);
-            } else {
-                // An invalid header cannot locate another frame.
-                truncate(&mut file, offset)?;
+        Ok(Self { file, last })
+    }
+
+    pub fn replay(
+        &mut self,
+        root: &Path,
+        mut apply: impl FnMut(&Record, u64) -> Result<()>,
+    ) -> Result<()> {
+        let len = self
+            .file
+            .metadata()
+            .map_err(|_| "cannot inspect entitlement log")?
+            .len();
+        let mut synced = false;
+        loop {
+            let offset = self.next_offset()?;
+            if offset == len {
+                return Ok(());
             }
+            let Some(record) = read_frame(&mut self.file, len - offset)? else {
+                // An invalid header cannot locate another frame.
+                return truncate(&mut self.file, offset);
+            };
+            if record.state.revision <= self.last.as_ref().map_or(0, |last| last.state.revision) {
+                return Err("entitlement revisions are not strictly increasing");
+            }
+            if !synced {
+                // A complete pending frame can remain after an unsuccessful fsync.
+                self.file
+                    .sync_all()
+                    .map_err(|_| "cannot sync entitlement log")?;
+                sync_parent(&root.join("entitlements.wal"))?;
+                synced = true;
+            }
+            apply(&record, offset)?;
+            self.last = Some(record);
         }
-        Ok(Self {
-            file,
-            last,
-            last_offset,
-        })
     }
 
     pub fn next_offset(&mut self) -> Result<u64> {
@@ -142,7 +146,9 @@ fn read_frame(file: &mut File, remaining: u64) -> Result<Option<Record>> {
     if Sha256::digest(&payload)[..] != bytes[4..] {
         return Ok(None);
     }
-    Ok(serde_json::from_slice(&payload).ok())
+    serde_json::from_slice(&payload)
+        .map(Some)
+        .map_err(|_| "invalid checksummed entitlement record")
 }
 
 fn truncate(file: &mut File, offset: u64) -> Result<()> {
@@ -155,7 +161,7 @@ fn truncate(file: &mut File, offset: u64) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
     use serde_json::json;
@@ -168,6 +174,7 @@ mod tests {
         for (revision, actor, before, after) in [
             (1, "initial-admin", false, true),
             (2, "scim-actor", true, false),
+            (3, "local-admin", false, true),
         ] {
             let record = Record {
                 state: State {
@@ -199,19 +206,29 @@ mod tests {
         torn[..2].copy_from_slice(&[0, 0xff]);
         log.file.write_all(&torn).unwrap();
         drop(log);
-        let log = Log::open(root, checkpoint.as_ref()).unwrap();
+        let mut log = Log::open(root, checkpoint.as_ref()).unwrap();
+        let mut offset = None;
+        let mut actors = Vec::new();
+        log.replay(root, |record, applied| {
+            actors.push(record.actor.clone());
+            if record.actor == "scim-actor" {
+                assert_eq!(record.before, json!({"active":true}));
+                assert_eq!(record.after, json!({"active":false}));
+            }
+            offset = Some(applied);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(actors, ["scim-actor", "local-admin"]);
         let recovered = log.last.unwrap();
-        assert_eq!(recovered.actor, "scim-actor");
-        assert_eq!(recovered.before, json!({"active":true}));
-        assert_eq!(recovered.after, json!({"active":false}));
         assert_eq!(std::fs::read(&path).unwrap(), original);
         let first_checkpoint = checkpoint.unwrap();
         let checkpoint = Checkpoint {
             state: recovered.state,
-            offset: log.last_offset,
+            offset: offset.unwrap(),
         };
         let log = Log::open(root, Some(&checkpoint)).unwrap();
-        assert_eq!(log.last.unwrap().actor, "scim-actor");
+        assert_eq!(log.last.unwrap().actor, "local-admin");
         drop(log.file);
         // The applied checkpoint is enough to reopen even if an older frame
         // cannot be decoded. Historical validation is not a live-lock read.
@@ -222,15 +239,17 @@ mod tests {
         assert!(Log::open(root, Some(&first_checkpoint)).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), corrupted);
         let mut log = Log::open(root, Some(&checkpoint)).unwrap();
-        assert_eq!(log.last.as_ref().unwrap().actor, "scim-actor");
+        assert_eq!(log.last.as_ref().unwrap().actor, "local-admin");
 
         // The damaged length claims a shorter frame than the remaining bytes.
         let mut bad_checksum = [0; HEADER as usize + 2];
         bad_checksum[3] = 1;
         log.file.write_all(&bad_checksum).unwrap();
         drop(log);
-        let log = Log::open(root, Some(&checkpoint)).unwrap();
-        assert_eq!(log.last.unwrap().actor, "scim-actor");
+        let mut log = Log::open(root, Some(&checkpoint)).unwrap();
+        log.replay(root, |_, _| panic!("bad checksum must not be applied"))
+            .unwrap();
+        assert_eq!(log.last.unwrap().actor, "local-admin");
         assert_eq!(std::fs::read(&path).unwrap(), corrupted);
     }
 }

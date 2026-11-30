@@ -98,17 +98,13 @@ impl Location {
             .try_exists()
             .map_err(|_| "cannot inspect directory authority")?
         {
+            sync(&path)?;
             Some(serde_json::from_slice(&read(&path)?).map_err(|_| "invalid directory authority")?)
         } else {
             None
         };
-        let log = Log::open(&self.state, checkpoint.as_ref())?;
-        let mut state = checkpoint.map_or_else(State::default, |applied| applied.state);
-        if let Some(record) = log
-            .last
-            .as_ref()
-            .filter(|last| last.state.revision > state.revision)
-        {
+        let mut log = Log::open(&self.state, checkpoint.as_ref())?;
+        log.replay(&self.state, |record, offset| {
             let mut policy = render::parse_policy(&record.policy)?;
             policy.revision = record.state.revision;
             let after = render::desired(
@@ -117,9 +113,12 @@ impl Location {
                 &record.state.deny,
                 Some(&self.output),
             )?;
-            Publication::encode(record, log.last_offset)?.apply(self, record, &after, &sync)?;
-            state = record.state.clone();
-        }
+            Publication::encode(record, offset)?.apply(self, record, &after, &sync)
+        })?;
+        let state = log
+            .last
+            .as_ref()
+            .map_or_else(State::default, |last| last.state.clone());
         let source =
             serde_json::from_slice(&read(&self.members)?).map_err(|_| "invalid members JSON")?;
         Ok(Locked {
@@ -271,10 +270,10 @@ impl Publication {
         }
         let existing = read(&location.members)?;
         if serde_json::from_slice::<Value>(&existing).ok().as_ref() != Some(&record.source) {
-            replace(&location.members, &self.members, false)?;
+            replace(&location.members, &self.members, false, sync)?;
         } else {
             // The previous rename may have succeeded before its parent sync failed.
-            sync_parent(&location.members)?;
+            sync(&location.members)?;
         }
         for (path, body) in after.iter().filter(|(path, _)| !route(path)) {
             publish_file(&location.output, path, body, sync)?;
@@ -290,18 +289,23 @@ impl Publication {
             &location.state.join("authority.json"),
             &self.checkpoint,
             false,
+            sync,
         )
     }
 }
 
 fn sync_parent(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    File::open(path.parent().ok_or("missing directory parent")?)
-        .and_then(|parent| parent.sync_all())
-        .map_err(|_| "cannot sync directory parent")?;
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        File::open(path.parent().ok_or("missing directory parent")?)
+            .and_then(|parent| parent.sync_all())
+            .map_err(|_| "cannot sync directory parent")
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = path;
+        Err("directory parent sync is unsupported on this platform")
+    }
 }
 
 fn encode(object: &impl Serialize) -> Result<Vec<u8>> {
@@ -440,10 +444,15 @@ fn publish_file(
         }
         sync(&parent)?;
     }
-    replace(&target, bytes, true)
+    replace(&target, bytes, true, sync)
 }
 
-fn replace(path: &Path, bytes: &[u8], shared: bool) -> Result<()> {
+fn replace(
+    path: &Path,
+    bytes: &[u8],
+    shared: bool,
+    sync: &impl Fn(&Path) -> Result<()>,
+) -> Result<()> {
     let mut temp = tempfile::NamedTempFile::new_in(path.parent().ok_or("missing file parent")?)
         .map_err(|_| "cannot prepare directory update")?;
     if shared {
@@ -461,10 +470,10 @@ fn replace(path: &Path, bytes: &[u8], shared: bool) -> Result<()> {
         .map_err(|_| "cannot write directory update")?;
     temp.persist(path)
         .map_err(|_| "cannot replace directory file")?;
-    sync_parent(path)
+    sync(path)
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
 
@@ -506,34 +515,42 @@ answer_bytes = 4096
         let retired = location.output.join("old/view.json");
         let created = location.output.join("new");
 
-        // Persist the next transition without applying it, as after a stopped writer.
+        // Model two durable appends behind a restored older checkpoint.
         let mut locked = location.lock().unwrap();
-        let (before, before_outputs) = {
-            let last = locked.log.last.as_ref().unwrap();
-            (last.after.clone(), last.after_outputs.clone())
-        };
+        let journal = location.state.join("entitlements.wal");
+        let last = locked.log.last.as_ref().unwrap();
+        let mut before = last.after.clone();
+        let mut before_outputs = last.after_outputs.clone();
         let mut policy = render::parse_policy(policy_text).unwrap();
-        policy.revision = locked.state.revision + 1;
-        let next = source("new");
-        let files = render::desired(&next, &policy, &locked.state.deny, Some(&location.output))
-            .ok()
-            .unwrap();
-        let record = Record {
-            after: summary(&files, &next, &locked.state.deny).unwrap(),
-            after_outputs: files.keys().cloned().collect(),
-            before,
-            before_outputs,
-            source: next,
-            policy: policy_text.into(),
-            state: State {
-                revision: policy.revision,
-                ..State::default()
-            },
-            actor: "admin".into(),
-            change: "publish".into(),
-            time: 1,
-        };
-        locked.log.append(&record, &location.state).unwrap();
+        policy.revision = locked.state.revision;
+        for name in ["new", "final"] {
+            policy.revision += 1;
+            let next = source(name);
+            let files = render::desired(&next, &policy, &locked.state.deny, Some(&location.output))
+                .ok()
+                .unwrap();
+            let after = summary(&files, &next, &locked.state.deny).unwrap();
+            let after_outputs: BTreeSet<_> = files.keys().cloned().collect();
+            let record = Record {
+                before,
+                before_outputs,
+                after: after.clone(),
+                after_outputs: after_outputs.clone(),
+                source: next,
+                policy: policy_text.into(),
+                state: State {
+                    revision: policy.revision,
+                    ..State::default()
+                },
+                actor: "admin".into(),
+                change: "publish".into(),
+                time: 1,
+            };
+            locked.log.append(&record, &location.state).unwrap();
+            before = after;
+            before_outputs = after_outputs;
+        }
+        let saved_log = read(&journal).unwrap();
         drop(locked);
 
         let fail_sync = |target: &Path| {
@@ -558,11 +575,47 @@ answer_bytes = 4096
         assert!(!retired.exists());
         fail_sync(&retired); // An already-unlinked file still owes its parent sync.
 
-        let recovered = location.lock().unwrap();
-        assert_eq!(recovered.state.revision, record.state.revision);
-        assert_eq!(recovered.source, record.source);
-        assert_ne!(read(&marker).unwrap(), prior);
+        // Fail after the first replayed checkpoint is renamed, then fail its
+        // adoption too. The second transition must not publish in either case.
+        let checkpoint_failure = || {
+            let seen = std::cell::Cell::new(false);
+            location
+                .lock_with_sync(|path| {
+                    if path == marker && seen.replace(true) {
+                        Err("injected checkpoint sync failure")
+                    } else {
+                        sync_parent(path)
+                    }
+                })
+                .err()
+        };
+        assert_eq!(
+            checkpoint_failure(),
+            Some("injected checkpoint sync failure")
+        );
         assert!(created.join("view.json").is_file());
+        assert!(!location.output.join("final").exists());
+        assert_ne!(read(&marker).unwrap(), prior);
+        assert_eq!(
+            location
+                .lock_with_sync(|path| {
+                    if path == marker {
+                        Err("injected checkpoint adoption failure")
+                    } else {
+                        sync_parent(path)
+                    }
+                })
+                .err(),
+            Some("injected checkpoint adoption failure")
+        );
+        assert!(!location.output.join("final").exists());
+
+        let recovered = location.lock().unwrap();
+        assert_eq!(recovered.state.revision, policy.revision);
+        assert_eq!(recovered.source, source("final"));
+        assert!(location.output.join("final/view.json").is_file());
+        assert!(!created.join("view.json").exists());
         assert!(!retired.exists());
+        assert_eq!(read(&journal).unwrap(), saved_log);
     }
 }
