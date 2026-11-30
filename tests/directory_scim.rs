@@ -186,14 +186,39 @@ ssh_host = "fixture-peer"
     );
     assert!(relay.is_file());
     let set_active = |active| json!({"schemas":[PATCH],"Operations":[{"op":"Replace","value":{"active":active}}]});
+    let wal = root.join("private/entitlements.wal");
+    let marker = root.join("private/authority.json");
+    let prior = read(&marker);
+    // A directory at a stale route path cannot be removed as a file. This
+    // fails publication after the original transition is committed to the WAL.
+    fs::remove_file(&relay).unwrap();
+    fs::create_dir(&relay).unwrap();
     request(
         &client,
         Method::PATCH,
         &bob_url,
         set_active(false),
-        StatusCode::OK,
+        StatusCode::INTERNAL_SERVER_ERROR,
     )
     .await;
+    assert_eq!(read(&marker), prior);
+    let committed = fs::read(&wal).unwrap();
+    let records = wal_rows(&committed);
+    let transition = records.last().unwrap();
+    assert_eq!(transition["actor"], "fake-idp");
+    assert_eq!(transition["before"]["members"]["fixture/bob"], true);
+    assert_eq!(transition["after"]["members"]["fixture/bob"], false);
+    fs::remove_dir(&relay).unwrap();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&wal)
+        .unwrap()
+        .write_all(&[0, 0, 0])
+        .unwrap();
+    let recovered = request(&client, Method::GET, &bob_url, Value::Null, StatusCode::OK).await;
+    assert_eq!(recovered["active"], false);
+    assert_eq!(read(&marker)["revision"], transition["state"]["revision"]);
+    assert_eq!(fs::read(&wal).unwrap(), committed);
     assert_eq!(read(live.join("bob/view.json"))["active"], false);
     assert!(
         read(live.join("alice/view.json"))["members"]
@@ -264,11 +289,8 @@ ssh_host = "fixture-peer"
     request(&client, Method::PATCH, &format!("{groups}/targets"), json!({"schemas":[PATCH],"Operations":[{"op":"remove","path":format!("members[value eq \"{bob_id}\"]")}]}), StatusCode::OK).await;
     assert!(!relay.exists());
     assert_eq!(read(live.join("bob/view.json"))["active"], true);
-    let audit = fs::read_to_string(root.join("private/entitlements.jsonl")).unwrap();
-    let rows = audit
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .collect::<Vec<_>>();
+    let audit = fs::read(wal).unwrap();
+    let rows = wal_rows(&audit);
     assert!(rows.iter().any(|entry| entry["actor"] == "fake-idp"
         && entry["before"]["members"]["fixture/bob"] == true
         && entry["after"]["members"]["fixture/bob"] == false));
@@ -276,5 +298,22 @@ ssh_host = "fixture-peer"
         && entry["change"] == "enable"
         && entry["before"]["admin_deny"] == json!(["bob"])
         && entry["after"]["admin_deny"] == json!([])));
-    assert!(!audit.contains(TOKEN));
+    assert!(
+        !audit
+            .windows(TOKEN.len())
+            .any(|bytes| bytes == TOKEN.as_bytes())
+    );
+}
+
+fn wal_rows(mut bytes: &[u8]) -> Vec<Value> {
+    use sha2::{Digest, Sha256};
+    let mut rows = Vec::new();
+    while !bytes.is_empty() {
+        let size = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
+        let body = &bytes[36..36 + size];
+        assert_eq!(&bytes[4..36], &Sha256::digest(body)[..]);
+        rows.push(serde_json::from_slice(body).unwrap());
+        bytes = &bytes[36 + size..];
+    }
+    rows
 }

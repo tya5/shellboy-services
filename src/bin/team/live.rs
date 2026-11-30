@@ -1,4 +1,6 @@
 use super::render;
+#[path = "wal.rs"]
+mod wal;
 use clap::Args;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -10,6 +12,7 @@ use std::{
     path::{Path, PathBuf},
     time::SystemTime,
 };
+use wal::{Log, Record};
 
 type Files = BTreeMap<PathBuf, Vec<u8>>;
 
@@ -25,7 +28,7 @@ pub struct Location {
     pub state: PathBuf,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 struct State {
     deny: BTreeSet<String>,
     revision: u64,
@@ -33,14 +36,15 @@ struct State {
 
 pub struct Locked<'a> {
     location: &'a Location,
+    log: Log,
     _lock: File,
     state: State,
     pub source: Value,
 }
 
-fn private_open(path: &Path, append: bool) -> Result<File> {
+fn private_open(path: &Path, read: bool) -> Result<File> {
     let mut opts = OpenOptions::new();
-    opts.create(true).write(true).append(append).truncate(false);
+    opts.create(true).read(read).write(true).truncate(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -86,7 +90,7 @@ impl Location {
         let lock = private_open(&self.state.join("directory.lock"), false)?;
         lock.lock().map_err(|_| "cannot lock directory")?;
         let path = self.state.join("authority.json");
-        let state = if path
+        let mut state: State = if path
             .try_exists()
             .map_err(|_| "cannot inspect directory authority")?
         {
@@ -94,10 +98,20 @@ impl Location {
         } else {
             State::default()
         };
+        let log = Log::open(&self.state, state.revision)?;
+        if let Some(record) = log
+            .last
+            .as_ref()
+            .filter(|last| last.state.revision > state.revision)
+        {
+            apply(self, record, None, &installed(&self.output)?)?;
+            state = record.state.clone();
+        }
         let source =
             serde_json::from_slice(&read(&self.members)?).map_err(|_| "invalid members JSON")?;
         Ok(Locked {
             location: self,
+            log,
             _lock: lock,
             state,
             source,
@@ -139,7 +153,9 @@ impl Locked<'_> {
         if actor.is_empty() || actor.len() > 128 || actor.chars().any(char::is_control) {
             return Err("invalid entitlement actor");
         }
-        let mut policy = render::read_policy(&self.location.policy)?;
+        let frozen =
+            String::from_utf8(read(&self.location.policy)?).map_err(|_| "policy is not UTF-8")?;
+        let mut policy = render::parse_policy(&frozen)?;
         let before = installed(&self.location.output)?;
         let old_deny = self.state.deny.clone();
         if let Some((member, enabled)) = admin {
@@ -161,37 +177,88 @@ impl Locked<'_> {
             &self.state.deny,
             Some(&self.location.output),
         )?;
-        let mut audit = private_open(&self.location.state.join("entitlements.jsonl"), true)?;
-        let record = json!({"revision":policy.revision,"time":SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_err(|_| "entitlement clock unavailable")?.as_millis(),
-            "actor":actor,"change":action,"before":summary(&before,&self.source,&old_deny)?,"after":summary(&after,&source,&self.state.deny)?});
-        let state = encode(&self.state)?;
-        let members = encode(&source)?;
-        if state.len() > 1024 * 1024 || members.len() > 1024 * 1024 {
+        let prior_source = self
+            .log
+            .last
+            .as_ref()
+            .map_or(&self.source, |last| &last.source);
+        let record = Record {
+            state: self.state,
+            source,
+            policy: frozen,
+            actor: actor.into(),
+            change: action.into(),
+            time: SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_err(|_| "entitlement clock unavailable")?
+                .as_millis() as u64,
+            before: summary(&before, prior_source, &old_deny)?,
+            after: Value::Null,
+        };
+        let record = Record {
+            after: summary(&after, &record.source, &record.state.deny)?,
+            ..record
+        };
+        if encode(&record.state)?.len() > 1024 * 1024 || encode(&record.source)?.len() > 1024 * 1024
+        {
             return Err("directory source exceeds 1 MiB");
         }
-        // The durable inputs are authoritative even after a partial publication. A
-        // subsequent live render reconciles the files; no request succeeds halfway.
-        replace(&self.location.state.join("authority.json"), &state, false)?;
-        if self.source != source {
-            replace(&self.location.members, &members, false)?;
-        }
-        for (path, body) in after.iter().filter(|(path, _)| {
-            path.file_name().is_some_and(|s| s == "view.json") || *path == Path::new("owners.json")
-        }) {
-            publish_file(&self.location.output, path, body)?;
-        }
-        for (path, body) in after.iter().filter(|(path, _)| route(path)) {
-            publish_file(&self.location.output, path, body)?;
-        }
-        for removed in before.keys().filter(|path| !after.contains_key(*path)) {
-            fs::remove_file(self.location.output.join(removed))
-                .map_err(|_| "cannot remove stale directory artifact")?;
-        }
-        audit
-            .write_all(&encode(&record)?)
-            .and_then(|()| audit.sync_data())
-            .map_err(|_| "cannot append entitlement record")
+        self.log.append(&record)?;
+        apply(self.location, &record, Some(after), &before)
     }
+}
+
+fn apply(
+    location: &Location,
+    record: &Record,
+    desired: Option<Files>,
+    before: &Files,
+) -> Result<()> {
+    let after = match desired {
+        Some(files) => files,
+        None => {
+            let mut policy = render::parse_policy(&record.policy)?;
+            policy.revision = record.state.revision;
+            render::desired(
+                &record.source,
+                &policy,
+                &record.state.deny,
+                Some(&location.output),
+            )?
+        }
+    };
+    let members = encode(&record.source)?;
+    let existing = read(&location.members)?;
+    if serde_json::from_slice::<Value>(&existing).ok().as_ref() != Some(&record.source) {
+        replace(&location.members, &members, false)?;
+    }
+    for (path, body) in after.iter().filter(|(path, _)| !route(path)) {
+        publish_file(&location.output, path, body)?;
+    }
+    for (path, body) in after.iter().filter(|(path, _)| route(path)) {
+        publish_file(&location.output, path, body)?;
+    }
+    for removed in before.keys().filter(|path| !after.contains_key(*path)) {
+        let path = location.output.join(removed);
+        fs::remove_file(&path).map_err(|_| "cannot remove stale directory artifact")?;
+        sync_parent(&path)?;
+    }
+    // The applied revision must not move ahead of any live artifact.
+    replace(
+        &location.state.join("authority.json"),
+        &encode(&record.state)?,
+        false,
+    )
+}
+
+fn sync_parent(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    File::open(path.parent().ok_or("missing directory parent")?)
+        .and_then(|parent| parent.sync_all())
+        .map_err(|_| "cannot sync directory parent")?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 fn encode(object: &impl Serialize) -> Result<Vec<u8>> {
@@ -319,7 +386,7 @@ fn publish_file(root: &Path, relative: &Path, bytes: &[u8]) -> Result<()> {
             builder
         };
         match builder.create(&parent) {
-            Ok(()) => (),
+            Ok(()) => sync_parent(&parent)?,
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => real_dir(&parent)?,
             Err(_) => return Err("cannot create artifact directory"),
         }
@@ -345,5 +412,5 @@ fn replace(path: &Path, bytes: &[u8], shared: bool) -> Result<()> {
         .map_err(|_| "cannot write directory update")?;
     temp.persist(path)
         .map_err(|_| "cannot replace directory file")?;
-    Ok(())
+    sync_parent(path)
 }

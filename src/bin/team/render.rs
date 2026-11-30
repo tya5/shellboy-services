@@ -444,8 +444,11 @@ fn add(
 
 pub(super) fn read_policy(policy: &Path) -> Result<Policy> {
     let bytes = directory::read(policy)?;
-    toml::from_str(std::str::from_utf8(&bytes).map_err(|_| "policy is not UTF-8")?)
-        .map_err(|_| "invalid team TOML")
+    parse_policy(std::str::from_utf8(&bytes).map_err(|_| "policy is not UTF-8")?)
+}
+
+pub(super) fn parse_policy(text: &str) -> Result<Policy> {
+    toml::from_str(text).map_err(|_| "invalid team TOML")
 }
 
 pub fn render(members: &Path, policy: &Path, output: &Path) -> Result<()> {

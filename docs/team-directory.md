@@ -207,12 +207,15 @@ already admitted work, shut down an owner, revoke separate token-link sign-in,
 or delete data. `disable` overrides both the IdP and the local source. SCIM
 `active:true` never clears the deny. Only `enable` clears it, and access returns
 only if the source is also active. Live writers share one lock; files are
-atomically replaced individually and obsolete generated routes removed. Success
-is returned only after the append-only `entitlements.jsonl` record is written.
-This is not a multi-file transaction: an I/O failure can leave partial output.
-After correcting the error, run `publish` to reconcile; keep ingress closed if
-revocation could not be confirmed. The audit contains entitlement metadata and
-must be protected as personal data.
+atomically replaced individually and obsolete generated routes removed. The private
+`entitlements.wal` records the original actor and before/after transition along
+with the source and policy needed to recover it. The directory syncs this
+checksummed record before replacing live files; success means all replacements
+also completed. If I/O interrupts publication, the next directory operation
+finishes the same logged revision before doing new work. It discards and reports
+an incomplete unacknowledged tail; it does not guess or rewrite an acknowledged
+transition. Keep ingress closed if revocation cannot be confirmed. Back up and
+protect the private state, which includes personal data.
 
 SCIM の無効化または管理者による拒否で、Studio の割り当てと双方向の経路を
 削除します。古い設定を持つ受信側も、Core に渡す前に更新されたビューを検査
@@ -221,10 +224,13 @@ SCIM の無効化または管理者による拒否で、Studio の割り当て�
 は行いません。`disable` は IdP とローカル入力の両方に優先します。SCIM の
 `active:true` で拒否は解除されず、`enable` を実行し、かつ入力側が有効な場合
 だけアクセスが戻ります。更新は一つのロックで直列化し、ファイル単位で原子的
-に差し替えた後、不要になった経路を削除します。追記専用の `entitlements.jsonl`
-への記録が完了してから成功を返します。I/O エラー時に一部だけ反映されること
-があります。復旧後に `publish` で整合させ、アクセス停止を確認できない間は
-入口を閉じてください。監査情報には個人情報が含まれるため保護してください。
+に差し替えた後、不要になった経路を削除します。非公開の
+`entitlements.wal` には、操作主体と変更前後の状態、復旧に必要な入力とポリシーを
+記録します。チェックサム付きの記録を同期してから生成物を差し替え、すべて完了
+してから成功を返します。I/O エラーで中断した場合は、次の処理の前に同じ記録を
+使って復旧します。未確認の不完全な末尾は取り除いて報告し、完了した記録は変更
+しません。アクセス停止を確認できない間は入口を閉じ、個人情報を含む非公開の
+状態ディレクトリは保護してバックアップしてください。
 
 ### SCIM interoperability / SCIM 相互運用性
 
