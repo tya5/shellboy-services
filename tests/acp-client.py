@@ -192,6 +192,8 @@ if argv[2:4] == ['events', 'wait'] and '--output' not in argv and '--change-curs
     hold('watch-resumed', True)
     hold('watch-before-answer', True)
     hold('watch-before-turn-end', True)
+if argv[2:5] == ['message', 'get', '--message'] and hold('offer-read-failure', argv[5]):
+    sys.exit(1)
 if argv[2:4] == ['history', 'window']:
     hold('display-cut', True)
 if argv[2:4] == ['history', 'read'] and (gates / 'candidate-body').exists():
@@ -531,6 +533,15 @@ os.execv(core, [core, *argv])
             acp.stdin.write((json.dumps(frame) + '\n').encode())
             acp.stdin.flush()
 
+        def reopened_form(original, case):
+            while True:
+                frame = rx()
+                if frame.get('method') == 'elicitation/create':
+                    assert frame['id'] != original, frame
+                    assert frame['params']['message'] == f'Which option should I use for case {case}?', frame
+                    return frame['id']
+                assert frame.get('method') == 'session/update', frame
+
         def dismissal(form):
             while True:
                 frame = rx()
@@ -721,8 +732,26 @@ os.execv(core, [core, *argv])
         assert failing_watch.get(timeout=10)
         os.write(release_failure, b'1')
         dismissal(form)
+        cli('thread', 'set', '--thread', session, '--title', 'Display progress after watch failure')
+        new_form = reopened_form(form, 50)
+        cli('message', 'reply', '--message', ask['message_id'], '--text', 'Settled after watch recovery.')
+        dismissal(new_form)
         allow_question_finish.set()
         finish(50, 'end_turn')
+
+        form, ask = open_form(51)
+        failed_read, release_read = arm('offer-read-failure')
+        cli('thread', 'set', '--thread', session, '--title', 'Fail the exact offer read')
+        assert failed_read.get(timeout=10) == ask['message_id']
+        os.write(release_read, b'1')
+        dismissal(form)
+        assert cli('message', 'get', '--message', ask['message_id'])['reply']['state'] == 'pending'
+        cli('thread', 'set', '--thread', session, '--title', 'Reconcile the still-pending question')
+        new_form = reopened_form(form, 51)
+        cli('message', 'reply', '--message', ask['message_id'], '--text', 'Settled after offer recovery.')
+        dismissal(new_form)
+        allow_question_finish.set()
+        finish(51, 'end_turn')
 
         acp.stdin.close()
         assert acp.wait(timeout=10) == 0
@@ -735,7 +764,7 @@ os.execv(core, [core, *argv])
             (withdrawn, 'cancelled'), (raced, 'already_admitted')], withdrawals
         answers = [value for op, value in writes if op == 'answer']
         assert answers == [settled['message_id'], saved['message_id']], answers
-        print('ACP mock client: 1 passed (project list, bounded load, close, resume, live output, saved History, forms, held-display dismissal, stale discovery, blocked dismissal, queued withdrawal, admission-wins, later page, validation Cancel, dispatched Cancel, terminal dismissal, local watch failure)')
+        print('ACP mock client: 1 passed (project list, bounded load, close, resume, live output, saved History, forms, held-display dismissal, stale discovery, blocked dismissal, queued withdrawal, admission-wins, later page, validation Cancel, dispatched Cancel, terminal dismissal, watch recovery, offer-read recovery)')
     finally:
         resume_output.set()
         allow_answer.set()

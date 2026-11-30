@@ -140,6 +140,10 @@ impl Discovery {
         self.next = None;
     }
 
+    pub fn handled(&mut self, ask: &str) {
+        self.seen.insert(ask.into());
+    }
+
     pub fn suspend(&mut self) {
         self.generation += 1;
         self.dirty = false;
@@ -202,7 +206,6 @@ impl Discovery {
             Scan::Body(ask) if item["next_cursor"].is_null() => {
                 let text = string(&item, "text")?.into();
                 self.rows.pop_front();
-                self.seen.insert(ask.clone());
                 return Ok(Some((ask, text)));
             }
             Scan::Check(_) | Scan::Body(_) => {

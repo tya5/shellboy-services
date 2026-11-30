@@ -5,7 +5,10 @@ use std::{
     future::pending,
     sync::Weak,
 };
-use tokio::{sync::oneshot, task::JoinSet};
+use tokio::{
+    sync::{oneshot, watch},
+    task::JoinSet,
+};
 
 pub fn text(params: &Value) -> Result<String> {
     let mut text = String::new();
@@ -323,6 +326,7 @@ async fn observe(
     thread: &str,
     terminal: bool,
     admission: Admission,
+    progress: watch::Sender<()>,
 ) -> Result<Value> {
     let Admission {
         turn,
@@ -378,6 +382,12 @@ async fn observe(
             }
             Some("preparing" | "running" | "waiting") => (),
             _ => return Err("Unknown Shellboy Turn state".into()),
+        }
+        if matches!(
+            event["status"].as_str(),
+            Some("changed" | "text" | "resync_required")
+        ) {
+            progress.send_replace(());
         }
         event = events(args, thread, Some(&cursor)).await?;
         cursor = string(&event, "change_cursor")?.into();
@@ -453,6 +463,7 @@ enum Input {
     Effect(Fact),
     OutputReady,
     Retired(Option<Frame>),
+    DisplayProgress,
 }
 
 enum Call {
@@ -523,7 +534,7 @@ struct State {
     cursor: Option<String>,
     admission_dirty: bool,
     questions_active: bool,
-    question_watch_failed: bool,
+    question_watch_paused: bool,
     retiring: bool,
     turn_dirty: bool,
     turn_reading: bool,
@@ -532,6 +543,7 @@ struct State {
     saved_turn: Option<Value>,
     admission_event: Value,
     discovery: questions::Discovery,
+    announced: HashSet<String>,
     offer: Option<Offer>,
     next_offer: u64,
     answer: Option<Answer>,
@@ -554,7 +566,7 @@ impl State {
             cursor: None,
             admission_dirty: false,
             questions_active: false,
-            question_watch_failed: false,
+            question_watch_paused: false,
             retiring: false,
             turn_dirty: false,
             turn_reading: false,
@@ -563,6 +575,7 @@ impl State {
             saved_turn: None,
             admission_event: Value::Null,
             discovery: questions::Discovery::default(),
+            announced: HashSet::new(),
             offer: None,
             next_offer: 0,
             answer: None,
@@ -647,6 +660,7 @@ impl State {
         let mut cmds = Vec::new();
         match input {
             Input::Start => (),
+            Input::DisplayProgress => self.question_watch_paused = false,
             Input::Detached | Input::Cancel if self.phase == Phase::Done => (),
             Input::Detached => return Err("ACP session closed".into()),
             Input::Cancel if self.phase == Phase::Baseline => {
@@ -679,9 +693,17 @@ impl State {
                     return Ok(cmds);
                 };
                 self.opening = None;
+                let answer = response.as_ref().and_then(questions::accepted);
+                if answer.is_some()
+                    || response
+                        .as_ref()
+                        .is_some_and(|value| value["result"]["action"] == "decline")
+                {
+                    self.discovery.handled(&offer.ask);
+                }
                 if self.accepting()
                     && let Phase::Following(turn) = &self.phase
-                    && let Some(text) = response.and_then(|v| questions::accepted(&v))
+                    && let Some(text) = answer
                 {
                     cmds.push(Cmd::Core(Call::Validate(
                         offer.id.clone(),
@@ -729,7 +751,7 @@ impl State {
                                 }
                             }
                             Err(_) => {
-                                self.question_watch_failed = true;
+                                self.question_watch_paused = true;
                                 self.close_questions(&mut cmds);
                             }
                         }
@@ -821,7 +843,7 @@ impl State {
                                     });
                                     self.offer_dirty = false;
                                     cmds.push(Cmd::Register { id, text });
-                                } else {
+                                } else if self.announced.insert(ask.clone()) {
                                     self.notice(thread, &ask, &format!("Question for you: {text}\n\nReply to this question in Shellboy."));
                                 }
                             }
@@ -946,7 +968,7 @@ impl State {
         if !self.watch {
             let watch = match self.phase {
                 Phase::Following(_)
-                    if !self.question_watch_failed
+                    if !self.question_watch_paused
                         && !self.cancel
                         && self.saved_turn.as_ref().is_none_or(live) =>
                 {
@@ -1140,6 +1162,7 @@ impl Actor {
     pub async fn run(mut self, label: &str, text: &str) -> Result<Value> {
         let mut state = State::new();
         let mut effects = JoinSet::new();
+        let (display_progress, mut progress) = watch::channel(());
         let (writes, mut receipts) = tokio::sync::mpsc::channel(2);
         let mut form: Option<questions::Form> = None;
         let mut cancel_open = true;
@@ -1147,7 +1170,12 @@ impl Actor {
         let tx = self.out.tx.clone();
         let mut permit: Option<tokio::sync::mpsc::Permit<Outbound>> = None;
         loop {
+            let was_paused = state.question_watch_paused;
             let commands = state.transition(input, &self.thread, self.prompt_id, self.can_form)?;
+            if state.question_watch_paused && !was_paused {
+                // Discard progress already reported before processing the failure.
+                progress.borrow_and_update();
+            }
             let mut retired = None;
             for cmd in commands {
                 match cmd {
@@ -1159,9 +1187,10 @@ impl Actor {
                             self.thread.clone(),
                             self.terminal,
                         );
+                        let progress = display_progress.clone();
                         effects.spawn(async move {
                             Ok(Fact::DisplayDone(
-                                observe(&args, &out, &thread, terminal, admission).await,
+                                observe(&args, &out, &thread, terminal, admission, progress).await,
                             ))
                         });
                     }
@@ -1212,6 +1241,7 @@ impl Actor {
                     form.take();
                     Input::Form(answer)
                 }
+                Ok(()) = progress.changed(), if state.question_watch_paused => Input::DisplayProgress,
                 Some(receipt) = receipts.recv() => Input::Effect(receipt?),
                 Some(fact) = effects.join_next() => Input::Effect(fact.map_err(|_| "ACP prompt effect failed")??),
                 // Wait for capacity as another input, never from a transition.
