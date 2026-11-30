@@ -185,7 +185,7 @@ def hold(name, value):
 def log(op, data):
     with open({str(witnessed)!r}, 'a') as stream:
         stream.write(json.dumps([op, data]) + '\\n')
-if argv[2:4] == ['events', 'wait'] and '--output' in argv and '--change-cursor' in argv:
+if argv[2:4] == ['events', 'wait'] and '--output' not in argv and '--change-cursor' in argv:
     hold('watch-resumed', True)
     hold('watch-before-answer', True)
 if argv[2:4] == ['history', 'window']:

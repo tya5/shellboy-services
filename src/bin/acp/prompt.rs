@@ -1,7 +1,7 @@
-use super::{Args, Outbound, Output, Result, questions, string};
+use super::{Args, Outbound, Output, Result, questions, send, string};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashSet},
     future::pending,
     sync::Weak,
 };
@@ -24,13 +24,9 @@ pub fn text(params: &Value) -> Result<String> {
     Ok(text)
 }
 
-struct Display {
-    frames: VecDeque<Value>,
-    work: VecDeque<DisplayRead>,
-    reading: bool,
-    dirty: bool,
-    preview_cursor: Option<String>,
-    thread: String,
+struct Display<'a> {
+    out: &'a Output,
+    thread: &'a str,
     terminal: bool,
     previews: BTreeMap<String, Preview>,
     retired: HashSet<String>,
@@ -51,201 +47,86 @@ struct Shell {
     closed: bool,
 }
 
-impl Display {
-    fn update(&mut self, update: Value) {
-        self.frames.push_back(update_frame(&self.thread, update));
+impl Display<'_> {
+    async fn update(&self, update: Value) -> Result<()> {
+        send(self.out, json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":self.thread,"update":update}})).await
     }
 
-    fn chunk(&mut self, id: &str, text: &str) {
+    async fn chunk(&self, id: &str, text: &str) -> Result<()> {
         if text.is_empty() {
-            return;
+            return Ok(());
         }
-        self.update(json!({"sessionUpdate":"agent_message_chunk","messageId":id,"content":{"type":"text","text":text}}));
+        self.update(json!({"sessionUpdate":"agent_message_chunk","messageId":id,"content":{"type":"text","text":text}})).await
     }
 
-    fn start(&mut self, turn: String, saved: &Value) {
-        self.dirty = false;
-        self.work.push_back(DisplayRead::Preview(
-            turn.clone(),
-            self.preview_cursor.clone(),
-        ));
-        self.work.push_back(DisplayRead::Cut(turn, saved.clone()));
-    }
-
-    fn preview(&mut self, turn: String, page: &Value) -> Result<()> {
-        self.preview_cursor = Some(string(page, "change_cursor")?.into());
-        for row in page["live_text"].as_array().into_iter().flatten().rev() {
-            if row["thread_id"] == self.thread {
-                self.work
-                    .push_front(DisplayRead::Usage(row.clone(), turn.clone()));
-            }
-        }
-        // The saved cut already scheduled after this read also handles a lost cursor or text gap.
-        self.dirty |= page["more"] == true;
-        Ok(())
-    }
-
-    fn live(&mut self, row: &Value) -> Result<()> {
-        let id = string(row, "attempt_id")?;
+    async fn live(&mut self, event: &Value, args: &Args, turn: &str) -> Result<()> {
         let mut updates = Vec::new();
-        let preview = self.previews.get_mut(id).expect("attempt inserted");
-        preview.gap |= row["gap"] == true;
-        for delta in row["deltas"].as_array().into_iter().flatten() {
-            if preview.gap {
-                break;
+        for row in event["live_text"].as_array().into_iter().flatten() {
+            if row["thread_id"] != self.thread {
+                continue;
             }
-            let offset = delta["offset"].as_u64().ok_or("Missing live text offset")?;
-            if offset != preview.offset {
-                preview.gap = true;
-                break;
+            let id = string(row, "attempt_id")?;
+            if self.retired.contains(id) {
+                continue;
             }
-            let text = delta["text"].as_str().ok_or("Missing live text")?;
-            preview.offset += text.chars().count() as u64;
-            if delta["reasoning"] != true {
-                if preview.text.len() + text.len() > super::FRAME {
+            // Core's public usage lookup supplies the exact owning Turn for an attempt.
+            if !self.previews.contains_key(id) {
+                let attempt = args.cli(&["usage", "get", "--attempt", id], None).await?;
+                if attempt["turn_id"] != turn || attempt["thread_id"] != self.thread {
+                    continue;
+                }
+                self.previews.insert(id.into(), Preview::default());
+            }
+            let preview = self.previews.get_mut(id).expect("attempt inserted");
+            preview.gap |= row["gap"] == true;
+            for delta in row["deltas"].as_array().into_iter().flatten() {
+                if preview.gap {
+                    break;
+                }
+                let offset = delta["offset"].as_u64().ok_or("Missing live text offset")?;
+                if offset != preview.offset {
                     preview.gap = true;
                     break;
                 }
-                preview.text.push_str(text);
-                updates.push(text.to_owned());
+                let text = delta["text"].as_str().ok_or("Missing live text")?;
+                preview.offset += text.chars().count() as u64;
+                if delta["reasoning"] != true {
+                    if preview.text.len() + text.len() > super::FRAME {
+                        preview.gap = true;
+                        break;
+                    }
+                    preview.text.push_str(text);
+                    updates.push((id.to_owned(), text.to_owned()));
+                }
             }
         }
-        for text in updates {
-            self.chunk(id, &text);
+        for (id, text) in updates {
+            self.chunk(&id, &text).await?;
+        }
+        for end in event["attempt_ends"].as_array().into_iter().flatten() {
+            let id = string(end, "attempt_id")?;
+            if end["outcome"] == "not_adopted"
+                && let Some(preview) = self.previews.remove(id)
+                && !preview.text.is_empty()
+            {
+                self.retired.insert(id.into());
+                self.chunk(id, "\n\n[This preview was not saved.]").await?;
+            }
         }
         Ok(())
     }
 
-    fn cut(&mut self, cut: &Value, turn: &str, state: Value) -> Result<()> {
-        for row in cut["items"].as_array().ok_or("Missing History rows")? {
-            if row["provenance"]["turn_id"] != turn {
-                continue;
-            }
-            if row["kind"] == "assistant_response" {
-                self.work.push_back(DisplayRead::Saved(row.clone()));
-            }
-        }
-        if !live(&state)
-            && let Some(node) = state["end_message_node_id"].as_str()
-        {
-            self.work
-                .push_back(DisplayRead::Saved(json!({"node_id":node})));
-        }
-        self.work.extend(
-            self.previews
-                .keys()
-                .cloned()
-                .map(|id| DisplayRead::Attempt(id, !live(&state))),
-        );
-        self.work.push_back(DisplayRead::Shells(turn.into(), None));
-        if state["state"] == "stopped" {
-            self.work.push_back(DisplayRead::Stopped);
-        }
-        Ok(())
-    }
-
-    fn busy(&self) -> bool {
-        self.reading || !self.work.is_empty() || !self.frames.is_empty()
-    }
-
-    fn next(&mut self) -> Result<Option<DisplayRead>> {
-        while !self.reading && self.frames.is_empty() {
-            let Some(read) = self.work.pop_front() else {
-                break;
-            };
-            match &read {
-                DisplayRead::Usage(row, _) => {
-                    let id = string(row, "attempt_id")?;
-                    if self.retired.contains(id) {
-                        continue;
-                    }
-                    if self.previews.contains_key(id) {
-                        self.live(row)?;
-                        continue;
-                    }
-                }
-                DisplayRead::Attempt(id, _) if !self.previews.contains_key(id) => continue,
-                DisplayRead::Saved(row) if !self.seen.insert(string(row, "node_id")?.into()) => {
-                    continue;
-                }
-                DisplayRead::Shell(id, _) if self.shells.get(id).is_some_and(|s| s.closed) => {
-                    continue;
-                }
-                DisplayRead::Stopped => {
-                    let active = self
-                        .shells
-                        .iter()
-                        .filter(|(_, s)| !s.background && !s.closed)
-                        .map(|(id, _)| id.clone())
-                        .collect::<Vec<_>>();
-                    for id in active {
-                        self.finish_shell(&id, "failed", &Value::Null, true);
-                    }
-                    continue;
-                }
-                _ => (),
-            }
-            self.reading = true;
-            return Ok(Some(read));
-        }
-        Ok(None)
-    }
-
-    fn complete(&mut self, read: DisplayRead, value: Value) -> Result<()> {
-        self.reading = false;
-        match read {
-            DisplayRead::Usage(row, turn) => {
-                if value["turn_id"] == turn && value["thread_id"] == self.thread {
-                    self.previews
-                        .insert(string(&row, "attempt_id")?.into(), Preview::default());
-                    self.live(&row)?;
-                }
-            }
-            DisplayRead::Preview(turn, _) => self.preview(turn, &value)?,
-            DisplayRead::Cut(turn, state) => self.cut(&value, &turn, state)?,
-            DisplayRead::Attempt(id, terminal) => {
-                if (terminal || matches!(value["state"].as_str(), Some("cancelled" | "failed")))
-                    && let Some(preview) = self.previews.remove(&id)
-                {
-                    self.retired.insert(id.clone());
-                    if !preview.text.is_empty() {
-                        self.chunk(&id, "\n\n[This preview was not saved.]");
-                    }
-                }
-            }
-            DisplayRead::Shells(turn, cursor) => {
-                let next = value["next_cursor"].as_str().map(str::to_owned);
-                if let Some(next) = next {
-                    if cursor.as_ref() == Some(&next) {
-                        return Err("Shell list cursor did not advance".into());
-                    }
-                    self.work
-                        .push_front(DisplayRead::Shells(turn.clone(), Some(next)));
-                }
-                for row in value["items"]
-                    .as_array()
-                    .ok_or("Missing shell list rows")?
-                    .iter()
-                    .rev()
-                {
-                    if row["turn_id"] == turn && row["thread_id"] == self.thread {
-                        self.work.push_front(DisplayRead::Shell(
-                            string(row, "execution_id")?.into(),
-                            turn.clone(),
-                        ));
-                    }
-                }
-            }
-            DisplayRead::Saved(row) => self.saved(&row, &value)?,
-            DisplayRead::Shell(id, turn) => self.shell(&turn, &id, value),
-            DisplayRead::Output(id, fact, _) => self.shell_page(&id, fact, &value)?,
-            DisplayRead::Stopped => unreachable!("pure display continuation"),
-        }
-        Ok(())
-    }
-
-    fn saved(&mut self, row: &Value, body: &Value) -> Result<()> {
+    async fn saved(&mut self, args: &Args, row: &Value) -> Result<()> {
         let id = string(row, "node_id")?;
+        if !self.seen.insert(id.into()) {
+            return Ok(());
+        }
+        let body = args
+            .cli(
+                &["history", "read", "--node", id, "--limit-bytes", "65536"],
+                None,
+            )
+            .await?;
         let text = body["text"].as_str().ok_or("Missing saved answer text")?;
         let attempt = row["provenance"]["attempt_id"]
             .as_str()
@@ -257,27 +138,33 @@ impl Display {
             && let Some(preview) = self.previews.remove(attempt)
         {
             if let Some(suffix) = text.strip_prefix(&preview.text) {
-                self.chunk(attempt, suffix);
+                self.chunk(attempt, suffix).await?;
             } else {
-                self.chunk(attempt, "\n\n[This preview differs from the saved answer.]");
-                self.chunk(id, text);
+                self.chunk(attempt, "\n\n[This preview differs from the saved answer.]")
+                    .await?;
+                self.chunk(id, text).await?;
             }
         } else {
-            self.chunk(id, text);
+            self.chunk(id, text).await?;
         }
         if !body["next_cursor"].is_null() {
             self.chunk(
                 attempt.unwrap_or(id),
                 "\n\n[Read the remaining saved answer in Shellboy History.]",
-            );
+            )
+            .await?;
         }
         Ok(())
     }
 
-    fn shell(&mut self, turn: &str, id: &str, fact: Value) {
+    async fn shell(&mut self, args: &Args, turn: &str, id: &str) -> Result<()> {
+        if self.shells.get(id).is_some_and(|state| state.closed) {
+            return Ok(());
+        }
+        let fact = args.cli(&["shell", "get", "--execution", id], None).await?;
         if fact["execution_id"] != id || fact["turn_id"] != turn || fact["thread_id"] != self.thread
         {
-            return;
+            return Ok(());
         }
         if !self.shells.contains_key(id) {
             let title = fact["command"]
@@ -291,7 +178,7 @@ impl Display {
                 card["content"] = json!([{"type":"terminal","terminalId":id}]);
                 card["_meta"] = json!({"terminal_info":{"terminal_id":id,"cwd":fact["cwd"]}});
             }
-            self.update(card);
+            self.update(card).await?;
             self.shells.insert(
                 id.into(),
                 Shell {
@@ -302,41 +189,29 @@ impl Display {
             );
         }
         if self.terminal {
-            self.queue_shell_page(id, fact);
-        } else {
-            self.shell_exit(id, &fact);
-        }
-    }
-
-    fn queue_shell_page(&mut self, id: &str, fact: Value) {
-        self.work.push_front(DisplayRead::Output(
-            id.into(),
-            fact,
-            self.shells[id].cursor.clone(),
-        ));
-    }
-
-    fn shell_page(&mut self, id: &str, fact: Value, page: &Value) -> Result<()> {
-        if page["raw_bytes"] != 0 {
-            let data = page["text"].as_str().ok_or("Missing shell output text")?;
-            let cursor = string(page, "cursor")?;
-            if self.shells[id].cursor.as_deref() == Some(cursor) {
-                return Err("Shell output cursor did not advance".into());
-            }
-            self.shells.get_mut(id).expect("known shell").cursor = Some(cursor.into());
-            if !data.is_empty() {
-                self.update(json!({"sessionUpdate":"tool_call_update","toolCallId":id,"_meta":{"terminal_output":{"terminal_id":id,"data":data}}}));
-            }
-            if fact["output_complete"] == true && page["output_complete"] != true {
-                self.queue_shell_page(id, fact);
-                return Ok(());
+            loop {
+                let mut query = vec!["shell", "read", "--execution", id, "--limit-bytes", "16384"];
+                if let Some(cursor) = self.shells[id].cursor.as_deref() {
+                    query.extend(["--cursor", cursor]);
+                }
+                let page = args.cli(&query, None).await?;
+                let data = page["text"].as_str().ok_or("Missing shell output text")?;
+                if page["raw_bytes"] == 0 {
+                    break;
+                }
+                let cursor = string(&page, "cursor")?;
+                if self.shells[id].cursor.as_deref() == Some(cursor) {
+                    return Err("Shell output cursor did not advance".into());
+                }
+                self.shells.get_mut(id).expect("known shell").cursor = Some(cursor.into());
+                if !data.is_empty() {
+                    self.update(json!({"sessionUpdate":"tool_call_update","toolCallId":id,"_meta":{"terminal_output":{"terminal_id":id,"data":data}}})).await?;
+                }
+                if fact["output_complete"] != true || page["output_complete"] == true {
+                    break;
+                }
             }
         }
-        self.shell_exit(id, &fact);
-        Ok(())
-    }
-
-    fn shell_exit(&mut self, id: &str, fact: &Value) {
         if matches!(
             fact["state"].as_str(),
             Some("exited" | "failed" | "stopped")
@@ -347,11 +222,19 @@ impl Display {
             } else {
                 "failed"
             };
-            self.finish_shell(id, status, &fact["exit_code"], false);
+            self.finish_shell(id, status, &fact["exit_code"], false)
+                .await?;
         }
+        Ok(())
     }
 
-    fn finish_shell(&mut self, id: &str, status: &str, code: &Value, cancelled: bool) {
+    async fn finish_shell(
+        &mut self,
+        id: &str,
+        status: &str,
+        code: &Value,
+        cancelled: bool,
+    ) -> Result<()> {
         let mut patch = json!({"sessionUpdate":"tool_call_update","toolCallId":id,"status":status});
         if self.terminal {
             patch["_meta"] = json!({"terminal_exit":{"terminal_id":id,"exit_code":code}});
@@ -359,95 +242,163 @@ impl Display {
         if cancelled {
             patch["title"] = json!("Shell (Turn interrupted)");
         }
-        self.update(patch);
+        self.update(patch).await?;
         self.shells.get_mut(id).expect("known shell").closed = true;
+        Ok(())
     }
-}
 
-enum DisplayRead {
-    Usage(Value, String),
-    Preview(String, Option<String>),
-    Cut(String, Value),
-    Attempt(String, bool),
-    Shells(String, Option<String>),
-    Saved(Value),
-    Shell(String, String),
-    Output(String, Value, Option<String>),
-    Stopped,
-}
-
-impl DisplayRead {
-    async fn read(&self, args: &Args, thread: &str) -> Result<Value> {
-        match self {
-            Self::Usage(row, _) => {
-                args.cli(
-                    &["usage", "get", "--attempt", string(row, "attempt_id")?],
-                    None,
-                )
-                .await
+    async fn cut(&mut self, args: &Args, turn: &str, event: &Value) -> Result<()> {
+        let cut = args
+            .cli(
+                &[
+                    "history",
+                    "window",
+                    "--thread",
+                    self.thread,
+                    "--before",
+                    "63",
+                    "--after",
+                    "0",
+                ],
+                None,
+            )
+            .await?;
+        let mut executions = self
+            .shells
+            .iter()
+            .filter(|(_, state)| !state.closed)
+            .map(|(id, _)| id.clone())
+            .collect::<std::collections::BTreeSet<_>>();
+        for output in event["output"].as_array().into_iter().flatten() {
+            if output["thread_id"] == self.thread {
+                executions.insert(string(output, "execution_id")?.into());
             }
-            Self::Preview(_, cursor) => events(args, thread, cursor.as_deref(), false).await,
-            Self::Attempt(id, _) => args.cli(&["usage", "get", "--attempt", id], None).await,
-            Self::Shells(_, cursor) => {
-                let mut query = vec!["shell", "list", "--thread", thread];
-                if let Some(cursor) = cursor {
-                    query.extend(["--cursor", cursor]);
-                }
-                args.cli(&query, None).await
-            }
-            Self::Cut(..) => {
-                args.cli(
-                    &[
-                        "history", "window", "--thread", thread, "--before", "63", "--after", "0",
-                    ],
-                    None,
-                )
-                .await
-            }
-            Self::Saved(row) => {
-                args.cli(
-                    &[
-                        "history",
-                        "read",
-                        "--node",
-                        string(row, "node_id")?,
-                        "--limit-bytes",
-                        "65536",
-                    ],
-                    None,
-                )
-                .await
-            }
-            Self::Shell(id, _) => args.cli(&["shell", "get", "--execution", id], None).await,
-            Self::Output(id, _, cursor) => {
-                let mut query = vec!["shell", "read", "--execution", id, "--limit-bytes", "16384"];
-                if let Some(cursor) = cursor {
-                    query.extend(["--cursor", cursor]);
-                }
-                args.cli(&query, None).await
-            }
-            Self::Stopped => unreachable!("pure display continuation"),
         }
+        for row in cut["items"].as_array().ok_or("Missing History rows")? {
+            if row["provenance"]["turn_id"] != turn {
+                continue;
+            }
+            for tool in row["executions"].as_array().into_iter().flatten() {
+                if let Some(id) = tool["execution_id"].as_str() {
+                    executions.insert(id.into());
+                }
+            }
+            if row["kind"] == "assistant_response" {
+                self.saved(args, row).await?;
+            }
+        }
+        for id in executions {
+            self.shell(args, turn, &id).await?;
+        }
+        Ok(())
     }
 }
 
-async fn events(args: &Args, thread: &str, cursor: Option<&str>, watch: bool) -> Result<Value> {
+async fn events(args: &Args, thread: &str, cursor: Option<&str>) -> Result<Value> {
     let mut query = vec![
         "events",
         "wait",
         "--thread",
         thread,
         "--text",
+        "--output",
         "--timeout-ms",
-        if watch { "30000" } else { "0" },
+        "30000",
     ];
-    if watch {
-        query.push("--output");
-    }
     if let Some(cursor) = cursor {
         query.extend(["--change-cursor", cursor]);
     }
     args.cli(&query, None).await
+}
+
+struct Admission {
+    turn: String,
+    cursor: String,
+    event: Value,
+}
+
+async fn observe(
+    args: &Args,
+    out: &Output,
+    thread: &str,
+    terminal: bool,
+    admission: Admission,
+) -> Result<Value> {
+    let Admission {
+        turn,
+        mut cursor,
+        mut event,
+    } = admission;
+    let turn = &turn;
+    let mut display = Display {
+        out,
+        thread,
+        terminal,
+        previews: BTreeMap::new(),
+        retired: HashSet::new(),
+        shells: BTreeMap::new(),
+        seen: HashSet::new(),
+    };
+    loop {
+        let state = args.cli(&["turn", "get", "--turn", turn], None).await?;
+        if state["turn_id"] != *turn || state["thread_id"] != thread {
+            return Err("Turn ownership changed".into());
+        }
+        display.live(&event, args, turn).await?;
+        display.cut(args, turn, &event).await?;
+        match state["state"].as_str() {
+            Some("completed" | "stopped") => {
+                if let Some(node) = state["end_message_node_id"].as_str() {
+                    display.saved(args, &json!({"node_id":node})).await?;
+                }
+                let cancelled = state["state"] == "stopped";
+                if cancelled {
+                    let active = display
+                        .shells
+                        .iter()
+                        .filter(|(_, s)| !s.background && !s.closed)
+                        .map(|(id, _)| id.clone())
+                        .collect::<Vec<_>>();
+                    for id in active {
+                        display
+                            .finish_shell(&id, "failed", &Value::Null, true)
+                            .await?;
+                    }
+                }
+                return Ok(json!({"stopReason":if cancelled { "cancelled" } else { "end_turn" }}));
+            }
+            Some("failed") => {
+                return Err("Shellboy Turn failed; see the saved Turn in Shellboy".into());
+            }
+            Some("recovery_wait") => {
+                return Err(
+                    "Shellboy Turn needs an explicit recovery decision; inspect it in Shellboy"
+                        .into(),
+                );
+            }
+            Some("preparing" | "running" | "waiting") => (),
+            _ => return Err("Unknown Shellboy Turn state".into()),
+        }
+        event = events(args, thread, Some(&cursor)).await?;
+        cursor = string(&event, "change_cursor")?.into();
+    }
+}
+
+async fn question_hints(args: &Args, thread: &str, cursor: &str) -> Result<Value> {
+    args.cli(
+        &[
+            "events",
+            "wait",
+            "--thread",
+            thread,
+            "--change-cursor",
+            cursor,
+            "--timeout-ms",
+            "30000",
+        ],
+        None,
+    )
+    .await
 }
 
 fn update_frame(thread: &str, update: Value) -> Value {
@@ -504,14 +455,14 @@ enum Input {
 }
 
 enum Call {
-    Watch(Option<String>),
+    AdmissionWatch(Option<String>),
+    QuestionWatch(String),
     Send,
     Resolve(String),
     Withdraw(String),
     Interrupt(String),
     ObserveTurn(String),
     CheckOffer(String, String, String),
-    Display(DisplayRead),
     Discover(u64, questions::Scan),
     Validate(String, String, String, Validation),
     Reply(String, String, String, String),
@@ -525,7 +476,7 @@ enum Fact {
     Interrupted,
     TurnObserved(Value),
     OfferChecked(String, bool),
-    Display(DisplayRead, Value),
+    DisplayDone(Result<Value>),
     Discovered(u64, questions::Scan, Result<Value>),
     Validated(String, Validation, Result<Value>),
     Replied(String, Result<Value>),
@@ -535,6 +486,7 @@ struct Frame(Value, Option<Weak<questions::Publication>>);
 
 enum Cmd {
     Core(Call),
+    Observe(Admission),
     Register { id: String, text: String },
     Retire,
     Output(Frame),
@@ -573,7 +525,7 @@ struct State {
     offer_dirty: bool,
     offer_reading: bool,
     saved_turn: Option<Value>,
-    display: Display,
+    admission_event: Value,
     discovery: questions::Discovery,
     offer: Option<Offer>,
     next_offer: u64,
@@ -585,7 +537,7 @@ struct State {
 }
 
 impl State {
-    fn new(thread: String, terminal: bool) -> Self {
+    fn new() -> Self {
         Self {
             phase: Phase::Baseline,
             cancel: false,
@@ -601,19 +553,7 @@ impl State {
             offer_dirty: false,
             offer_reading: false,
             saved_turn: None,
-            display: Display {
-                frames: VecDeque::new(),
-                work: VecDeque::new(),
-                reading: false,
-                dirty: false,
-                preview_cursor: None,
-                thread,
-                terminal,
-                previews: BTreeMap::new(),
-                retired: HashSet::new(),
-                shells: BTreeMap::new(),
-                seen: HashSet::new(),
-            },
+            admission_event: Value::Null,
             discovery: questions::Discovery::default(),
             offer: None,
             next_offer: 0,
@@ -625,10 +565,20 @@ impl State {
         }
     }
 
+    fn follow(&mut self, turn: &str, cmds: &mut Vec<Cmd>) -> Result<()> {
+        let cursor = self.cursor.clone().ok_or("Missing admission cursor")?;
+        self.phase = Phase::Following(turn.into());
+        self.saved_hint();
+        cmds.push(Cmd::Observe(Admission {
+            turn: turn.into(),
+            cursor,
+            event: std::mem::take(&mut self.admission_event),
+        }));
+        Ok(())
+    }
+
     fn saved_hint(&mut self) {
-        self.admission_dirty = true;
         self.turn_dirty = true;
-        self.display.dirty = true;
         self.offer_dirty = true;
         self.discovery.mark_dirty();
     }
@@ -650,10 +600,7 @@ impl State {
     }
 
     fn output_ready(&self) -> bool {
-        self.dismissal.is_some()
-            || self.opening.is_some()
-            || self.notice.is_some()
-            || !self.display.frames.is_empty()
+        self.dismissal.is_some() || self.opening.is_some() || self.notice.is_some()
     }
 
     fn notice(&mut self, thread: &str, ask: &str, text: &str) {
@@ -692,8 +639,7 @@ impl State {
                     .dismissal
                     .take()
                     .or_else(|| self.opening.take())
-                    .or_else(|| self.notice.take())
-                    .or_else(|| self.display.frames.pop_front().map(|msg| Frame(msg, None)));
+                    .or_else(|| self.notice.take());
                 if let Some(frame) = frame {
                     cmds.push(Cmd::Output(frame));
                 }
@@ -726,29 +672,37 @@ impl State {
                     Fact::Watch(event) => {
                         self.watch = false;
                         let cursor = string(&event, "change_cursor")?.to_owned();
-                        self.cursor = Some(cursor.clone());
-                        if self.phase == Phase::Baseline {
-                            self.display.preview_cursor = Some(cursor);
-                            self.phase = Phase::Sending;
-                            cmds.push(Cmd::Core(Call::Send));
-                        } else if matches!(
-                            event["status"].as_str(),
-                            Some("changed" | "resync_required")
-                        ) {
-                            self.saved_hint();
-                        } else if event["status"] == "text" {
-                            self.display.dirty = true;
+                        self.cursor = Some(cursor);
+                        match self.phase {
+                            Phase::Baseline => {
+                                self.phase = Phase::Sending;
+                                cmds.push(Cmd::Core(Call::Send));
+                            }
+                            Phase::Queued(_) | Phase::Withdrawing(_) => {
+                                self.admission_event = event;
+                                self.admission_dirty = true;
+                            }
+                            Phase::Following(_)
+                                if matches!(
+                                    event["status"].as_str(),
+                                    Some("changed" | "resync_required")
+                                ) =>
+                            {
+                                self.saved_hint()
+                            }
+                            _ => (),
                         }
                     }
                     Fact::Sent(receipt) => {
                         if receipt["thread_id"] != thread {
                             return Err("Shellboy did not confirm the requested Thread".into());
                         }
-                        self.phase = match receipt["turn_id"].as_str() {
-                            Some(turn) => Phase::Following(turn.into()),
-                            None => Phase::Queued(string(&receipt, "message_id")?.into()),
-                        };
-                        self.saved_hint();
+                        if let Some(turn) = receipt["turn_id"].as_str() {
+                            self.follow(turn, &mut cmds)?;
+                        } else {
+                            self.phase = Phase::Queued(string(&receipt, "message_id")?.into());
+                            self.admission_dirty = true;
+                        }
                     }
                     Fact::Resolved(message, exact) => {
                         self.resolving = false;
@@ -757,8 +711,7 @@ impl State {
                                 return Err("Queued message ownership changed".into());
                             }
                             if let Some(turn) = exact["turn_id"].as_str() {
-                                self.phase = Phase::Following(turn.into());
-                                self.saved_hint();
+                                self.follow(turn, &mut cmds)?;
                             }
                         }
                     }
@@ -786,7 +739,6 @@ impl State {
                         self.turn_reading = false;
                         if !live(&state) {
                             self.retire(&mut cmds);
-                            self.display.dirty = true;
                         }
                         self.saved_turn = Some(state);
                     }
@@ -796,7 +748,11 @@ impl State {
                             self.retire(&mut cmds);
                         }
                     }
-                    Fact::Display(read, value) => self.display.complete(read, value)?,
+                    Fact::DisplayDone(result) => {
+                        self.retire(&mut cmds);
+                        self.phase = Phase::Done;
+                        self.completion = Some(result);
+                    }
                     Fact::Discovered(generation, step, value) => {
                         if self.accepting()
                             && let Phase::Following(turn) = &self.phase
@@ -874,7 +830,7 @@ impl State {
             Phase::Baseline => {
                 if !self.watch {
                     self.watch = true;
-                    cmds.push(Cmd::Core(Call::Watch(None)));
+                    cmds.push(Cmd::Core(Call::AdmissionWatch(None)));
                 }
             }
             Phase::Queued(message) if self.cancel && !self.withdrew => {
@@ -929,52 +885,28 @@ impl State {
             }
             _ => (),
         }
-        let mut display_read = self.display.next()?;
-        if display_read.is_none()
-            && self.display.dirty
-            && !self.display.busy()
-            && let Phase::Following(turn) = &self.phase
-            && let Some(saved) = &self.saved_turn
-        {
-            self.display.start(turn.clone(), saved);
-            display_read = self.display.next()?;
-            if !live(saved) {
-                self.phase = Phase::Done;
-                self.completion = Some(terminal_response(saved));
+        if !self.watch {
+            let watch = match self.phase {
+                Phase::Following(_) => Some(Call::QuestionWatch(
+                    self.cursor.clone().ok_or("Missing watch cursor")?,
+                )),
+                Phase::Queued(_) if !self.resolving && !self.admission_dirty => {
+                    Some(Call::AdmissionWatch(self.cursor.clone()))
+                }
+                _ => None,
+            };
+            if let Some(watch) = watch {
+                self.watch = true;
+                cmds.push(Cmd::Core(watch));
             }
         }
-        if let Some(step) = display_read {
-            cmds.push(Cmd::Core(Call::Display(step)));
-        }
-        if !self.watch
-            && (matches!(self.phase, Phase::Following(_))
-                || matches!(self.phase, Phase::Queued(_))
-                    && !self.resolving
-                    && !self.admission_dirty)
-        {
-            self.watch = true;
-            cmds.push(Cmd::Core(Call::Watch(self.cursor.clone())));
-        }
         if !self.output_ready()
-            && !self.display.busy()
             && !self.interrupting
             && let Some(done) = self.completion.take()
         {
             cmds.push(Cmd::Done(done));
         }
         Ok(cmds)
-    }
-}
-
-fn terminal_response(state: &Value) -> Result<Value> {
-    match state["state"].as_str() {
-        Some("completed") => Ok(json!({"stopReason":"end_turn"})),
-        Some("stopped") => Ok(cancelled()),
-        Some("failed") => Err("Shellboy Turn failed; see the saved Turn in Shellboy".into()),
-        Some("recovery_wait") => {
-            Err("Shellboy Turn needs an explicit recovery decision; inspect it in Shellboy".into())
-        }
-        _ => Err("Unknown Shellboy Turn state".into()),
     }
 }
 
@@ -1141,7 +1073,7 @@ impl Actor {
     }
 
     pub async fn run(mut self, label: &str, text: &str) -> Result<Value> {
-        let mut state = State::new(self.thread.clone(), self.terminal);
+        let mut state = State::new();
         let mut effects = JoinSet::new();
         let (writes, mut receipts) = tokio::sync::mpsc::channel(2);
         let mut form: Option<questions::Form> = None;
@@ -1154,6 +1086,19 @@ impl Actor {
             for cmd in commands {
                 match cmd {
                     Cmd::Core(call) => self.dispatch(&mut effects, &writes, call, label, text)?,
+                    Cmd::Observe(admission) => {
+                        let (args, out, thread, terminal) = (
+                            self.args.clone(),
+                            self.out.clone(),
+                            self.thread.clone(),
+                            self.terminal,
+                        );
+                        effects.spawn(async move {
+                            Ok(Fact::DisplayDone(
+                                observe(&args, &out, &thread, terminal, admission).await,
+                            ))
+                        });
+                    }
                     Cmd::Register { id, text } => {
                         let registered = questions::Form::open(&self.forms, id);
                         let (frame, token) = registered.presentation(&self.thread, text);
@@ -1211,8 +1156,11 @@ async fn receive_form(form: &mut Option<questions::Form>) -> Option<Value> {
 impl Call {
     async fn run(self, args: Args, thread: String) -> Result<Fact> {
         Ok(match self {
-            Self::Watch(cursor) => {
-                Fact::Watch(events(&args, &thread, cursor.as_deref(), true).await?)
+            Self::AdmissionWatch(cursor) => {
+                Fact::Watch(events(&args, &thread, cursor.as_deref()).await?)
+            }
+            Self::QuestionWatch(cursor) => {
+                Fact::Watch(question_hints(&args, &thread, &cursor).await?)
             }
             Self::Resolve(message) => {
                 let exact = args
@@ -1226,10 +1174,6 @@ impl Call {
                     .cli(&["message", "get", "--message", &ask], None)
                     .await?;
                 Fact::OfferChecked(id, questions::eligible(&item, &thread, &turn, &ask))
-            }
-            Self::Display(step) => {
-                let value = step.read(&args, &thread).await?;
-                Fact::Display(step, value)
             }
             Self::Discover(generation, step) => {
                 let value = step.read(&args, &thread).await;
