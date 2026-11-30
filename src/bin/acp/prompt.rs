@@ -24,54 +24,12 @@ pub fn text(params: &Value) -> Result<String> {
     Ok(text)
 }
 
-// Events carry transient previews as well as dirty hints. Bound the preview
-// backlog separately from observation; the saved cut and shell cursors remain
-// authoritative if a consumer stalls past the retained preview window.
-const DISPLAY_EVENT_WINDOW: usize = 32;
-
-#[derive(Default)]
-struct DisplayEvents(VecDeque<Value>);
-
-impl DisplayEvents {
-    fn push(&mut self, mut event: Value) {
-        let mut preview = json!({});
-        for key in ["live_text", "attempt_ends", "output"] {
-            if let Some(items) = event.get_mut(key).filter(|items| items.is_array()) {
-                preview[key] = items.take();
-            }
-        }
-        if self.0.len() == DISPLAY_EVENT_WINDOW {
-            self.0.pop_front();
-        }
-        self.0.push_back(preview);
-    }
-
-    fn initial_cut(&mut self) {
-        if self.0.is_empty() {
-            self.0.push_back(Value::Null);
-        }
-    }
-
-    fn take(&mut self) -> Value {
-        let mut batch = json!({"live_text":[],"attempt_ends":[],"output":[]});
-        for mut event in self.0.drain(..) {
-            for key in ["live_text", "attempt_ends", "output"] {
-                if let Some(items) = event.get_mut(key).and_then(Value::as_array_mut) {
-                    batch[key]
-                        .as_array_mut()
-                        .expect("display array")
-                        .append(items);
-                }
-            }
-        }
-        batch
-    }
-}
-
 struct Display {
     frames: VecDeque<Value>,
     work: VecDeque<DisplayRead>,
     reading: bool,
+    dirty: bool,
+    preview_cursor: Option<String>,
     thread: String,
     terminal: bool,
     previews: BTreeMap<String, Preview>,
@@ -105,15 +63,26 @@ impl Display {
         self.update(json!({"sessionUpdate":"agent_message_chunk","messageId":id,"content":{"type":"text","text":text}}));
     }
 
-    fn start(&mut self, event: Value, turn: String, saved: &Value) {
-        for row in event["live_text"].as_array().into_iter().flatten() {
+    fn start(&mut self, turn: String, saved: &Value) {
+        self.dirty = false;
+        self.work.push_back(DisplayRead::Preview(
+            turn.clone(),
+            self.preview_cursor.clone(),
+        ));
+        self.work.push_back(DisplayRead::Cut(turn, saved.clone()));
+    }
+
+    fn preview(&mut self, turn: String, page: &Value) -> Result<()> {
+        self.preview_cursor = Some(string(page, "change_cursor")?.into());
+        for row in page["live_text"].as_array().into_iter().flatten().rev() {
             if row["thread_id"] == self.thread {
                 self.work
-                    .push_back(DisplayRead::Usage(row.clone(), turn.clone()));
+                    .push_front(DisplayRead::Usage(row.clone(), turn.clone()));
             }
         }
-        self.work
-            .push_back(DisplayRead::Cut(event, turn, saved.clone()));
+        // The saved cut already scheduled after this read also handles a lost cursor or text gap.
+        self.dirty |= page["more"] == true;
+        Ok(())
     }
 
     fn live(&mut self, row: &Value) -> Result<()> {
@@ -147,54 +116,30 @@ impl Display {
         Ok(())
     }
 
-    fn cut(&mut self, cut: &Value, event: &Value, turn: &str, state: Value) -> Result<()> {
-        for end in event["attempt_ends"].as_array().into_iter().flatten() {
-            let id = string(end, "attempt_id")?;
-            if end["outcome"] == "not_adopted"
-                && let Some(preview) = self.previews.remove(id)
-                && !preview.text.is_empty()
-            {
-                self.retired.insert(id.into());
-                self.chunk(id, "\n\n[This preview was not saved.]");
-            }
-        }
-        let mut executions = self
-            .shells
-            .iter()
-            .filter(|(_, shell)| !shell.closed)
-            .map(|(id, _)| id.clone())
-            .collect::<std::collections::BTreeSet<_>>();
-        for output in event["output"].as_array().into_iter().flatten() {
-            if output["thread_id"] == self.thread {
-                executions.insert(string(output, "execution_id")?.into());
-            }
-        }
+    fn cut(&mut self, cut: &Value, turn: &str, state: Value) -> Result<()> {
         for row in cut["items"].as_array().ok_or("Missing History rows")? {
             if row["provenance"]["turn_id"] != turn {
                 continue;
-            }
-            for tool in row["executions"].as_array().into_iter().flatten() {
-                if let Some(id) = tool["execution_id"].as_str() {
-                    executions.insert(id.into());
-                }
             }
             if row["kind"] == "assistant_response" {
                 self.work.push_back(DisplayRead::Saved(row.clone()));
             }
         }
+        if !live(&state)
+            && let Some(node) = state["end_message_node_id"].as_str()
+        {
+            self.work
+                .push_back(DisplayRead::Saved(json!({"node_id":node})));
+        }
         self.work.extend(
-            executions
-                .into_iter()
-                .map(|id| DisplayRead::Shell(id, turn.into())),
+            self.previews
+                .keys()
+                .cloned()
+                .map(|id| DisplayRead::Attempt(id, !live(&state))),
         );
-        if !live(&state) {
-            if let Some(node) = state["end_message_node_id"].as_str() {
-                self.work
-                    .push_back(DisplayRead::Saved(json!({"node_id":node})));
-            }
-            if state["state"] == "stopped" {
-                self.work.push_back(DisplayRead::Stopped);
-            }
+        self.work.push_back(DisplayRead::Shells(turn.into(), None));
+        if state["state"] == "stopped" {
+            self.work.push_back(DisplayRead::Stopped);
         }
         Ok(())
     }
@@ -219,6 +164,7 @@ impl Display {
                         continue;
                     }
                 }
+                DisplayRead::Attempt(id, _) if !self.previews.contains_key(id) => continue,
                 DisplayRead::Saved(row) if !self.seen.insert(string(row, "node_id")?.into()) => {
                     continue;
                 }
@@ -255,7 +201,41 @@ impl Display {
                     self.live(&row)?;
                 }
             }
-            DisplayRead::Cut(event, turn, state) => self.cut(&value, &event, &turn, state)?,
+            DisplayRead::Preview(turn, _) => self.preview(turn, &value)?,
+            DisplayRead::Cut(turn, state) => self.cut(&value, &turn, state)?,
+            DisplayRead::Attempt(id, terminal) => {
+                if (terminal || matches!(value["state"].as_str(), Some("cancelled" | "failed")))
+                    && let Some(preview) = self.previews.remove(&id)
+                {
+                    self.retired.insert(id.clone());
+                    if !preview.text.is_empty() {
+                        self.chunk(&id, "\n\n[This preview was not saved.]");
+                    }
+                }
+            }
+            DisplayRead::Shells(turn, cursor) => {
+                let next = value["next_cursor"].as_str().map(str::to_owned);
+                if let Some(next) = next {
+                    if cursor.as_ref() == Some(&next) {
+                        return Err("Shell list cursor did not advance".into());
+                    }
+                    self.work
+                        .push_front(DisplayRead::Shells(turn.clone(), Some(next)));
+                }
+                for row in value["items"]
+                    .as_array()
+                    .ok_or("Missing shell list rows")?
+                    .iter()
+                    .rev()
+                {
+                    if row["turn_id"] == turn && row["thread_id"] == self.thread {
+                        self.work.push_front(DisplayRead::Shell(
+                            string(row, "execution_id")?.into(),
+                            turn.clone(),
+                        ));
+                    }
+                }
+            }
             DisplayRead::Saved(row) => self.saved(&row, &value)?,
             DisplayRead::Shell(id, turn) => self.shell(&turn, &id, value),
             DisplayRead::Output(id, fact, _) => self.shell_page(&id, fact, &value)?,
@@ -386,7 +366,10 @@ impl Display {
 
 enum DisplayRead {
     Usage(Value, String),
-    Cut(Value, String, Value),
+    Preview(String, Option<String>),
+    Cut(String, Value),
+    Attempt(String, bool),
+    Shells(String, Option<String>),
     Saved(Value),
     Shell(String, String),
     Output(String, Value, Option<String>),
@@ -402,6 +385,15 @@ impl DisplayRead {
                     None,
                 )
                 .await
+            }
+            Self::Preview(_, cursor) => events(args, thread, cursor.as_deref(), false).await,
+            Self::Attempt(id, _) => args.cli(&["usage", "get", "--attempt", id], None).await,
+            Self::Shells(_, cursor) => {
+                let mut query = vec!["shell", "list", "--thread", thread];
+                if let Some(cursor) = cursor {
+                    query.extend(["--cursor", cursor]);
+                }
+                args.cli(&query, None).await
             }
             Self::Cut(..) => {
                 args.cli(
@@ -439,17 +431,19 @@ impl DisplayRead {
     }
 }
 
-async fn events(args: &Args, thread: &str, cursor: Option<&str>) -> Result<Value> {
+async fn events(args: &Args, thread: &str, cursor: Option<&str>, watch: bool) -> Result<Value> {
     let mut query = vec![
         "events",
         "wait",
         "--thread",
         thread,
         "--text",
-        "--output",
         "--timeout-ms",
-        "30000",
+        if watch { "30000" } else { "0" },
     ];
+    if watch {
+        query.push("--output");
+    }
     if let Some(cursor) = cursor {
         query.extend(["--change-cursor", cursor]);
     }
@@ -515,7 +509,7 @@ enum Call {
     Resolve(String),
     Withdraw(String),
     Interrupt(String),
-    Reconcile(String),
+    ObserveTurn(String),
     CheckOffer(String, String, String),
     Display(DisplayRead),
     Discover(u64, questions::Scan),
@@ -529,7 +523,7 @@ enum Fact {
     Resolved(String, Value),
     Withdrawn(String, Value),
     Interrupted,
-    Reconciled(Value),
+    TurnObserved(Value),
     OfferChecked(String, bool),
     Display(DisplayRead, Value),
     Discovered(u64, questions::Scan, Result<Value>),
@@ -573,9 +567,11 @@ struct State {
     resolving: bool,
     watch: bool,
     cursor: Option<String>,
-    display_events: DisplayEvents,
-    dirty: bool,
-    reconciling: bool,
+    admission_dirty: bool,
+    turn_dirty: bool,
+    turn_reading: bool,
+    offer_dirty: bool,
+    offer_reading: bool,
     saved_turn: Option<Value>,
     display: Display,
     discovery: questions::Discovery,
@@ -599,14 +595,18 @@ impl State {
             resolving: false,
             watch: false,
             cursor: None,
-            display_events: DisplayEvents::default(),
-            dirty: false,
-            reconciling: false,
+            admission_dirty: false,
+            turn_dirty: false,
+            turn_reading: false,
+            offer_dirty: false,
+            offer_reading: false,
             saved_turn: None,
             display: Display {
                 frames: VecDeque::new(),
                 work: VecDeque::new(),
                 reading: false,
+                dirty: false,
+                preview_cursor: None,
                 thread,
                 terminal,
                 previews: BTreeMap::new(),
@@ -623,6 +623,14 @@ impl State {
             notice: None,
             completion: None,
         }
+    }
+
+    fn saved_hint(&mut self) {
+        self.admission_dirty = true;
+        self.turn_dirty = true;
+        self.display.dirty = true;
+        self.offer_dirty = true;
+        self.discovery.mark_dirty();
     }
 
     fn retire(&mut self, cmds: &mut Vec<Cmd>) {
@@ -717,16 +725,19 @@ impl State {
                 match fact {
                     Fact::Watch(event) => {
                         self.watch = false;
-                        self.cursor = Some(string(&event, "change_cursor")?.into());
+                        let cursor = string(&event, "change_cursor")?.to_owned();
+                        self.cursor = Some(cursor.clone());
                         if self.phase == Phase::Baseline {
+                            self.display.preview_cursor = Some(cursor);
                             self.phase = Phase::Sending;
                             cmds.push(Cmd::Core(Call::Send));
-                        } else if self.phase != Phase::Done {
-                            if matches!(self.phase, Phase::Following(_) | Phase::Queued(_)) {
-                                self.display_events.push(event);
-                            }
-                            self.dirty = true;
-                            self.discovery.mark_dirty();
+                        } else if matches!(
+                            event["status"].as_str(),
+                            Some("changed" | "resync_required")
+                        ) {
+                            self.saved_hint();
+                        } else if event["status"] == "text" {
+                            self.display.dirty = true;
                         }
                     }
                     Fact::Sent(receipt) => {
@@ -737,9 +748,7 @@ impl State {
                             Some(turn) => Phase::Following(turn.into()),
                             None => Phase::Queued(string(&receipt, "message_id")?.into()),
                         };
-                        self.display_events.initial_cut();
-                        self.dirty = true;
-                        self.discovery.mark_dirty();
+                        self.saved_hint();
                     }
                     Fact::Resolved(message, exact) => {
                         self.resolving = false;
@@ -749,9 +758,7 @@ impl State {
                             }
                             if let Some(turn) = exact["turn_id"].as_str() {
                                 self.phase = Phase::Following(turn.into());
-                                self.display_events.initial_cut();
-                                self.dirty = true;
-                                self.discovery.mark_dirty();
+                                self.saved_hint();
                             }
                         }
                     }
@@ -764,7 +771,7 @@ impl State {
                             Some("already_admitted") => {
                                 self.phase = Phase::Queued(message);
                                 self.withdrew = true;
-                                self.dirty = true;
+                                self.admission_dirty = true;
                             }
                             _ => {
                                 return Err(
@@ -775,22 +782,16 @@ impl State {
                         }
                     }
                     Fact::Interrupted => self.interrupting = false,
-                    Fact::Reconciled(state) => {
-                        self.reconciling = false;
+                    Fact::TurnObserved(state) => {
+                        self.turn_reading = false;
                         if !live(&state) {
                             self.retire(&mut cmds);
-                        } else if let Some(offer) = &self.offer {
-                            self.reconciling = true;
-                            cmds.push(Cmd::Core(Call::CheckOffer(
-                                offer.id.clone(),
-                                offer.ask.clone(),
-                                string(&state, "turn_id")?.into(),
-                            )));
+                            self.display.dirty = true;
                         }
                         self.saved_turn = Some(state);
                     }
                     Fact::OfferChecked(id, eligible) => {
-                        self.reconciling = false;
+                        self.offer_reading = false;
                         if !eligible && self.offer.as_ref().is_some_and(|offer| offer.id == id) {
                             self.retire(&mut cmds);
                         }
@@ -810,6 +811,7 @@ impl State {
                                     id: id.clone(),
                                     ask: ask.clone(),
                                 });
+                                self.offer_dirty = false;
                                 cmds.push(Cmd::Register { id, text });
                             } else {
                                 self.notice(thread, &ask, &format!("Question for you: {text}\n\nReply to this question in Shellboy."));
@@ -880,9 +882,9 @@ impl State {
                 self.phase = Phase::Withdrawing(message.clone());
                 cmds.push(Cmd::Core(Call::Withdraw(message)));
             }
-            Phase::Queued(message) if self.dirty && !self.resolving => {
+            Phase::Queued(message) if self.admission_dirty && !self.resolving => {
                 self.resolving = true;
-                self.dirty = false;
+                self.admission_dirty = false;
                 cmds.push(Cmd::Core(Call::Resolve(message.clone())));
             }
             Phase::Following(turn) => {
@@ -894,26 +896,28 @@ impl State {
                     // Deliver the admitted interrupt before planning any fallible observation.
                     return Ok(cmds);
                 }
-                if self.dirty && !self.reconciling && self.saved_turn.as_ref().is_none_or(live) {
-                    self.dirty = false;
-                    self.reconciling = true;
-                    cmds.push(Cmd::Core(Call::Reconcile(turn.clone())));
-                }
-                if !self.reconciling
-                    && let Some(saved) = &self.saved_turn
+                if self.turn_dirty
+                    && !self.turn_reading
+                    && self.saved_turn.as_ref().is_none_or(live)
                 {
-                    let terminal = !live(saved);
-                    if !self.display.busy() && (!self.display_events.0.is_empty() || terminal) {
-                        self.display
-                            .start(self.display_events.take(), turn.clone(), saved);
-                        if terminal {
-                            self.phase = Phase::Done;
-                            self.completion = Some(terminal_response(saved));
-                        }
-                    }
+                    self.turn_dirty = false;
+                    self.turn_reading = true;
+                    cmds.push(Cmd::Core(Call::ObserveTurn(turn.clone())));
                 }
                 if self.accepting()
-                    && !self.reconciling
+                    && self.offer_dirty
+                    && !self.offer_reading
+                    && let Some(offer) = &self.offer
+                {
+                    self.offer_dirty = false;
+                    self.offer_reading = true;
+                    cmds.push(Cmd::Core(Call::CheckOffer(
+                        offer.id.clone(),
+                        offer.ask.clone(),
+                        turn.clone(),
+                    )));
+                }
+                if self.accepting()
                     && self.answer.is_none()
                     && self.offer.is_none()
                     && self.dismissal.is_none()
@@ -925,12 +929,28 @@ impl State {
             }
             _ => (),
         }
-        if let Some(step) = self.display.next()? {
+        let mut display_read = self.display.next()?;
+        if display_read.is_none()
+            && self.display.dirty
+            && !self.display.busy()
+            && let Phase::Following(turn) = &self.phase
+            && let Some(saved) = &self.saved_turn
+        {
+            self.display.start(turn.clone(), saved);
+            display_read = self.display.next()?;
+            if !live(saved) {
+                self.phase = Phase::Done;
+                self.completion = Some(terminal_response(saved));
+            }
+        }
+        if let Some(step) = display_read {
             cmds.push(Cmd::Core(Call::Display(step)));
         }
         if !self.watch
             && (matches!(self.phase, Phase::Following(_))
-                || matches!(self.phase, Phase::Queued(_)) && !self.resolving && !self.dirty)
+                || matches!(self.phase, Phase::Queued(_))
+                    && !self.resolving
+                    && !self.admission_dirty)
         {
             self.watch = true;
             cmds.push(Cmd::Core(Call::Watch(self.cursor.clone())));
@@ -1191,14 +1211,16 @@ async fn receive_form(form: &mut Option<questions::Form>) -> Option<Value> {
 impl Call {
     async fn run(self, args: Args, thread: String) -> Result<Fact> {
         Ok(match self {
-            Self::Watch(cursor) => Fact::Watch(events(&args, &thread, cursor.as_deref()).await?),
+            Self::Watch(cursor) => {
+                Fact::Watch(events(&args, &thread, cursor.as_deref(), true).await?)
+            }
             Self::Resolve(message) => {
                 let exact = args
                     .cli(&["message", "get", "--message", &message], None)
                     .await?;
                 Fact::Resolved(message, exact)
             }
-            Self::Reconcile(turn) => Fact::Reconciled(turn_state(&args, &thread, &turn).await?),
+            Self::ObserveTurn(turn) => Fact::TurnObserved(turn_state(&args, &thread, &turn).await?),
             Self::CheckOffer(id, ask, turn) => {
                 let item = args
                     .cli(&["message", "get", "--message", &ask], None)
