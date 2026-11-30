@@ -73,3 +73,6 @@ Use one bridge per state directory and preserve that directory across restarts.
 
 Validation: loopback Socket Mode and fake Core fixture. Real Slack workspace
 and deployment on a real Windows or EC2 host: **not run**.
+
+Removing a channel route prevents new asks. Redelivery for a saved admission
+still uses the original Thread, reply address, and operation ID.

@@ -175,7 +175,7 @@ struct Request {
     channel: String,
     parent: String,
     text: String,
-    thread: String,
+    current_route: Option<String>,
 }
 
 struct Event {
@@ -267,7 +267,7 @@ async fn admit(
         channel,
         parent,
         text,
-        thread,
+        current_route,
     } = request;
     let existing = store.lock().expect("chat store").entries.get(&key).cloned();
     let mut entry = if let Some(entry) = existing {
@@ -276,6 +276,9 @@ async fn admit(
         }
         entry
     } else {
+        let Some(thread) = current_route else {
+            return Ok(());
+        };
         if !store
             .lock()
             .expect("chat store")

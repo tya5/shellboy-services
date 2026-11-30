@@ -102,7 +102,7 @@ async fn api(listener: TcpListener, socket: String, posts: mpsc::UnboundedSender
 }
 
 #[tokio::test]
-async fn socket_redelivery_replays_slow_ask_and_restart_posts_saved_reply() {
+async fn socket_redelivery_after_route_removal_recovers_and_posts_saved_reply() {
     tokio::time::timeout(Duration::from_secs(12), async {
         let state = tempfile::tempdir().unwrap();
         let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -110,35 +110,37 @@ async fn socket_redelivery_replays_slow_ask_and_restart_posts_saved_reply() {
         let base = UrlForTest::http(&listener);
         let (posts, mut posted) = mpsc::unbounded_channel();
         let api = tokio::spawn(api(listener, format!("ws://{}/", socket.local_addr().unwrap()), posts));
-        let cfg = Arc::new(Config { core:PathBuf::new(), data_dir:PathBuf::new(), core_config:PathBuf::new(), state_dir:state.path().into(), app_token_file:PathBuf::new(), bot_token_file:PathBuf::new(), team:"T1".into(),replay_window_hours:25,channels:BTreeMap::from([("C1".into(),"thread-1".into())]) });
         let core = Arc::new(FakeCore::default());
-        let start = || {
-            let (cfg, core, base) = (cfg.clone(),core.clone(),base.clone());
+        let start = |channels| {
+        let cfg = Config { core:PathBuf::new(), data_dir:PathBuf::new(), core_config:PathBuf::new(), state_dir:state.path().into(), app_token_file:PathBuf::new(), bot_token_file:PathBuf::new(), team:"T1".into(),replay_window_hours:25,channels };
+            let (core, base) = (core.clone(),base.clone());
             tokio::spawn(async move {
                 let slack = slack::Slack::new("xapp-fixture".into(),"xoxb-fixture".into()).unwrap().with_fake_origin(base);
                 bridge(&cfg,&slack,&*core,Store::open(&cfg.state_dir).unwrap()).await.unwrap();
             })
         };
-        let first = start();
+        let first = start(BTreeMap::from([("C1".into(),"thread-1".into())]));
         let mut ws = tokio_tungstenite::accept_async(socket.accept().await.unwrap().0).await.unwrap();
         let created = format!("{}.002", state::now().unwrap());
-        let event = |id| Message::Text(json!({"type":"events_api","envelope_id":id,"payload":{"type":"event_callback","team_id":"T1","event":{"type":"app_mention","user":"U1","channel":"C1","ts":created,"thread_ts":"100.001","text":"fixture request"}}}).to_string().into());
-        ws.send(event("first")).await.unwrap();
+        let event = |id, ts: &str| Message::Text(json!({"type":"events_api","envelope_id":id,"payload":{"type":"event_callback","team_id":"T1","event":{"type":"app_mention","user":"U1","channel":"C1","ts":ts,"thread_ts":"100.001","text":"fixture request"}}}).to_string().into());
+        ws.send(event("first", &created)).await.unwrap();
         core.started.notified().await;
-        ws.send(event("retry")).await.unwrap();
+        ws.send(event("while-pending", &created)).await.unwrap();
         // Ping after redelivery proves the service read the frames while the ask is pending.
         ws.send(Message::Ping(Bytes::from_static(b"during-ask"))).await.unwrap();
         assert_eq!(ws.next().await.unwrap().unwrap(),Message::Pong(Bytes::from_static(b"during-ask")));
-        core.release.notify_one();
-        let Message::Text(ack) = ws.next().await.unwrap().unwrap() else { panic!("missing ACK") };
-        assert_eq!(serde_json::from_str::<Value>(&ack).unwrap(),json!({"envelope_id":"retry"}));
-        assert_eq!(core.messages.lock().unwrap().len(),1);
         first.abort();
         assert!(first.await.unwrap_err().is_cancelled());
         drop(ws);
+        let second = start(BTreeMap::from([("C2".into(),"thread-2".into())]));
+        let mut ws = tokio_tungstenite::accept_async(socket.accept().await.unwrap().0).await.unwrap();
+        ws.send(event("new", &created.replace(".002", ".003"))).await.unwrap();
+        let Message::Text(ack) = ws.next().await.unwrap().unwrap() else { panic!("missing ACK") };
+        assert_eq!(serde_json::from_str::<Value>(&ack).unwrap(),json!({"envelope_id":"new"}));
+        ws.send(event("retry", &created)).await.unwrap();
+        let Message::Text(ack) = ws.next().await.unwrap().unwrap() else { panic!("missing ACK") };
+        assert_eq!(serde_json::from_str::<Value>(&ack).unwrap(),json!({"envelope_id":"retry"}));
         core.replied.store(true,Ordering::Release);
-        let second = start();
-        let _ws = tokio_tungstenite::accept_async(socket.accept().await.unwrap().0).await.unwrap();
         let post = posted.recv().await.unwrap();
         assert_eq!(post["channel"],"C1");
         assert_eq!(post["thread_ts"],"100.001");

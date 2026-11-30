@@ -193,9 +193,6 @@ pub(super) fn normalize(cfg: &Config, payload: &Value) -> Result<Option<Request>
     let Some(mention) = mention(payload, &cfg.team) else {
         return Ok(None);
     };
-    let Some(thread) = cfg.channels.get(mention.channel) else {
-        return Ok(None);
-    };
     let created = mention
         .ts
         .split_once('.')
@@ -212,7 +209,7 @@ pub(super) fn normalize(cfg: &Config, payload: &Value) -> Result<Option<Request>
         channel: mention.channel.into(),
         parent: mention.parent.into(),
         text: mention.text.into(),
-        thread: thread.clone(),
+        current_route: cfg.channels.get(mention.channel).cloned(),
     }))
 }
 
