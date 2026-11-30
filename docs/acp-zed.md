@@ -133,6 +133,10 @@ ACP session already owns the channel, a second session opens without taking
 it over and receives one notice. Each Thread has its own claim lock. Close
 removes the socket and releases the lock; the empty lock file is reused.
 
+Each exchange uses one newline-terminated JSON request and one newline-terminated
+JSON reply, at most 4,096 bytes each including the newline. The client keeps its
+write half open while waiting for the reply; EOF cancels a pending request.
+
 Thread のシェルで `shellboy-editor ping` を実行します。ローカルの ACP セッションが
 その Thread のチャネルを所有していれば `{"ok":true}` を返します。利用できない場合は
 `error.code: "no_editor"` と非ゼロの終了コードを返すため、通常のファイル操作を
@@ -145,6 +149,10 @@ Unix ソケットは `/tmp/shellboy-editor-UID` にあり、ACP セッション�
 チャネルを引き継がずに開き、そのことを一度だけ通知します。ロックは Thread ごとに
 独立しています。セッションを閉じるとソケットを削除してロックを解放し、空のロック
 ファイルは次回再利用します。
+
+要求と応答はそれぞれ改行で終わる JSON 1 件です。改行を含めて各 4,096 バイトが
+上限です。クライアントは応答を待つ間は書き込み側を閉じません。EOF を受け取ると
+処理中の要求を中止します。
 
 ## Verify / 検証
 

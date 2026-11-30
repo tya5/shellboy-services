@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
     task::JoinHandle,
     time::{Duration, timeout},
@@ -63,33 +63,70 @@ fn same_uid(stream: &UnixStream) -> bool {
         .is_ok_and(|peer| peer.uid() == effective_uid())
 }
 
-async fn read_frame(stream: &mut UnixStream) -> io::Result<Value> {
-    let mut bytes = Vec::new();
-    stream
-        .take(FRAME as u64 + 1)
-        .read_to_end(&mut bytes)
-        .await?;
+fn encode_frame(value: &Value) -> io::Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec(value)?;
+    bytes.push(b'\n');
     if bytes.len() > FRAME {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    Ok(serde_json::from_slice(&bytes)?)
+    Ok(bytes)
+}
+
+async fn read_frame(reader: &mut (impl AsyncBufRead + Unpin)) -> io::Result<Value> {
+    let mut bytes = Vec::new();
+    reader
+        .take(FRAME as u64)
+        .read_until(b'\n', &mut bytes)
+        .await?;
+    match bytes.strip_suffix(b"\n") {
+        Some(json) => Ok(serde_json::from_slice(json)?),
+        None if bytes.len() == FRAME => Err(io::ErrorKind::InvalidData.into()),
+        None => Err(io::ErrorKind::UnexpectedEof.into()),
+    }
+}
+
+async fn exchange(mut stream: UnixStream, frame: &[u8]) -> io::Result<Value> {
+    stream.write_all(frame).await?;
+    // Keep the write half open until the newline-terminated reply arrives.
+    read_frame(&mut BufReader::new(&mut stream)).await
+}
+
+async fn serve_request<F, R>(mut stream: UnixStream, dispatch: &F) -> io::Result<()>
+where
+    F: Fn(Value) -> R,
+    R: Future<Output = Value>,
+{
+    let (reader, mut writer) = stream.split();
+    let mut reader = BufReader::new(reader);
+    let request = match read_frame(&mut reader).await {
+        Ok(request) => Some(request),
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => None,
+        Err(error) => return Err(error),
+    };
+    tokio::select! {
+        biased;
+        // EOF cancels the in-flight dispatch; a second frame is not allowed either.
+        _ = reader.read_u8() => Ok(()),
+        result = async {
+            let reply = match request {
+                Some(request) => dispatch(request).await,
+                None => json!({"ok":false,"error":{"code":"invalid_request"}}),
+            };
+            writer.write_all(&encode_frame(&reply)?).await
+        } => result,
+    }
 }
 
 pub(super) async fn request(value: Value) -> Result<Value, &'static str> {
-    let frame = serde_json::to_vec(&value).map_err(|_| "invalid_request")?;
-    if frame.len() > FRAME {
-        return Err("invalid_request");
-    }
+    let frame = encode_frame(&value).map_err(|_| "invalid_request")?;
     let reply = timeout(BUDGET, async {
         let thread = std::env::var("SHELLBOY_THREAD_ID").map_err(io::Error::other)?;
         let (dir, _) = directory(false)?;
-        let mut stream = UnixStream::connect(socket_path(&dir, &thread)?).await?;
+        let stream = UnixStream::connect(socket_path(&dir, &thread)?).await?;
         if !same_uid(&stream) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        stream.write_all(&frame).await?;
-        stream.shutdown().await?;
-        read_frame(&mut stream).await
+        exchange(stream, &frame).await
     })
     .await
     .map_err(|_| "no_editor")?
@@ -150,22 +187,10 @@ impl SessionSocket {
         }
         let listener = UnixListener::bind(&path)?;
         let accept = tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                if !same_uid(&stream) {
-                    continue;
+            while let Ok((stream, _)) = listener.accept().await {
+                if same_uid(&stream) {
+                    let _ = timeout(BUDGET, serve_request(stream, &dispatch)).await;
                 }
-                let _ = timeout(BUDGET, async {
-                    let reply = match read_frame(&mut stream).await {
-                        Ok(request) => dispatch(request).await,
-                        Err(_) => json!({"ok":false,"error":{"code":"invalid_request"}}),
-                    };
-                    let bytes = serde_json::to_vec(&reply)?;
-                    if bytes.len() <= FRAME {
-                        stream.write_all(&bytes).await?;
-                    }
-                    Ok::<_, io::Error>(())
-                })
-                .await;
             }
         });
         Ok(Self {
@@ -193,6 +218,55 @@ mod tests {
 
     fn bind(dir: &Path, thread: &str) -> io::Result<SessionSocket> {
         SessionSocket::bind_in(dir, thread, |_| async { json!({"ok":true}) })
+    }
+
+    #[tokio::test]
+    async fn newline_request_gets_a_newline_reply_without_eof() {
+        let (mut peer, client) = UnixStream::pair().unwrap();
+        let request = json!({"method":"ping"});
+        let raw = encode_frame(&request).unwrap();
+        let exchange = exchange(client, &raw);
+        let server = async {
+            let mut reader = BufReader::new(&mut peer);
+            assert_eq!(read_frame(&mut reader).await.unwrap(), request);
+            let mut byte = [0u8];
+            assert_eq!(
+                peer.try_read(&mut byte).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            peer.write_all(b"{\"ok\":true}\n").await.unwrap();
+            // The client must finish without waiting for EOF on the reply.
+        };
+        let (result, ()) = timeout(BUDGET, async { tokio::join!(exchange, server) })
+            .await
+            .unwrap();
+        assert_eq!(result.unwrap(), json!({"ok":true}));
+    }
+
+    #[tokio::test]
+    async fn disconnect_cancels_a_dispatched_request_without_reply() {
+        let (server, mut client) = UnixStream::pair().unwrap();
+        let started = tokio::sync::Notify::new();
+        let dispatch = |_| async {
+            started.notify_one();
+            std::future::pending::<Value>().await
+        };
+        let exchange = async {
+            client.write_all(b"{\"method\":\"ping\"}\n").await.unwrap();
+            started.notified().await;
+            // Model an old half-closing client or a peer whose full connection was lost.
+            client.shutdown().await.unwrap();
+            assert_eq!(
+                client.read_u8().await.unwrap_err().kind(),
+                io::ErrorKind::UnexpectedEof
+            );
+        };
+        let (served, ()) = timeout(BUDGET, async {
+            tokio::join!(serve_request(server, &dispatch), exchange)
+        })
+        .await
+        .unwrap();
+        served.unwrap();
     }
 
     #[tokio::test]
