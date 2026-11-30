@@ -388,7 +388,7 @@ async fn health_and_exact_reply_across_two_disposable_owners() {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires explicit SHELLBOY_TEST_CORE path to Core v0.19.0"]
+#[ignore = "requires explicit SHELLBOY_TEST_CORE path to Core v0.20.0"]
 async fn transactional_directory_recovers_the_three_core_boundaries() {
     use std::os::unix::fs::PermissionsExt;
     const DIRECTORY: &str = env!("CARGO_BIN_EXE_shellboy-directory");
@@ -715,7 +715,7 @@ exec "$core" "$@"
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires explicit SHELLBOY_TEST_CORE path to Core v0.19.0"]
+#[ignore = "requires explicit SHELLBOY_TEST_CORE path to Core v0.20.0"]
 async fn scim_and_admin_changes_gate_receiver_and_resolver_on_next_request() {
     use std::{
         io::{Read, Write},

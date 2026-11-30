@@ -52,7 +52,8 @@ jobs:
           cargo build --locked --bin shellboy-studio
           sudo install -d -m 0755 /opt/team-trial
           sudo install -m 0755 target/debug/shellboy-studio /opt/team-trial/shellboy-studio
-      - name: Install released Core and build relay
+      # These Studio revisions require their exact Core v0.19.0 / IPC 61 pair.
+      - name: Install Core for the pinned Studio pair and build relay
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -76,14 +77,33 @@ jobs:
           rustup default stable
           cargo build --locked --bin shellboy-team --bin shellboy-directory
           sudo install -m 0755 target/debug/shellboy-team target/debug/shellboy-directory /opt/team-trial/
-      - name: Witness transactional directory and SCIM through public commands
-        if: matrix.mode == 'trusted-proxy'
-        env:
-          SHELLBOY_TEST_CORE: /opt/team-trial/shellboy
-        run: cargo test --locked --test team_relay -- --include-ignored
       - name: Witness Studio routing, socket permissions, and restricted SSH
         if: matrix.mode == 'trusted-proxy'
         run: sudo python3 tests/team-trial.py
       - name: Witness OIDC sign-in, routing, and sign-out drain
         if: matrix.mode == 'oidc'
         run: sudo python3 tests/team-oidc-trial.py
+
+  directory-release:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    env:
+      CORE_RELEASE: v0.20.0
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fetch checksum-verified Core for Services-only witnesses
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          archive="shellboy-${CORE_RELEASE}-x86_64-unknown-linux-gnu.tar.gz"
+          gh release download "$CORE_RELEASE" -R tya5/shellboy -p "$archive" -p SHA256SUMS
+          awk -v name="$archive" '$2 == name {print; n++} END {if (n != 1) exit 1}' SHA256SUMS | sha256sum --strict -c -
+          tar -xzf "$archive" "${archive%.tar.gz}/shellboy"
+          echo "SHELLBOY_TEST_CORE=$RUNNER_TEMP/${archive%.tar.gz}/shellboy" >> "$GITHUB_ENV"
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.99.1 --profile minimal
+      - name: Witness transactional directory and SCIM through public commands
+        run: cargo +1.99.1 test --locked --test team_relay -- --include-ignored
