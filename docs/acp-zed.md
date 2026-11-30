@@ -1,15 +1,15 @@
 # Shellboy in Zed / Zed で Shellboy を使う
 
-Zed can start a new Shellboy Thread at the open project's directory. Text
-prompts run through the existing local Shellboy owner. Zed shows streamed
-answers, shell tool cards, and the shell output it receives. Stop interrupts
-that prompt's exact Turn, not the Run; an execution may continue in Shellboy.
-The Thread and its saved History remain after the editor closes.
+The ACP bridge creates a Shellboy Thread in the open project's directory and
+runs prompts through the existing local owner. It sends streamed answer text
+and shell tool updates with output. ACP cancellation interrupts the prompt's
+exact Turn, not the Run. The Thread and saved History remain after the client
+closes. The Zed display and Stop button are not yet verified in the editor.
 
-Zed からプロジェクトのディレクトリを指定して新しい Shellboy Thread を作成
-できます。既存のローカルオーナーでテキストの依頼を処理し、回答とシェルの
-出力を表示します。停止ボタンは対象の Turn を中断します。Run は停止せず、
-シェルが実行を続ける場合があります。Zed を閉じても Thread と履歴は残ります。
+ACP ブリッジはプロジェクトのディレクトリに Thread を作成し、既存のローカル
+オーナーで依頼を処理します。回答のテキストとシェルの出力を ACP で送ります。
+キャンセルは対象の Turn を中断しますが Run は停止しません。終了後も Thread と
+履歴は残ります。Zed での表示と停止ボタンの動作は未確認です。
 
 ## Configure / 設定
 
@@ -58,10 +58,15 @@ history, forward MCP servers, accept attachments, or stream after the prompt.
 python3 -B tests/acp-client.py /absolute/path/to/shellboy target/debug/shellboy-acp
 ```
 
-On 2026-11-30 UTC the scripted ACP client passed on macOS arm64 with Core
-v0.19.0, a disposable owner, and a loopback fake model. The client gates the
-saved answer on receipt of live text, observes shell output before cancelling,
-and reads the same Thread's saved History. It does not launch Zed.
+**Scripted witness, passed (2026-11-30 UTC):** macOS arm64, Core v0.19.0,
+a disposable owner, and a loopback fake model. The ACP client received live
+text and shell output, sent `session/cancel`, observed the cancelled prompt,
+and read the same Thread in Core History.
+
+**Real Zed, not run:** shell-card rendering, streamed output display, and
+whether Stop sends the expected ACP cancellation have not been observed in
+Zed. Track the GUI result and redacted ACP log in [Services #19][gui]. The
+scripted witness is the landing gate; a failed GUI check reopens #11.
 
 For interactive verification, record Zed and OS versions. In a disposable
 project and owner, ask for a short answer, then ask for a harmless command
@@ -71,8 +76,14 @@ shell card and output, then run `shellboy --data-dir DIR history window
 command to get the session ID and exchange. Review and redact the log before
 sharing it; it may contain prompt text, shell output, and local paths.
 
-2026-11-30 UTC に macOS arm64、Core v0.19.0、一時オーナー、ループバックの
-模擬モデルでクライアントテストが成功しました。Zed の GUI は未検証です。
-GUI の確認ではバージョンと OS を記録し、短い回答とシェル出力を表示して停止を
-押し、同じ Thread の履歴を確認します。`dev: open acp logs` のログは共有前に
-本文、出力、ローカルパスなどを確認して必要な箇所を伏せてください。
+**スクリプト検証済み（2026-11-30 UTC）:** macOS arm64、Core v0.19.0、一時
+オーナー、ループバックの模擬モデルで、回答とシェル出力の受信、ACP での
+キャンセル、同じ Thread の履歴を確認しました。
+
+**実機の Zed では未実施:** ツールカードと出力の表示、停止ボタンからの ACP
+キャンセルは未確認です。結果と共有用に伏せ字にした ACP ログは [Services #19][gui]
+で追跡します。合流の条件はスクリプト検証で、GUI 検証が失敗した場合は #11 を再開します。
+`dev: open acp logs` のログは共有前に、本文、出力、ローカルパスなどを確認し、
+必要な箇所を伏せてください。
+
+[gui]: https://github.com/tya5/shellboy-services/issues/19
