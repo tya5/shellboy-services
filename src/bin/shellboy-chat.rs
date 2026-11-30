@@ -2,6 +2,8 @@
 mod slack;
 #[path = "chat/state.rs"]
 mod state;
+#[path = "chat/teams.rs"]
+mod teams;
 
 use clap::Parser;
 use serde::Deserialize;
@@ -21,11 +23,14 @@ type Result<T> = std::result::Result<T, &'static str>;
 #[derive(Parser)]
 #[command(
     version,
-    about = "Relay Slack mentions through configured Shellboy Threads"
+    about = "Relay chat mentions through configured Shellboy Threads"
 )]
 struct Args {
     #[arg(long)]
     config: PathBuf,
+    /// Serve a Teams Bot Connector endpoint instead of Slack Socket Mode.
+    #[arg(long)]
+    teams: bool,
 }
 
 #[derive(Deserialize)]
@@ -82,6 +87,9 @@ async fn main() -> std::process::ExitCode {
 }
 
 async fn run(args: Args) -> Result<()> {
+    if args.teams {
+        return teams::run(&args.config).await;
+    }
     let cfg: Config = serde_json::from_str(&read_file(&args.config, 65536)?)
         .map_err(|_| "Invalid chat config")?;
     if [
@@ -110,21 +118,44 @@ async fn run(args: Args) -> Result<()> {
         token(&cfg.bot_token_file, "xoxb-")?,
     )?;
     let store = Store::open(&cfg.state_dir)?;
-    bridge(&cfg, &slack, &Core(&cfg), store).await
+    bridge(
+        &cfg,
+        &slack,
+        &Core::new(&cfg.core, &cfg.core_config, &cfg.data_dir),
+        store,
+    )
+    .await
 }
 
 trait Owner {
     async fn call(&self, args: &[&str], input: Option<&str>) -> Result<Value>;
 }
 
-struct Core<'a>(&'a Config);
+struct Core<'a> {
+    binary: &'a std::path::Path,
+    config: &'a std::path::Path,
+    data: &'a std::path::Path,
+}
+impl<'a> Core<'a> {
+    fn new(
+        binary: &'a std::path::Path,
+        config: &'a std::path::Path,
+        data: &'a std::path::Path,
+    ) -> Self {
+        Self {
+            binary,
+            config,
+            data,
+        }
+    }
+}
 impl Owner for Core<'_> {
     async fn call(&self, args: &[&str], input: Option<&str>) -> Result<Value> {
-        let mut cmd = Command::new(&self.0.core);
+        let mut cmd = Command::new(self.binary);
         cmd.arg("--config")
-            .arg(&self.0.core_config)
+            .arg(self.config)
             .arg("--data-dir")
-            .arg(&self.0.data_dir)
+            .arg(self.data)
             .args(args)
             .env_clear()
             .kill_on_drop(true)

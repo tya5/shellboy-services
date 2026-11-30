@@ -59,3 +59,5 @@ This helper is independent of the stdio MCP bridge; that bridge does not use it 
 ## Slack mention bridge
 
 `shellboy-chat` routes approved Slack channel mentions to Shellboy Threads and posts saved replies in the original Slack thread. See the [Socket Mode setup and recovery guide](recipes/slack-chat/README.md).
+
+For Teams, see the [Azure Bot HTTPS setup and recovery guide](recipes/teams-chat/README.md).

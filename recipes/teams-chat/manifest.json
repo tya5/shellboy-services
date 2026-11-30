@@ -1,0 +1,25 @@
+{
+  "$schema": "https://developer.microsoft.com/en-us/json-schemas/teams/v1.19/MicrosoftTeams.schema.json",
+  "manifestVersion": "1.19",
+  "version": "1.0.0",
+  "id": "REPLACE_WITH_TEAMS_APP_PACKAGE_ID",
+  "developer": {
+    "name": "REPLACE_WITH_ORGANIZATION",
+    "websiteUrl": "https://example.org/",
+    "privacyUrl": "https://example.org/privacy",
+    "termsOfUseUrl": "https://example.org/terms"
+  },
+  "icons": { "outline": "outline.png", "color": "color.png" },
+  "name": { "short": "Shellboy" },
+  "description": {
+    "short": "Send approved channel mentions to Shellboy.",
+    "full": "Routes mentions in approved Teams channels to configured Shellboy Threads and posts saved answers into the original Teams discussion."
+  },
+  "accentColor": "#FFFFFF",
+  "bots": [{
+    "botId": "REPLACE_WITH_ENTRA_APP_ID",
+    "scopes": ["team"],
+    "isNotificationOnly": false,
+    "supportsFiles": false
+  }]
+}

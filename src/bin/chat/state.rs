@@ -53,20 +53,24 @@ pub struct Store {
     retired_through: u64,
     dir: PathBuf,
     _lock: File,
+    stem: String,
 }
 impl Store {
     pub fn open(dir: &Path) -> Result<Self> {
+        Self::open_named(dir, "chat")
+    }
+    pub fn open_named(dir: &Path, stem: &str) -> Result<Self> {
         let lock = options()
             .create(true)
             .truncate(false)
-            .open(dir.join("chat.lock"))
+            .open(dir.join(format!("{stem}.lock")))
             .map_err(|_| "Cannot open chat state lock")?;
         lock.try_lock()
             .map_err(|_| "Chat state directory already in use or cannot be locked")?;
         let Snapshot {
             entries,
             retired_through,
-        } = match File::open(dir.join("chat.json")) {
+        } = match File::open(dir.join(format!("{stem}.json"))) {
             Ok(file) => {
                 let mut bytes = Vec::new();
                 file.take(MAX_BYTES + 1)
@@ -96,6 +100,7 @@ impl Store {
             retired_through,
             dir: dir.into(),
             _lock: lock,
+            stem: stem.into(),
         })
     }
     pub fn allows_new(&self, created: u64, now: u64, hours: u64) -> bool {
@@ -143,7 +148,7 @@ impl Store {
         if bytes.len() as u64 > MAX_BYTES {
             return Err("Chat state exceeds size limit");
         }
-        let temp = self.dir.join("chat.tmp");
+        let temp = self.dir.join(format!("{}.tmp", self.stem));
         let removed = std::fs::remove_file(&temp);
         if removed.is_err_and(|err| err.kind() != std::io::ErrorKind::NotFound) {
             return Err("Cannot remove incomplete chat state");
@@ -156,7 +161,7 @@ impl Store {
             .and_then(|()| file.sync_all())
             .map_err(|_| "Cannot save chat state")?;
         drop(file);
-        std::fs::rename(&temp, self.dir.join("chat.json"))
+        std::fs::rename(&temp, self.dir.join(format!("{}.json", self.stem)))
             .map_err(|_| "Cannot replace chat state")?;
         self.entries = snapshot.entries;
         self.retired_through = retired_through;
