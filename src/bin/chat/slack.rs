@@ -1,6 +1,7 @@
-use super::Result;
+use super::{Config, Event, Request, Result};
 use futures_util::{SinkExt, StreamExt, stream::FuturesUnordered};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::{
@@ -9,10 +10,6 @@ use tokio_tungstenite::{
 };
 use url::Url;
 
-pub struct Event {
-    pub payload: Value,
-    pub ack: oneshot::Sender<()>,
-}
 pub struct Slack {
     http: reqwest::Client,
     app: String,
@@ -120,16 +117,16 @@ impl Slack {
         Ok(())
     }
 
-    pub async fn listen(&self, send: mpsc::Sender<Event>) -> Result<()> {
+    pub async fn listen(&self, cfg: &Config, send: mpsc::Sender<Event>) -> Result<()> {
         loop {
-            if let Err(error) = self.session(&send).await {
+            if let Err(error) = self.session(cfg, &send).await {
                 eprintln!("shellboy-chat: {error}; reconnecting Socket Mode");
             }
             tokio::time::sleep(Duration::from_secs(5)).await;
         }
     }
 
-    async fn session(&self, send: &mpsc::Sender<Event>) -> Result<()> {
+    async fn session(&self, cfg: &Config, send: &mpsc::Sender<Event>) -> Result<()> {
         let open = self.call("apps.connections.open", &self.app, None).await?;
         let url =
             Url::parse(super::field(&open, "url")?).map_err(|_| "Invalid Slack socket URL")?;
@@ -156,13 +153,19 @@ impl Slack {
             tokio::select! {
                 frame = ws.next() => match frame {
                     Some(Ok(Message::Text(text))) => {
-                        let Ok(mut envelope) = serde_json::from_str::<Value>(&text) else { continue; };
+                        let Ok(envelope) = serde_json::from_str::<Value>(&text) else { continue; };
                         if envelope["type"] == "disconnect" { return Ok(()); }
                         if envelope["type"] != "events_api" || acknowledgements.len() >= 17 { continue; }
                         let Some(id) = envelope["envelope_id"].as_str().filter(|id| !id.is_empty() && id.len()<=128).map(str::to_owned) else { continue; };
-                        let (ack, done) = oneshot::channel();
-                        if send.try_send(Event { payload: envelope["payload"].take(), ack }).is_ok() {
-                            acknowledgements.push(async move { done.await.ok().map(|()| id) });
+                        match normalize(cfg, &envelope["payload"]) {
+                            Ok(Some(request)) => {
+                                let (ack, done) = oneshot::channel();
+                                if send.try_send(Event { request, ack, deadline: None }).is_ok() {
+                                    acknowledgements.push(async move { done.await.ok().map(|()| id) });
+                                }
+                            }
+                            Ok(None) => acknowledge(&mut ws, &id).await?,
+                            Err(cause) => eprintln!("shellboy-chat: {cause}; Slack envelope not acknowledged"),
                         }
                     }
                     Some(Ok(Message::Ping(_))) => ws.flush().await.map_err(|_| "Cannot pong on Slack socket")?,
@@ -172,11 +175,59 @@ impl Slack {
                 },
                 Some(ack) = acknowledgements.next() => {
                     if let Some(id) = ack {
-                        ws.send(Message::Text(json!({"envelope_id":id}).to_string().into())).await.map_err(|_| "Cannot acknowledge Slack envelope")?;
+                        acknowledge(&mut ws, &id).await?;
                     }
                 }
             }
         }
+    }
+}
+
+async fn acknowledge(ws: &mut (impl SinkExt<Message> + Unpin), id: &str) -> Result<()> {
+    ws.send(Message::Text(json!({"envelope_id":id}).to_string().into()))
+        .await
+        .map_err(|_| "Cannot acknowledge Slack envelope")
+}
+
+pub(super) fn normalize(cfg: &Config, payload: &Value) -> Result<Option<Request>> {
+    let Some(mention) = mention(payload, &cfg.team) else {
+        return Ok(None);
+    };
+    let Some(thread) = cfg.channels.get(mention.channel) else {
+        return Ok(None);
+    };
+    let created = mention
+        .ts
+        .split_once('.')
+        .and_then(|(seconds, _)| seconds.parse().ok())
+        .ok_or("Invalid Slack timestamp")?;
+    let key = format!(
+        "{:x}",
+        Sha256::digest(format!("{}:{}:{}", cfg.team, mention.channel, mention.ts))
+    );
+    Ok(Some(Request {
+        platform: "slack",
+        key,
+        created,
+        channel: mention.channel.into(),
+        parent: mention.parent.into(),
+        text: mention.text.into(),
+        thread: thread.clone(),
+    }))
+}
+
+impl super::ReplyEdge for Slack {
+    type Prepared = (String, String, Vec<String>);
+
+    async fn prepare_reply(&self, entry: &super::Entry, text: &str) -> Result<Self::Prepared> {
+        Ok((entry.channel.clone(), entry.parent.clone(), parts(text)))
+    }
+
+    async fn post_reply(&self, (channel, parent, parts): Self::Prepared) -> Result<()> {
+        for part in parts {
+            self.post(&channel, &parent, &part).await?;
+        }
+        Ok(())
     }
 }
 

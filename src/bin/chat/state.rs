@@ -88,7 +88,7 @@ impl Store {
             .any(|entry| matches!(entry.phase, Phase::Posting { .. }))
         {
             eprintln!(
-                "shellboy-chat: prior Slack post outcome needs operator reconciliation; not reposting"
+                "shellboy-chat: prior chat post outcome needs operator reconciliation; not reposting"
             );
         }
         Ok(Self {
@@ -129,6 +129,11 @@ impl Store {
         let mut next = self.entries.clone();
         next.insert(key, entry);
         self.save(next, self.retired_through)
+    }
+
+    #[cfg(test)]
+    pub fn seed_fixture(&mut self, entries: BTreeMap<String, Entry>) -> Result<()> {
+        self.save(entries, 0)
     }
 
     fn save(&mut self, entries: BTreeMap<String, Entry>, retired_through: u64) -> Result<()> {

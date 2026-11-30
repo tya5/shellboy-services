@@ -178,7 +178,10 @@ async fn expired_finished_receipts_free_capacity_without_readmitting_old_mention
     let now = 200_000;
     let old = now - 25 * 3600;
     let old_ts = format!("{old}.001");
-    let key = format!("{:x}", Sha256::digest(format!("T1:C1:{old_ts}")));
+    let mention = |ts: &str| {
+        slack::normalize(&cfg, &json!({"type":"event_callback","team_id":"T1","event":{"type":"app_mention","user":"U1","channel":"C1","ts":ts,"text":"fixture request"}})).unwrap().unwrap()
+    };
+    let old_request = mention(&old_ts);
     let entry = |phase| Entry {
         created: old,
         thread: "thread-1".into(),
@@ -187,54 +190,41 @@ async fn expired_finished_receipts_free_capacity_without_readmitting_old_mention
         parent: "100.001".into(),
         phase,
     };
-    for index in 0..state::MAX_ENTRIES - 4 {
-        store
-            .entries
-            .insert(index.to_string(), entry(Phase::Finished));
-    }
-    store.set(key, entry(Phase::Finished)).unwrap();
-    store
-        .set("admitting".into(), entry(Phase::Admitting))
-        .unwrap();
-    store
-        .set(
+    let mut entries: BTreeMap<_, _> = (0..state::MAX_ENTRIES - 4)
+        .map(|index| (index.to_string(), entry(Phase::Finished)))
+        .collect();
+    entries.extend([
+        (old_request.key.clone(), entry(Phase::Finished)),
+        ("admitting".into(), entry(Phase::Admitting)),
+        (
             "waiting".into(),
             entry(Phase::Waiting {
                 message: "waiting-id".into(),
             }),
-        )
-        .unwrap();
-    store
-        .set(
+        ),
+        (
             "uncertain".into(),
             entry(Phase::Posting {
                 message: "uncertain-id".into(),
             }),
-        )
-        .unwrap();
-    let mention = |ts| slack::Mention {
-        channel: "C1",
-        ts,
-        parent: ts,
-        text: "fixture request",
-    };
+        ),
+    ]);
+    store.seed_fixture(entries).unwrap();
+    let store = Mutex::new(store);
     let fresh = format!("{now}.001");
     core.release.notify_one();
     assert_eq!(
-        accept_mention(&cfg, &core, &mut store, mention(&fresh), now).await,
+        admit(&core, &store, mention(&fresh), now, cfg.replay_window_hours).await,
         Err("Fixture lost first receipt")
     );
     assert_eq!(
-        accept_mention(&cfg, &core, &mut store, mention(&fresh), now).await,
+        admit(&core, &store, mention(&fresh), now, cfg.replay_window_hours).await,
         Ok(())
     );
     drop(store);
-    let mut store = Store::open(dir.path()).unwrap();
-    let mut wider = cfg;
-    wider.replay_window_hours = 48;
-    accept_mention(&wider, &core, &mut store, mention(&old_ts), now)
-        .await
-        .unwrap();
+    let store = Mutex::new(Store::open(dir.path()).unwrap());
+    admit(&core, &store, old_request, now, 48).await.unwrap();
+    let store = store.into_inner().unwrap();
     assert_eq!(core.messages.lock().unwrap().len(), 1);
     assert!(matches!(store.entries["admitting"].phase, Phase::Admitting));
     assert!(matches!(

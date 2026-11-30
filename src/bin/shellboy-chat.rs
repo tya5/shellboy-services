@@ -6,13 +6,14 @@ mod state;
 use clap::Parser;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use state::{Entry, Phase, Store};
-use std::{collections::BTreeMap, io::Read, path::PathBuf, process::Stdio, time::Duration};
+use std::{
+    collections::BTreeMap, io::Read, path::PathBuf, process::Stdio, sync::Mutex, time::Duration,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
-    sync::mpsc,
+    sync::{mpsc, oneshot},
 };
 
 type Result<T> = std::result::Result<T, &'static str>;
@@ -167,91 +168,137 @@ impl Owner for Core<'_> {
     }
 }
 
+struct Request {
+    platform: &'static str,
+    key: String,
+    created: u64,
+    channel: String,
+    parent: String,
+    text: String,
+    thread: String,
+}
+
+struct Event {
+    request: Request,
+    ack: oneshot::Sender<()>,
+    deadline: Option<tokio::time::Instant>,
+}
+
+trait ReplyEdge {
+    type Prepared: Send;
+    async fn prepare_reply(&self, entry: &Entry, text: &str) -> Result<Self::Prepared>;
+    async fn post_reply(&self, prepared: Self::Prepared) -> Result<()>;
+}
+
 async fn bridge(
     cfg: &Config,
     slack: &slack::Slack,
     owner: &impl Owner,
-    mut store: Store,
+    store: Store,
 ) -> Result<()> {
-    let (tx, mut events) = mpsc::channel(16);
-    let intake = slack.listen(tx);
-    let worker = async {
-        let mut tick = tokio::time::interval(Duration::from_secs(2));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                event = events.recv() => {
-                    let Some(event) = event else { return Err("Slack intake ended"); };
-                    match accept(cfg, owner, &mut store, &event.payload).await {
-                        Ok(()) => { let _ = event.ack.send(()); }
-                        Err(cause) => eprintln!("shellboy-chat: {cause}; Slack event not acknowledged"),
-                    }
+    let (tx, events) = mpsc::channel(16);
+    tokio::try_join!(
+        slack.listen(cfg, tx),
+        work(events, owner, slack, store, cfg.replay_window_hours)
+    )
+    .map(|_: ((), ())| ())
+}
+
+async fn work(
+    mut events: mpsc::Receiver<Event>,
+    owner: &impl Owner,
+    edge: &impl ReplyEdge,
+    store: Store,
+    hours: u64,
+) -> Result<()> {
+    // The store lock covers snapshots and their writes, not Core or transport I/O.
+    let store = Mutex::new(store);
+    let admissions = async {
+        while let Some(Event {
+            request,
+            mut ack,
+            deadline,
+        }) = events.recv().await
+        {
+            let expire = async {
+                match deadline {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
                 }
-                _ = tick.tick() => {
-                    if let Err(cause) = replies(owner, slack, &mut store).await {
-                        eprintln!("shellboy-chat: {cause}");
+            };
+            tokio::select! {
+                biased;
+                _ = ack.closed() => {},
+                _ = expire => {},
+                result = async { admit(owner, &store, request, state::now()?, hours).await } => {
+                    match result {
+                        Ok(()) => { let _ = ack.send(()); }
+                        Err(cause) => eprintln!("shellboy-chat: {cause}; mention not acknowledged"),
                     }
                 }
             }
         }
+        Err("Chat intake ended")
     };
-    tokio::try_join!(intake, worker).map(|_: ((), ())| ())
+    let deliveries = async {
+        let mut tick = tokio::time::interval(Duration::from_secs(2));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            if let Err(cause) = replies(owner, edge, &store).await {
+                eprintln!("shellboy-chat: {cause}");
+            }
+        }
+    };
+    tokio::select! { result = admissions => result, _ = deliveries => unreachable!("reply polling does not terminate") }
 }
 
-async fn accept(
-    cfg: &Config,
+async fn admit(
     owner: &impl Owner,
-    store: &mut Store,
-    payload: &Value,
-) -> Result<()> {
-    let Some(mention) = slack::mention(payload, &cfg.team) else {
-        return Ok(());
-    };
-    accept_mention(cfg, owner, store, mention, state::now()?).await
-}
-
-async fn accept_mention(
-    cfg: &Config,
-    owner: &impl Owner,
-    store: &mut Store,
-    mention: slack::Mention<'_>,
+    store: &Mutex<Store>,
+    request: Request,
     now: u64,
+    hours: u64,
 ) -> Result<()> {
-    let created = mention
-        .ts
-        .split_once('.')
-        .and_then(|(seconds, _)| seconds.parse().ok())
-        .ok_or("Invalid Slack timestamp")?;
-    let digest = Sha256::digest(format!("{}:{}:{}", cfg.team, mention.channel, mention.ts));
-    let key = format!("{digest:x}");
-    if let Some(entry) = store.entries.get(&key) {
+    let Request {
+        platform,
+        key,
+        created,
+        channel,
+        parent,
+        text,
+        thread,
+    } = request;
+    let existing = store.lock().expect("chat store").entries.get(&key).cloned();
+    let mut entry = if let Some(entry) = existing {
         if !matches!(entry.phase, Phase::Admitting) {
             return Ok(());
         }
+        entry
     } else {
-        let Some(thread) = cfg.channels.get(mention.channel) else {
-            return Ok(());
-        };
-        if !store.allows_new(created, now, cfg.replay_window_hours) {
+        if !store
+            .lock()
+            .expect("chat store")
+            .allows_new(created, now, hours)
+        {
             return Ok(());
         }
         let status = owner.call(&["status"], None).await?;
         let epoch = field(&status, "operation_epoch")?;
-        store.admit(
-            key.clone(),
-            Entry {
-                created,
-                thread: thread.clone(),
-                operation: format!("{epoch}:slack-{key}"),
-                channel: mention.channel.into(),
-                parent: mention.parent.into(),
-                phase: Phase::Admitting,
-            },
-            now,
-            cfg.replay_window_hours,
-        )?;
-    }
-    let mut entry = store.entries[&key].clone();
+        let entry = Entry {
+            created,
+            thread,
+            operation: format!("{epoch}:{platform}-{key}"),
+            channel,
+            parent,
+            phase: Phase::Admitting,
+        };
+        store
+            .lock()
+            .expect("chat store")
+            .admit(key.clone(), entry.clone(), now, hours)?;
+        entry
+    };
     let result = owner
         .call(
             &[
@@ -263,13 +310,13 @@ async fn accept_mention(
                 &entry.thread,
                 "--text-stdin",
             ],
-            Some(mention.text),
+            Some(&text),
         )
         .await?;
     entry.phase = Phase::Waiting {
         message: field(&result, "message_id")?.into(),
     };
-    store.set(key, entry)
+    store.lock().expect("chat store").set(key, entry)
 }
 
 fn field<'a>(value: &'a Value, field: &str) -> Result<&'a str> {
@@ -279,8 +326,10 @@ fn field<'a>(value: &'a Value, field: &str) -> Result<&'a str> {
         .ok_or("Missing expected response field")
 }
 
-async fn replies(owner: &impl Owner, slack: &slack::Slack, store: &mut Store) -> Result<()> {
+async fn replies(owner: &impl Owner, edge: &impl ReplyEdge, store: &Mutex<Store>) -> Result<()> {
     let pending: Vec<_> = store
+        .lock()
+        .expect("chat store")
         .entries
         .iter()
         .filter_map(|(key, entry)| match &entry.phase {
@@ -312,7 +361,7 @@ async fn replies(owner: &impl Owner, slack: &slack::Slack, store: &mut Store) ->
             if !matched.iter().any(|hit| hit["message_id"] == *message) {
                 continue;
             }
-            if let Err(cause) = deliver_reply(owner, slack, store, key, message).await {
+            if let Err(cause) = deliver_reply(owner, edge, store, key, message).await {
                 eprintln!("shellboy-chat: {cause}");
             }
         }
@@ -322,33 +371,35 @@ async fn replies(owner: &impl Owner, slack: &slack::Slack, store: &mut Store) ->
 
 async fn deliver_reply(
     owner: &impl Owner,
-    slack: &slack::Slack,
-    store: &mut Store,
+    edge: &impl ReplyEdge,
+    store: &Mutex<Store>,
     key: &str,
     message: &str,
 ) -> Result<()> {
     let saved = owner
         .call(&["message", "get", "--message", message], None)
         .await?;
-    let mut entry = store.entries[key].clone();
+    let mut entry = store.lock().expect("chat store").entries[key].clone();
     match field(&saved["reply"], "state")? {
         "ignored" | "cancelled" | "recipient_deleted" => {}
         "replied" => {
             let node = field(&saved["reply"], "node_id")?;
             let text = reply_text(owner, node).await?;
-            // Slack has no post idempotency key. Never resend an uncertain post.
+            let prepared = edge.prepare_reply(&entry, &text).await?;
+            // Once dispatch may have happened, never resend an uncertain post.
             entry.phase = Phase::Posting {
                 message: message.into(),
             };
-            store.set(key.into(), entry.clone())?;
-            for part in slack::parts(&text) {
-                slack.post(&entry.channel, &entry.parent, &part).await?;
-            }
+            store
+                .lock()
+                .expect("chat store")
+                .set(key.into(), entry.clone())?;
+            edge.post_reply(prepared).await?;
         }
         _ => return Err("Unexpected Core reply state; nothing posted"),
     }
     entry.phase = Phase::Finished;
-    store.set(key.into(), entry)
+    store.lock().expect("chat store").set(key.into(), entry)
 }
 
 async fn reply_text(owner: &impl Owner, node: &str) -> Result<String> {
