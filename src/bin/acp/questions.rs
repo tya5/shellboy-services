@@ -28,8 +28,7 @@ impl Publication {
 }
 
 pub struct Form {
-    pub id: String,
-    pub ask: String,
+    id: String,
     responses: Responses,
     published: Arc<Publication>,
     pub answer: oneshot::Receiver<Value>,
@@ -42,12 +41,11 @@ impl Drop for Form {
 }
 
 impl Form {
-    pub fn open(responses: &Responses, id: String, ask: String) -> Self {
+    pub fn open(responses: &Responses, id: String) -> Self {
         let (route, answer) = oneshot::channel();
         responses.lock().unwrap().insert(id.clone(), route);
         Self {
             id,
-            ask,
             responses: responses.clone(),
             published: Arc::new(Publication::default()),
             answer,
