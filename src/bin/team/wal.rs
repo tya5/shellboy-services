@@ -22,7 +22,9 @@ pub(super) struct Record {
     pub change: String,
     pub time: u64,
     pub before: Value,
+    pub before_outputs: std::collections::BTreeSet<std::path::PathBuf>,
     pub after: Value,
+    pub after_outputs: std::collections::BTreeSet<std::path::PathBuf>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -177,6 +179,8 @@ mod tests {
                 actor: actor.into(),
                 change: "publish".into(),
                 time: 1,
+                before_outputs: Default::default(),
+                after_outputs: Default::default(),
                 before: json!({"active":before}),
                 after: json!({"active":after}),
             };

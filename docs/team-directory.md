@@ -156,8 +156,9 @@ MEMBER`, and `enable MEMBER` with the same absolute `--members`, `--policy`,
 `--output`, and `--state` paths. Each command takes `--actor LABEL`; for `serve`
 this is the configured name of the bearer client, not a request header. Keep
 `--state` and inputs in admin-controlled locations outside the generated output.
-The state and output directories must exist. Reserve the output root for
-`owners.json` and generated member subtrees; don't place hand-managed routes or
+The state and output directories must exist. Start with no generated files in
+the output root when initializing a new state directory. Reserve the output root
+for `owners.json` and generated member subtrees; don't place hand-managed routes or
 owner data there. On Unix, pre-create reader-facing directories with appropriate
 private groups and setgid inheritance: grant Studio read access to `owners.json`
 and each receiver/member only the paths it needs. Files are replaced with mode
@@ -172,7 +173,8 @@ IdP. Do not edit it while `serve` or another directory writer is active.
 `--output`、`--state` を指定します。`--actor LABEL` は監査用の名前で、`serve`
 では設定済みクライアントの名前です。リクエストヘッダーは使いません。入力と
 状態は出力先の外に置き、管理者だけが変更できるようにします。状態・出力先の
-ディレクトリは事前に作成し、出力先には生成物だけを置きます。Unix では読み手用
+ディレクトリは事前に作成します。新しい状態ディレクトリを使い始めるときは、
+出力先に以前の生成ファイルを置かないでください。Unix では読み手用
 のグループと setgid を設定して必要なディレクトリを事前に作成し、Studio と各
 メンバーに必要な読み取り権限だけを与えます。生成ファイルは `0640`、自動作成
 ディレクトリは `0700` です。出力先ごとに状態ディレクトリを一つにし、ロック

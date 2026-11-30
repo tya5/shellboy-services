@@ -66,6 +66,10 @@ fn private_open(path: &Path, read: bool) -> Result<File> {
 
 impl Location {
     pub fn lock(&self) -> Result<Locked<'_>> {
+        self.lock_with_sync(sync_parent)
+    }
+
+    fn lock_with_sync(&self, sync: impl Fn(&Path) -> Result<()>) -> Result<Locked<'_>> {
         if !self.output.is_absolute()
             || !self.state.is_absolute()
             || self.state.starts_with(&self.output)
@@ -113,12 +117,7 @@ impl Location {
                 &record.state.deny,
                 Some(&self.output),
             )?;
-            Publication::encode(record, log.last_offset)?.apply(
-                self,
-                &record.source,
-                &after,
-                &installed(&self.output)?,
-            )?;
+            Publication::encode(record, log.last_offset)?.apply(self, record, &after, &sync)?;
             state = record.state.clone();
         }
         let source =
@@ -192,7 +191,6 @@ impl Locked<'_> {
             return Ok(());
         }
         let mut policy = render::parse_policy(&frozen)?;
-        let before = installed(&self.location.output)?;
         let old_deny = self.state.deny.clone();
         if let Some((member, enabled)) = admin {
             if enabled {
@@ -213,12 +211,16 @@ impl Locked<'_> {
             &self.state.deny,
             Some(&self.location.output),
         )?;
-        let prior_source = self
-            .log
-            .last
-            .as_ref()
-            .map_or(&self.source, |last| &last.source);
+        let (before, before_outputs) = match &self.log.last {
+            Some(last) => (last.after.clone(), last.after_outputs.clone()),
+            None => (
+                summary(&Files::new(), &self.source, &old_deny)?,
+                BTreeSet::new(),
+            ),
+        };
         let record = Record {
+            after: summary(&after, &source, &self.state.deny)?,
+            after_outputs: after.keys().cloned().collect(),
             state: self.state,
             source,
             policy: frozen,
@@ -228,17 +230,13 @@ impl Locked<'_> {
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .map_err(|_| "entitlement clock unavailable")?
                 .as_millis() as u64,
-            before: summary(&before, prior_source, &old_deny)?,
-            after: Value::Null,
-        };
-        let record = Record {
-            after: summary(&after, &record.source, &record.state.deny)?,
-            ..record
+            before,
+            before_outputs,
         };
         let publication = Publication::encode(&record, self.log.next_offset()?)?;
         self.log.append(&record, &self.location.state)?;
         publication
-            .apply(self.location, &record.source, &after, &before)
+            .apply(self.location, &record, &after, &sync_parent)
             .map_err(Into::into)
     }
 }
@@ -262,27 +260,30 @@ impl Publication {
     fn apply(
         self,
         location: &Location,
-        source: &Value,
+        record: &Record,
         after: &Files,
-        before: &Files,
+        sync: &impl Fn(&Path) -> Result<()>,
     ) -> Result<()> {
+        if !record.after_outputs.iter().eq(after.keys())
+            || !record.before_outputs.iter().all(|path| output_path(path))
+        {
+            return Err("invalid journaled output set");
+        }
         let existing = read(&location.members)?;
-        if serde_json::from_slice::<Value>(&existing).ok().as_ref() != Some(source) {
+        if serde_json::from_slice::<Value>(&existing).ok().as_ref() != Some(&record.source) {
             replace(&location.members, &self.members, false)?;
         } else {
             // The previous rename may have succeeded before its parent sync failed.
             sync_parent(&location.members)?;
         }
         for (path, body) in after.iter().filter(|(path, _)| !route(path)) {
-            publish_file(&location.output, path, body)?;
+            publish_file(&location.output, path, body, sync)?;
         }
         for (path, body) in after.iter().filter(|(path, _)| route(path)) {
-            publish_file(&location.output, path, body)?;
+            publish_file(&location.output, path, body, sync)?;
         }
-        for removed in before.keys().filter(|path| !after.contains_key(*path)) {
-            let path = location.output.join(removed);
-            fs::remove_file(&path).map_err(|_| "cannot remove stale directory artifact")?;
-            sync_parent(&path)?;
+        for removed in record.before_outputs.difference(&record.after_outputs) {
+            remove_output(&location.output, removed, sync)?;
         }
         // The applied revision must not move ahead of any live artifact.
         replace(
@@ -364,56 +365,58 @@ fn route(path: &Path) -> bool {
         .is_some_and(|name| name == "relay" || name == "receiver")
 }
 
-fn installed(root: &Path) -> Result<Files> {
-    let mut files = Files::new();
-    let studio = root.join("owners.json");
-    if studio
-        .try_exists()
-        .map_err(|_| "cannot inspect installed Studio map")?
-    {
-        files.insert("owners.json".into(), read(&studio)?);
+fn output_path(path: &Path) -> bool {
+    use std::path::Component::Normal;
+    let mut parts = path.components();
+    let Some(Normal(member)) = parts.next() else {
+        return false;
+    };
+    let Some(second) = parts.next() else {
+        return member == "owners.json";
+    };
+    if !member.to_str().is_some_and(slug) {
+        return false;
     }
-    for entry in fs::read_dir(root).map_err(|_| "cannot scan directory output")? {
-        let entry = entry.map_err(|_| "cannot inspect directory output")?;
-        let name = entry.file_name();
-        if !name.to_str().is_some_and(slug) {
-            continue;
-        }
-        real_dir(&entry.path())?;
-        let view = entry.path().join("view.json");
-        if view
-            .try_exists()
-            .map_err(|_| "cannot inspect installed view")?
-        {
-            files.insert(Path::new(&name).join("view.json"), read(&view)?);
-        }
-        for kind in ["relay", "receiver"] {
-            let dir = entry.path().join(kind);
-            if !dir
-                .try_exists()
-                .map_err(|_| "cannot inspect installed routes")?
-            {
-                continue;
-            }
-            real_dir(&dir)?;
-            for entry in fs::read_dir(&dir).map_err(|_| "cannot scan installed routes")? {
-                let file = entry
-                    .map_err(|_| "cannot inspect installed route")?
-                    .file_name();
-                if file
-                    .to_str()
-                    .and_then(|s| s.strip_suffix(".json"))
-                    .is_some_and(slug)
-                {
-                    files.insert(Path::new(&name).join(kind).join(file), Vec::new());
-                }
-            }
-        }
+    match (second, parts.next(), parts.next()) {
+        (Normal(view), None, None) => view == "view.json",
+        (Normal(kind), Some(Normal(file)), None) if kind == "relay" || kind == "receiver" => file
+            .to_str()
+            .and_then(|name| name.strip_suffix(".json"))
+            .is_some_and(slug),
+        _ => false,
     }
-    Ok(files)
 }
 
-fn publish_file(root: &Path, relative: &Path, bytes: &[u8]) -> Result<()> {
+fn remove_output(root: &Path, relative: &Path, sync: &impl Fn(&Path) -> Result<()>) -> Result<()> {
+    let mut parent = root.to_owned();
+    for component in relative
+        .parent()
+        .ok_or("missing artifact parent")?
+        .components()
+    {
+        parent.push(component);
+        match fs::symlink_metadata(&parent) {
+            Ok(metadata) if metadata.is_dir() => (),
+            // If the whole directory is gone, make its absence durable instead.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return sync(&parent),
+            _ => return Err("invalid stale artifact parent"),
+        }
+    }
+    let path = root.join(relative);
+    match fs::remove_file(&path) {
+        Ok(()) => (),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+        Err(_) => return Err("cannot remove stale directory artifact"),
+    }
+    sync(&path)
+}
+
+fn publish_file(
+    root: &Path,
+    relative: &Path,
+    bytes: &[u8],
+    sync: &impl Fn(&Path) -> Result<()>,
+) -> Result<()> {
     let target = root.join(relative);
     let mut parent = root.to_owned();
     for component in relative
@@ -431,10 +434,11 @@ fn publish_file(root: &Path, relative: &Path, bytes: &[u8]) -> Result<()> {
             builder
         };
         match builder.create(&parent) {
-            Ok(()) => sync_parent(&parent)?,
+            Ok(()) => (),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => real_dir(&parent)?,
             Err(_) => return Err("cannot create artifact directory"),
         }
+        sync(&parent)?;
     }
     replace(&target, bytes, true)
 }
@@ -458,4 +462,107 @@ fn replace(path: &Path, bytes: &[u8], shared: bool) -> Result<()> {
     temp.persist(path)
         .map_err(|_| "cannot replace directory file")?;
     sync_parent(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_resyncs_created_and_removed_entries_before_checkpointing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let location = Location {
+            members: root.join("members.json"),
+            policy: root.join("team.toml"),
+            output: root.join("live"),
+            state: root.join("state"),
+        };
+        fs::create_dir(&location.output).unwrap();
+        fs::create_dir(&location.state).unwrap();
+        let source = |name| {
+            json!({"schema":1,"users":[{
+            "id":name, "userName":name, "displayName":name, "active":true
+        }],"groups":[]})
+        };
+        let policy_text = r#"schema = 1
+team = "fixture"
+revision = 1
+owners = {}
+[relations.ask]
+transport = "restricted-ssh"
+request_bytes = 4096
+answer_bytes = 4096
+"#;
+        fs::write(&location.policy, policy_text).unwrap();
+        fs::write(&location.members, encode(&source("old")).unwrap()).unwrap();
+        location
+            .lock()
+            .unwrap()
+            .write(source("old"), "admin", "publish")
+            .unwrap();
+        let marker = location.state.join("authority.json");
+        let prior = read(&marker).unwrap();
+        let retired = location.output.join("old/view.json");
+        let created = location.output.join("new");
+
+        // Persist the next transition without applying it, as after a stopped writer.
+        let mut locked = location.lock().unwrap();
+        let (before, before_outputs) = {
+            let last = locked.log.last.as_ref().unwrap();
+            (last.after.clone(), last.after_outputs.clone())
+        };
+        let mut policy = render::parse_policy(policy_text).unwrap();
+        policy.revision = locked.state.revision + 1;
+        let next = source("new");
+        let files = render::desired(&next, &policy, &locked.state.deny, Some(&location.output))
+            .ok()
+            .unwrap();
+        let record = Record {
+            after: summary(&files, &next, &locked.state.deny).unwrap(),
+            after_outputs: files.keys().cloned().collect(),
+            before,
+            before_outputs,
+            source: next,
+            policy: policy_text.into(),
+            state: State {
+                revision: policy.revision,
+                ..State::default()
+            },
+            actor: "admin".into(),
+            change: "publish".into(),
+            time: 1,
+        };
+        locked.log.append(&record, &location.state).unwrap();
+        drop(locked);
+
+        let fail_sync = |target: &Path| {
+            assert_eq!(
+                location
+                    .lock_with_sync(|path| {
+                        if path == target {
+                            Err("injected parent sync failure")
+                        } else {
+                            sync_parent(path)
+                        }
+                    })
+                    .err(),
+                Some("injected parent sync failure")
+            );
+            assert_eq!(read(&marker).unwrap(), prior);
+        };
+        fail_sync(&created);
+        assert!(created.is_dir());
+        fail_sync(&created); // Visibility does not make the new directory durable.
+        fail_sync(&retired);
+        assert!(!retired.exists());
+        fail_sync(&retired); // An already-unlinked file still owes its parent sync.
+
+        let recovered = location.lock().unwrap();
+        assert_eq!(recovered.state.revision, record.state.revision);
+        assert_eq!(recovered.source, record.source);
+        assert_ne!(read(&marker).unwrap(), prior);
+        assert!(created.join("view.json").is_file());
+        assert!(!retired.exists());
+    }
 }
