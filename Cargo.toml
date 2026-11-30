@@ -46,3 +46,6 @@ path = "src/bin/shellboy-mcp.rs"
 [[bin]]
 name = "shellboy-login"
 path = "src/bin/shellboy-login.rs"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rusqlite = { version = "=0.40.2", features = ["bundled"] }
