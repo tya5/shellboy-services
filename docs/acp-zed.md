@@ -51,16 +51,15 @@ matches the project, including Threads created outside Zed. Reopening with
 `session/load` sends text excerpts from the latest 64 History rows (up to
 2,048 characters per excerpt); older rows and full text remain available
 in Shellboy. `session/resume` attaches without replay and streams subsequent
-prompts. Closing the ACP session interrupts an in-flight ACP prompt as Stop
-does, but does not archive, delete, or stop the Thread's Run.
+prompts. Closing the ACP session drops its watch without interrupting the Turn or
+stopping the Run. The Thread remains available.
 
 ローカルプロジェクトで外部エージェントの **Shellboy** を選びます。オーナーが
 扱うのはディスク上のファイルなので、先に保存してください。セッション一覧には、
 保存済みの作業ディレクトリが一致する未アーカイブの Thread が表示されます。
 `session/load` は履歴の末尾 64 項目からテキストの抜粋を送信し、`session/resume`
 は履歴を再生せずに続きの依頼を処理します。古い履歴や全文は Shellboy で確認
-できます。セッションを閉じると進行中の ACP 依頼は中断されますが、Thread の
-削除やアーカイブ、Run の停止は行いません。
+できます。セッションを閉じると監視だけを終了します。Turn や Run は停止せず、Thread は残ります。
 
 ## Verify / 検証
 
@@ -72,7 +71,7 @@ python3 -B tests/acp-client.py /absolute/path/to/shellboy target/debug/shellboy-
 a disposable owner, and a loopback fake model. The ACP client received live
 text and shell output, sent `session/cancel`, observed the cancelled prompt,
 and read the same Thread in Core History. It also checked project filtering,
-pagination, bounded load and its notice, close without deleting the Thread,
+pagination, bounded load and its notice, close during a live prompt without interrupting the Turn,
 and resume without replay.
 
 **Real Zed, not run:** shell-card rendering, streamed output display, and

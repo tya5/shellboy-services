@@ -105,7 +105,7 @@ struct Session {
 
 struct ActivePrompt {
     cancel: watch::Sender<bool>,
-    finished: oneshot::Receiver<()>,
+    _watch: oneshot::Sender<()>,
 }
 
 async fn send(out: &Output, msg: Value) -> Result<()> {
@@ -242,13 +242,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
             "session/close" if client.is_some() => {
                 async {
                     let thread = string(p, "sessionId")?;
-                    if let Some(active) = sessions.remove(thread).and_then(|s| s.prompt) {
-                        active.cancel.send_replace(true);
-                        active
-                            .finished
-                            .await
-                            .map_err(|_| "ACP prompt task failed")?;
-                    }
+                    sessions.remove(thread);
                     Ok(json!({}))
                 }
                 .await
@@ -266,20 +260,25 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                     }
                     let text = prompt::text(p)?;
                     let (cancel, rx) = watch::channel(false);
-                    let (finish, finished) = oneshot::channel();
-                    session.prompt = Some(ActivePrompt { cancel, finished });
-                    Ok((thread, text, rx, finish))
+                    let (watch, detached) = oneshot::channel();
+                    session.prompt = Some(ActivePrompt {
+                        cancel,
+                        _watch: watch,
+                    });
+                    Ok((thread, text, rx, detached))
                 })();
                 match start {
-                    Ok((thread, text, rx, finish)) => {
+                    Ok((thread, text, rx, detached)) => {
                         let (label, terminal, _) = client.as_ref().expect("initialized").clone();
                         let args = args.clone();
                         let out = out.clone();
                         prompts.spawn(async move {
-                            let result =
-                                prompt::run(&args, &out, &thread, &label, terminal, text, rx).await;
+                            let result = tokio::select! {
+                                biased;
+                                _ = detached => Err("ACP session closed".into()),
+                                result = prompt::run(&args, &out, &thread, &label, terminal, text, rx) => result,
+                            };
                             let _ = send(&out, response(id, result)).await;
-                            let _ = finish.send(());
                         });
                         continue;
                     }
