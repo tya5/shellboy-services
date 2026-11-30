@@ -1,6 +1,7 @@
 //! One invocation of a locally configured team route.
 use serde::Deserialize;
 use serde_json::{Value, json};
+use shellboy_cgi::team_directory::{Receiver, View};
 use std::{
     env,
     fs::{self, OpenOptions},
@@ -43,6 +44,7 @@ struct Config {
     state_dir: Option<PathBuf>,
     request_bytes: Option<usize>,
     answer_bytes: Option<usize>,
+    directory: Option<Receiver>,
 }
 
 impl Config {
@@ -155,6 +157,8 @@ async fn remote(c: &Config, request: Value) -> Result<Value> {
             Err("saved answer exceeds the route byte bound")
         }
         Some("remote duty closed without an answer") => Err("remote duty closed without an answer"),
+        Some("rejected-no-edge") => Err("rejected-no-edge"),
+        Some("rejected-inactive") => Err("rejected-inactive"),
         Some(_) => Err("receiver could not confirm the exchange"),
         None => Ok(response),
     }
@@ -280,6 +284,110 @@ async fn receive_ask(c: &Config, m: Value) -> Result<Value> {
         Some("observe") if fields(&m, &["kind", "ask"]) => false,
         _ => return Err("invalid bridge request"),
     };
+    let request_bytes = Config::bound(c.request_bytes)?;
+    let answer_bytes = Config::bound(c.answer_bytes)?;
+    let Some(route) = &c.directory else {
+        return exchange_ask(c, &m, key, submitting, request_bytes, answer_bytes).await;
+    };
+    let bytes = if submitting {
+        m["text"].as_str().ok_or("invalid bridge request")?.len()
+    } else {
+        0
+    };
+    let current = route.authorize();
+    if let (false, Ok(bounds)) = (submitting, current) {
+        return exchange_ask(
+            c,
+            &m,
+            key,
+            false,
+            request_bytes,
+            answer_bytes.min(bounds.answer_bytes),
+        )
+        .await;
+    }
+    let mut audit = open_activity(&route.activity)?;
+    let (outcome, result) = match current {
+        Err(reason @ ("rejected-no-edge" | "rejected-inactive")) => (reason, Err(reason)),
+        Err(reason) => ("failed", Err(reason)),
+        Ok(bounds) if bytes > request_bytes.min(bounds.request_bytes) => {
+            ("too-large", Err("request exceeds the route byte bound"))
+        }
+        Ok(bounds) => {
+            let result = exchange_ask(
+                c,
+                &m,
+                key,
+                true,
+                request_bytes.min(bounds.request_bytes),
+                answer_bytes.min(bounds.answer_bytes),
+            )
+            .await;
+            (if result.is_ok() { "accepted" } else { "failed" }, result)
+        }
+    };
+    append_activity(&mut audit, route, key, bytes, outcome)?;
+    result
+}
+
+fn open_activity(path: &Path) -> Result<fs::File> {
+    if !path.is_absolute() {
+        return Err("activity path must be absolute");
+    }
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|_| "cannot open activity log")?;
+    let meta = file.metadata().map_err(|_| "cannot inspect activity log")?;
+    if !meta.is_file() {
+        return Err("activity log must be a regular file");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err("activity log must be private");
+        }
+    }
+    Ok(file)
+}
+
+fn append_activity(
+    file: &mut fs::File,
+    route: &Receiver,
+    request_id: &str,
+    bytes: usize,
+    outcome: &str,
+) -> Result<()> {
+    let time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| "activity clock unavailable")?
+        .as_millis() as u64;
+    let data = json!({"time": time, "request_id": request_id,
+        "from": format!("{}/{}", route.team, route.from), "to": format!("{}/{}", route.team, route.to),
+        "relation": "ask", "bytes": bytes, "outcome": outcome});
+    let mut row = encode(&data)?;
+    row.push(b'\n');
+    file.lock()
+        .and_then(|()| file.write_all(&row))
+        .and_then(|()| file.sync_data())
+        .map_err(|_| "cannot append activity record")
+}
+
+async fn exchange_ask(
+    c: &Config,
+    m: &Value,
+    key: &str,
+    submitting: bool,
+    request_bytes: usize,
+    answer_bytes: usize,
+) -> Result<Value> {
     let state = c
         .state_dir
         .as_ref()
@@ -315,7 +423,7 @@ async fn receive_ask(c: &Config, m: Value) -> Result<Value> {
             }
             let text = m["text"]
                 .as_str()
-                .filter(|s| s.len() <= c.request_bytes.unwrap_or_default())
+                .filter(|s| s.len() <= request_bytes)
                 .ok_or("request exceeds the route byte bound")?;
             // A read supplies a fresh same-instance operation ID. No mutation occurs before recording it.
             let observed = cli(c, &["status", "--limit", "1"], "", None).await?;
@@ -366,9 +474,7 @@ async fn receive_ask(c: &Config, m: Value) -> Result<Value> {
     match reply["state"].as_str() {
         Some("replied") => {
             let node = exact(reply["node_id"].as_str()).ok_or("missing reply node")?;
-            Ok(
-                json!({"state":"replied", "text":body(c, node, Config::bound(c.answer_bytes)?).await?}),
-            )
+            Ok(json!({"state":"replied", "text":body(c, node, answer_bytes).await?}))
         }
         Some("pending" | "awaiting_own_ask") => Ok(json!({"state":"pending"})),
         _ => Err("remote duty closed without an answer"),
@@ -442,6 +548,109 @@ async fn bridge(c: &Config) -> Result<()> {
     }
 }
 
+fn discover(mode: &str, args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
+    use clap::Parser;
+    #[derive(Parser)]
+    struct Options {
+        #[arg(long)]
+        view: PathBuf,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        incoming: bool,
+        #[arg(long)]
+        relation: Option<String>,
+        member: Option<String>,
+    }
+    let opts = Options::try_parse_from(std::iter::once(mode.into()).chain(args))
+        .map_err(|_| "invalid discovery arguments; see shellboy-team --help")?;
+    let view = View::load(&opts.view)?;
+    match (
+        mode,
+        opts.member.as_deref(),
+        opts.incoming,
+        opts.relation.as_deref(),
+    ) {
+        ("members", None, false, None) => {
+            if opts.json {
+                println!(
+                    "{}",
+                    json!({"revision":view.revision,"members":view.members})
+                );
+            } else {
+                for member in &view.members {
+                    println!(
+                        "{}\t{}\t{}{}",
+                        member.id,
+                        member.display_name,
+                        member.description,
+                        if member.active { "" } else { " (inactive)" }
+                    );
+                }
+            }
+        }
+        ("show", Some(id), false, None) => {
+            let member = view.peer(id).ok_or("member is not visible")?;
+            let outgoing = view
+                .reach(&view.outgoing, "ask")
+                .filter(|edge| edge.peer == id)
+                .collect::<Vec<_>>();
+            let incoming = view
+                .reach(&view.incoming, "ask")
+                .filter(|edge| edge.peer == id)
+                .collect::<Vec<_>>();
+            if opts.json {
+                println!(
+                    "{}",
+                    json!({"revision":view.revision,"member":member,"outgoing":outgoing,"incoming":incoming})
+                );
+            } else {
+                println!(
+                    "{}\t{}\t{}{}",
+                    member.id,
+                    member.display_name,
+                    member.description,
+                    if member.active { "" } else { " (inactive)" }
+                );
+                for edge in outgoing {
+                    println!("Outgoing {}: {}", edge.relation, edge.recipient);
+                }
+                for edge in incoming {
+                    println!("Incoming {}: {}", edge.relation, edge.peer);
+                }
+            }
+        }
+        ("reach", None, incoming, None | Some("ask")) => {
+            let edges = view.reach(
+                if incoming {
+                    &view.incoming
+                } else {
+                    &view.outgoing
+                },
+                "ask",
+            );
+            if opts.json {
+                println!(
+                    "{}",
+                    json!({"revision":view.revision,"incoming":incoming,"edges":edges.collect::<Vec<_>>()})
+                );
+            } else {
+                for edge in edges {
+                    println!(
+                        "{}\t{}\t{}",
+                        edge.peer,
+                        edge.recipient,
+                        view.peer(&edge.peer)
+                            .map_or("", |member| &member.description)
+                    );
+                }
+            }
+        }
+        _ => return Err("invalid discovery arguments; see shellboy-team --help"),
+    }
+    Ok(())
+}
+
 const USAGE: &str = "Usage: shellboy-team MODE CONFIG
 
 CONFIG is a JSON file. All modes require absolute shellboy and data_dir paths.
@@ -453,6 +662,10 @@ CONFIG is a JSON file. All modes require absolute shellboy and data_dir paths.
                           private state_dir, and byte bounds.
 
 Byte bounds are request_bytes and answer_bytes (1 through 8192).
+
+  members --view PATH [--json]
+  show TEAM/MEMBER --view PATH [--json]
+  reach --view PATH [--relation ask] [--incoming] [--json]
 ";
 
 async fn run() -> Result<()> {
@@ -467,7 +680,13 @@ async fn run() -> Result<()> {
         print!("{USAGE}");
         return Ok(());
     }
-    let mode = mode.expect("mode checked above");
+    let mode = mode
+        .as_deref()
+        .and_then(|s| s.to_str())
+        .ok_or("invalid mode")?;
+    if matches!(mode, "members" | "show" | "reach") {
+        return discover(mode, args);
+    }
     let path = args.next().ok_or("missing route config")?;
     if args.next().is_some() {
         return Err("unexpected command arguments");
@@ -478,7 +697,6 @@ async fn run() -> Result<()> {
     if !c.shellboy.is_absolute() || !c.data_dir.is_absolute() {
         return Err("CLI and owner data paths must be absolute");
     }
-    let mode = mode.to_str().ok_or("invalid mode")?;
     if matches!(mode, "bridge" | "receive-ask") {
         Config::bound(c.request_bytes)?;
         Config::bound(c.answer_bytes)?;

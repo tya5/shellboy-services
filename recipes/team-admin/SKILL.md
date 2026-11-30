@@ -189,3 +189,15 @@ Reconcile pending bridge asks explicitly; withdrawing one owner's duty does
 not withdraw the other. Preserve the per-route admission records while a
 credential can still use that route. Handle owner data and backups under the
 recorded retention policy; do not delete them as part of revoking access.
+
+## Local directory without an identity provider
+
+For the directional ask slice, follow [Local team directory](../../docs/team-directory.md).
+Render versioned member and policy inputs into staging, check the intended
+member views and pair-specific routes, then ask the operator to approve
+placement. Use the existing restricted SSH boundary and each person's own
+Studio token link; do not expose links in the directory. The receiver checks
+its installed view, so never treat a roster entry or a stale outgoing view as
+permission. Review the metadata-only activity with the operator, not message
+content. SCIM sync, OIDC, container exec and account revocation workflows are
+outside this recipe step.

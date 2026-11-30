@@ -5,7 +5,7 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use std::{
     env, fs,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     time::{Duration, Instant},
@@ -228,6 +228,71 @@ fn check(output: Output) {
     );
 }
 
+fn render_directory(
+    root: &Path,
+    output: &str,
+    owners: [(&Owner<'_>, &str); 2],
+    edge: bool,
+    alice_active: bool,
+) -> PathBuf {
+    let members = root.join("members.json");
+    fs::write(
+        &members,
+        json!({"schema":1,"users":[
+        {"id":"id-alice","userName":"alice","displayName":"Alice","active":alice_active},
+        {"id":"id-bob","userName":"b","displayName":"Bob","active":true}],
+        "groups":[{"id":"staff","members":[{"value":"id-alice"}]}]})
+        .to_string(),
+    )
+    .unwrap();
+    let mut policy = format!(
+        "schema = 1\nteam = 'demo'\nrevision = {}\n",
+        if edge && alice_active { 1 } else { 2 }
+    );
+    policy.push_str(
+        "[relations.ask]\ntransport = 'restricted-ssh'\nrequest_bytes = 128\nanswer_bytes = 64\n",
+    );
+    for (name, (owner, thread)) in ["alice", "b"].into_iter().zip(owners) {
+        policy.push_str(&format!("[owners.{name}]\nshellboy = {}\ndata_dir = {}\nthread = {thread:?}\nview = {}\nactivity = {}\n",
+            json!(owner.bin), json!(owner.data), json!(root.join(name).join("view.json")), json!(root.join(name).join("activity.jsonl"))));
+    }
+    if edge {
+        policy.push_str(&format!("[[tuples]]\nfrom = 'group:staff'\nto = 'member:b'\nrelation = 'ask'\n[[bindings]]\nfrom = 'alice'\nto = 'b'\nssh_config = {}\nssh_host = 'bob-example'\nstate_dir = {}\n",
+            json!(root.join("ssh-config")), json!(root.join("state"))));
+    }
+    let policy_file = root.join("team.toml");
+    fs::write(&policy_file, policy).unwrap();
+    let output = root.join(output);
+    check(
+        Command::new(env!("CARGO_BIN_EXE_shellboy-directory"))
+            .arg("render")
+            .arg("--members")
+            .arg(members)
+            .arg("--policy")
+            .arg(policy_file)
+            .arg("--output")
+            .arg(&output)
+            .output()
+            .unwrap(),
+    );
+    output
+}
+
+fn read_json(path: &Path) -> Value {
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+fn discovery(args: &[&str], view: &Path) -> Value {
+    let output = Command::new(TEAM)
+        .args(args)
+        .args(["--json", "--view"])
+        .arg(view)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires explicit SHELLBOY_TEST_CORE path to a compatible Core binary"]
 async fn health_and_exact_reply_across_two_disposable_owners() {
@@ -285,18 +350,41 @@ async fn health_and_exact_reply_across_two_disposable_owners() {
     let at = a.thread();
     let bt = b.thread();
     let admin = b.thread();
+    let root = fixture.path().join("directory");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(root.join("alice")).unwrap();
+    fs::create_dir(root.join("b")).unwrap();
     let state = root.join("state");
     fs::create_dir(&state).unwrap();
-    let receiver = b.config(
-        "receive.json",
-        json!({"thread":bt,"route":"fixture-a","state_dir":state,
-        "request_bytes":128,"answer_bytes":64}),
+    let owners = [(&a, at.as_str()), (&b, bt.as_str())];
+    let rendered = render_directory(&root, "staged", owners, true, true);
+    let a_view = root.join("alice/view.json");
+    let b_view = root.join("b/view.json");
+    fs::copy(rendered.join("alice/view.json"), &a_view).unwrap();
+    fs::copy(rendered.join("b/view.json"), &b_view).unwrap();
+    let outgoing = discovery(&["reach", "--relation", "ask"], &a_view);
+    assert_eq!(outgoing["edges"][0]["peer"], "demo/b");
+    let recipient = string(&outgoing["edges"][0]["recipient"]);
+    let incoming = discovery(&["reach", "--incoming"], &b_view);
+    assert_eq!(incoming["edges"][0]["peer"], "demo/alice");
+    assert_eq!(discovery(&["reach"], &b_view)["edges"], json!([]));
+    assert!(
+        discovery(&["members"], &a_view)["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == "demo/b")
     );
-    let sender = a.config(
-        "bridge.json",
-        json!({"recipient":"bridge-b","transport":[TEAM,"receive-ask",receiver],
-        "request_bytes":128,"answer_bytes":64}),
+    assert_eq!(
+        discovery(&["show", "demo/b"], &a_view)["member"]["display_name"],
+        "Bob"
     );
+    let receiver = rendered.join("b/receiver/alice.json");
+    let mut relay = read_json(&rendered.join("alice/relay/b.json"));
+    assert_eq!(relay["recipient"], recipient);
+    // Exercise the exact fixed receiver argv without an SSH daemon or keys.
+    relay["transport"] = json!([TEAM, "receive-ask", &receiver]);
+    let sender = a.config("bridge.json", relay);
     let health = b.config("health.json", json!({"thread":admin,"route":"fixture-a"}));
     let reporter = a.config(
         "report.json",
@@ -306,7 +394,7 @@ async fn health_and_exact_reply_across_two_disposable_owners() {
     let ask = |marker| {
         a.cli(&["message", "send", "--thread", &at, "--text", marker]);
         until(|| {
-            a.cli(&["message", "list", "--awaiting", "--to", "bridge-b"])["items"]
+            a.cli(&["message", "list", "--awaiting", "--to", &recipient])["items"]
                 .as_array()
                 .and_then(|a| a.last())
                 .map(|item| string(&item["message_id"]))
@@ -376,4 +464,74 @@ async fn health_and_exact_reply_across_two_disposable_owners() {
     assert!(!blocked.status.success());
     assert!(String::from_utf8_lossy(&blocked.stderr).contains("byte bound"));
     assert_eq!(a.message(&key)["reply"]["state"], "pending");
+
+    let denied_key = "00000000-0000-0000-0000-000000000003";
+    let pending =
+        || b.cli(&["message", "list", "--awaiting", "--owed-by-thread", &bt])["items"].clone();
+    let before = pending();
+    for (stage, edge, active, expected) in [
+        ("no-edge", false, true, "rejected-no-edge"),
+        ("inactive", true, false, "rejected-inactive"),
+    ] {
+        let updated = render_directory(&root, stage, [(&a, &at), (&b, &bt)], edge, active);
+        fs::copy(updated.join("b/view.json"), &b_view).unwrap();
+        // The sender still has the previous view and fixed route.
+        let output = a.relay("bridge", &sender);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
+        let mut child = b
+            .command(TEAM)
+            .arg("receive-ask")
+            .arg(&receiver)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(
+                json!({"kind":"ask","ask":denied_key,"text":"refused body"})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap();
+        let refused = child.wait_with_output().unwrap();
+        assert!(refused.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&refused.stdout).unwrap()["blocked"],
+            expected
+        );
+        assert_eq!(pending(), before);
+        assert_eq!(a.message(&key)["reply"]["state"], "pending");
+    }
+    let activity = fs::read_to_string(root.join("b/activity.jsonl")).unwrap();
+    let rows = activity
+        .lines()
+        .map(|row| serde_json::from_str::<Value>(row).unwrap())
+        .collect::<Vec<_>>();
+    for (request, outcome, bytes) in [
+        (key.as_str(), "accepted", "remote_fixture_two".len()),
+        (key.as_str(), "rejected-no-edge", 0),
+        (key.as_str(), "rejected-inactive", 0),
+        (denied_key, "rejected-no-edge", "refused body".len()),
+        (denied_key, "rejected-inactive", "refused body".len()),
+    ] {
+        let row = rows
+            .iter()
+            .find(|row| row["request_id"] == request && row["outcome"] == outcome)
+            .unwrap();
+        assert_eq!(row.as_object().unwrap().len(), 7);
+        assert!(row["time"].is_u64());
+        assert_eq!(row["from"], "demo/alice");
+        assert_eq!(row["to"], "demo/b");
+        assert_eq!(row["relation"], "ask");
+        assert_eq!(row["bytes"], bytes);
+    }
+    assert!(
+        !activity.contains("remote_fixture_")
+            && !activity.contains("Exact fixture reply")
+            && !activity.contains("refused body")
+    );
 }
