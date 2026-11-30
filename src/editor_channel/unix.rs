@@ -114,7 +114,15 @@ impl SessionSocket {
         R: Future<Output = Value> + Send,
     {
         let (dir, _) = directory(true)?;
-        let path = socket_path(&dir, thread)?;
+        Self::bind_in(&dir, thread, dispatch)
+    }
+
+    fn bind_in<F, R>(dir: &Path, thread: &str, dispatch: F) -> io::Result<Self>
+    where
+        F: Fn(Value) -> R + Send + Sync + 'static,
+        R: Future<Output = Value> + Send,
+    {
+        let path = socket_path(dir, thread)?;
         let claim = OpenOptions::new()
             .read(true)
             .write(true)
@@ -173,5 +181,55 @@ impl Drop for SessionSocket {
         // Unlink before releasing the claim. Never unlink the reusable lock file.
         let _ = fs::remove_file(&self.path);
         self.accept.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FIRST: &str = "00000000-0000-4000-8000-000000000001";
+    const SECOND: &str = "00000000-0000-4000-8000-000000000002";
+
+    fn bind(dir: &Path, thread: &str) -> io::Result<SessionSocket> {
+        SessionSocket::bind_in(dir, thread, |_| async { json!({"ok":true}) })
+    }
+
+    #[tokio::test]
+    async fn a_live_claim_blocks_only_its_own_thread() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = temp.path();
+        let directory_fd = File::open(dir).unwrap();
+        // SAFETY: the open directory fd remains live throughout the test.
+        let former_shared_lock =
+            unsafe { libc::flock(directory_fd.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(former_shared_lock, 0);
+
+        let first = bind(dir, FIRST).unwrap();
+        assert!(bind(dir, FIRST).is_err());
+        let second = bind(dir, SECOND).unwrap();
+        let first_path = socket_path(dir, FIRST).unwrap();
+        assert!(UnixStream::connect(&first_path).await.is_ok());
+        drop(first);
+        assert!(!first_path.exists());
+        let replacement = bind(dir, FIRST).unwrap();
+        assert!(
+            UnixStream::connect(socket_path(dir, SECOND).unwrap())
+                .await
+                .is_ok()
+        );
+        drop((replacement, second));
+    }
+
+    #[tokio::test]
+    async fn a_new_claim_replaces_an_abandoned_socket() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = temp.path();
+        let path = socket_path(dir, FIRST).unwrap();
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        let owner = bind(dir, FIRST).unwrap();
+        assert!(UnixStream::connect(&path).await.is_ok());
+        drop(owner);
+        assert!(!path.exists());
     }
 }
