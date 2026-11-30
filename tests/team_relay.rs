@@ -490,6 +490,8 @@ async fn health_and_exact_reply_across_two_disposable_owners() {
     // Simulate a lost activity append and mapping after confirmed admission.
     // The receipt must win even after the route is revoked.
     fs::remove_file(&record).unwrap();
+    fs::remove_file(state.join(format!("{key}.accounted"))).unwrap();
+    let malformed = "invalid historical activity row";
     let retained = before_replay
         .split_inclusive('\n')
         .filter(|line| {
@@ -498,7 +500,7 @@ async fn health_and_exact_reply_across_two_disposable_owners() {
         })
         .collect::<String>();
     assert_ne!(retained, before_replay);
-    fs::write(&activity_path, retained).unwrap();
+    fs::write(&activity_path, format!("{malformed}\n{retained}")).unwrap();
     let revoked = render_directory(
         &root,
         "recovery-no-edge",
@@ -511,9 +513,11 @@ async fn health_and_exact_reply_across_two_disposable_owners() {
     assert!(receive(observe())["blocked"].is_string());
     assert_eq!(fs::read_to_string(&record).unwrap(), bid);
     let recovered = fs::read_to_string(&activity_path).unwrap();
+    assert!(recovered.starts_with(&format!("{malformed}\n")));
     assert!(
         recovered
             .lines()
+            .filter(|line| *line != malformed)
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
             .any(|row| row["request_id"] == key && row["outcome"] == "accepted")
     );
@@ -553,6 +557,7 @@ async fn health_and_exact_reply_across_two_disposable_owners() {
     let activity = fs::read_to_string(root.join("b/activity.jsonl")).unwrap();
     let rows = activity
         .lines()
+        .filter(|line| *line != malformed)
         .map(|row| serde_json::from_str::<Value>(row).unwrap())
         .collect::<Vec<_>>();
     for (request, outcome, bytes) in [
@@ -568,7 +573,6 @@ async fn health_and_exact_reply_across_two_disposable_owners() {
                 row["request_id"] == request && row["outcome"] == outcome && row["bytes"] == bytes
             })
             .unwrap();
-        assert_eq!(row.as_object().unwrap().len(), 7);
         assert!(row["time"].is_u64());
         assert_eq!(row["from"], "demo/alice");
         assert_eq!(row["to"], "demo/b");

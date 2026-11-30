@@ -5,7 +5,7 @@ use shellboy_cgi::team_directory::{Receiver, View};
 use std::{
     env,
     fs::{self, OpenOptions},
-    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -323,7 +323,7 @@ fn open_activity(path: &Path) -> Result<fs::File> {
         return Err("activity path must be absolute");
     }
     let mut options = OpenOptions::new();
-    options.create(true).read(true);
+    options.create(true);
     // Windows append-only handles cannot take the whole-file lock.
     #[cfg(windows)]
     options.write(true).truncate(false);
@@ -359,53 +359,39 @@ fn append_activity(route: &Receiver, request_id: &str, bytes: usize, outcome: &s
         .as_millis() as u64;
     let from = format!("{}/{}", route.team, route.from);
     let to = format!("{}/{}", route.team, route.to);
+    let data = json!({"time": time, "request_id": request_id, "from": from, "to": to,
+        "relation": "ask", "bytes": bytes, "outcome": outcome});
+    let mut row = encode(&data)?;
+    row.push(b'\n');
     let mut file = open_activity(&route.activity)?;
     file.lock().map_err(|_| "cannot lock activity log")?;
-    let mut reader = BufReader::new(&mut file);
-    let mut line = Vec::new();
-    let mut accepted = false;
-    loop {
-        let offset = reader
-            .stream_position()
-            .map_err(|_| "cannot locate activity record")?;
-        line.clear();
-        if reader
-            .by_ref()
-            .take(FRAME as u64 + 1)
-            .read_until(b'\n', &mut line)
-            .map_err(|_| "cannot read activity record")?
-            == 0
-        {
-            break;
-        }
-        if line.len() > FRAME {
-            return Err("activity record exceeds the frame bound");
-        }
-        if !line.ends_with(b"\n") {
-            // No incomplete tail is a published activity record.
-            file.set_len(offset)
-                .map_err(|_| "cannot truncate incomplete activity tail")?;
-            break;
-        }
-        if outcome == "accepted" {
-            let row = decode(&line)?;
-            accepted |= row["outcome"] == "accepted"
-                && row["request_id"] == request_id
-                && row["from"] == from
-                && row["to"] == to
-                && row["relation"] == "ask";
-        }
-    }
-    if !accepted {
-        let data = json!({"time": time, "request_id": request_id, "from": from, "to": to,
-            "relation": "ask", "bytes": bytes, "outcome": outcome});
-        let mut row = encode(&data)?;
-        row.push(b'\n');
+    #[cfg(windows)]
+    {
+        use std::io::{Seek, SeekFrom};
         file.seek(SeekFrom::End(0))
-            .and_then(|_| file.write_all(&row))
-            .map_err(|_| "cannot append activity record")?;
+            .map_err(|_| "cannot locate activity log end")?;
     }
+    file.write_all(&row)
+        .map_err(|_| "cannot append activity record")?;
     file.sync_data().map_err(|_| "cannot sync activity record")
+}
+
+fn account_admission(
+    path: &Path,
+    route: &Receiver,
+    key: &str,
+    id: &str,
+    bytes: usize,
+) -> Result<()> {
+    match fs::read_to_string(path) {
+        Ok(saved) if saved == id => Ok(()),
+        Ok(_) => Err("activity confirmation does not match admission"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            append_activity(route, key, bytes, "accepted")?;
+            save_new(path, id)
+        }
+        Err(_) => Err("cannot read activity confirmation"),
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -439,15 +425,14 @@ async fn exchange_ask(c: &Config, key: &str, submission: Option<&str>) -> Result
     };
     let (intent, fresh) = match fs::read_to_string(&intent_path) {
         Ok(raw) => {
-            let intent = if c.directory.is_none() && !raw.starts_with('{') {
-                // Standalone routes previously stored only the operation ID.
+            let intent = if c.directory.is_some() {
+                serde_json::from_str(&raw).map_err(|_| "invalid saved handoff intent")?
+            } else {
                 Intent {
                     operation: raw,
                     bytes: 0,
                     answer_bytes: Config::bound(c.answer_bytes)?,
                 }
-            } else {
-                serde_json::from_str(&raw).map_err(|_| "invalid saved handoff intent")?
             };
             (intent, None)
         }
@@ -476,10 +461,13 @@ async fn exchange_ask(c: &Config, key: &str, submission: Option<&str>) -> Result
                 bytes,
                 answer_bytes,
             };
-            save_new(
-                &intent_path,
-                &serde_json::to_string(&intent).map_err(|_| "cannot encode handoff intent")?,
-            )?;
+            if c.directory.is_some() {
+                let encoded =
+                    serde_json::to_string(&intent).map_err(|_| "cannot encode handoff intent")?;
+                save_new(&intent_path, &encoded)?;
+            } else {
+                save_new(&intent_path, op)?;
+            }
             let accepted = cli(
                 c,
                 &[
@@ -524,7 +512,13 @@ async fn exchange_ask(c: &Config, key: &str, submission: Option<&str>) -> Result
                 .to_owned()
         };
         if let Some(route) = &c.directory {
-            append_activity(route, key, intent.bytes, "accepted")?;
+            account_admission(
+                &state.join(format!("{key}.accounted")),
+                route,
+                key,
+                &id,
+                intent.bytes,
+            )?;
         }
         save_new(&mapped, &id)?;
         id
