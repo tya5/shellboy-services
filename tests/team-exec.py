@@ -107,6 +107,10 @@ receiver={{container="{container}",binary={json.dumps(team)},config={json.dumps(
         assert json.loads(run(team, 'receive-exec-ask', receiver_cfg, value=fresh))['blocked'] == 'rejected-no-edge'
         write_policy(bound=False, edge=False)
         run(*publish)
+        rows = [json.loads(line) for line in run(directory, 'entitlement-export', '--socket', admin).splitlines()]
+        removed = next(row for row in rows if row['subject'] == ['transport-binding', 'alice', 'bob']
+                       and row['after'] is None)
+        assert removed['before']['receiver']['container'] == b
         before = argv_log.read_bytes()
         run(team, 'exec-bridge', relay, ok=False)
         assert argv_log.read_bytes() == before

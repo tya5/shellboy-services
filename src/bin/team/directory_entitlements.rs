@@ -74,6 +74,13 @@ impl Inputs {
                 )?;
             }
         }
+        for binding in policy["bindings"].as_array().ok_or(INVALID)? {
+            add(
+                "transport-binding",
+                &[&binding["from"], &binding["to"]],
+                binding.clone(),
+            )?;
+        }
         Ok(subjects)
     }
 }
