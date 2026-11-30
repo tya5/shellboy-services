@@ -2,6 +2,18 @@
 
 This is an observation record, not a change to the Playwright recipe's behavior. Tested on macOS (Apple Silicon); Windows and Linux were not tried. No accounts, personal data, secrets, or private pages were used. Browser calls were limited to `https://example.com`. A temporary owner-only config/profile was used. Chrome DevTools usage statistics and update checks were disabled for its run; its browser profile was isolated.
 
+## Server-list check
+
+Ran `shellboy-mcp --config <temporary-trial-config> list-servers`. It returned exactly the three configured pins:
+
+```text
+playwright	0.0.40
+chrome-devtools	1.14.0
+context7	4.9.1
+```
+
+This records the required configuration/listing check separately from the per-server `list-tools` and schema calls below. The trial config and owner-only profile were temporary; the printed result contains server names and versions only.
+
 ## Pinned servers
 
 - `@playwright/mcp@0.0.40` (the recipe's pin): `list-tools`, `schema browser_navigate`, and one-shot navigation/read of Example Domain all worked. Its one-shot initialize response selected MCP `2025-06-18` when the bridge requested `2025-11-25`. Recipe HTTP mode also worked: a Streamable HTTP client listed tools, navigated to the same page, and `browser_snapshot` saw the title and page text in the same session. The HTTP server negotiated `2025-06-18` from requested `2025-11-25`.
