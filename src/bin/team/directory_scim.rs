@@ -426,8 +426,7 @@ fn route(
         rows.push(next.clone());
     }
     if before != next {
-        let audit = json!({"actor":actor,"action":action,"before":before,"after":next});
-        store.commit(inputs, audit).map_err(|code| {
+        store.commit(inputs, actor, action).map_err(|code| {
             if code == INVALID_INPUT {
                 INVALID
             } else {

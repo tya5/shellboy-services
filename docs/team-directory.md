@@ -167,6 +167,17 @@ PUT and PATCH are supported; User DELETE deactivates without deleting. Duplicate
 POST returns a uniqueness conflict, not a second entitlement entry; retrying an
 unchanged PATCH/PUT or deactivation does not write an entitlement row.
 
+No Group DELETE, nested groups, bulk, arbitrary filters, password attributes, or full
+schema discovery. Entra and Okta can send unsupported attributes, discovery
+requests, group removals or filter forms; those profiles have not been tested
+against a live provider. Use a local scripted client to verify the subset.
+
+RFC 7643/7644 の一部に対応します。`userName` は固定の小文字名で、グループはユーザー
+ID のみを含みます。取得・作成・PUT・PATCH が利用でき、User DELETE は削除せず無効化します。
+同じ POST は重複を返し、変更のない再送は権限履歴を増やしません。グループ削除、入れ子、
+一括処理、任意のフィルター、パスワード、完全なスキーマ検出は対象外です。Entra・Okta の
+実環境や、未対応の属性・フィルターを使うクライアントは未検証です。
+
 `entitlement-export` emits one JSONL row per changed subject, with `subject`,
 `before` and `after` (`null` for an absent subject). Subjects identify a member,
 group, policy relation, or Studio assignment. Rows from one change share its
@@ -178,18 +189,6 @@ JSONL を一行出力します。対象が存在しない側は `null` です。
 グループ、ポリシーの関係、Studio の割り当てです。一度の変更に含まれる行は
 実行者とリビジョンを共有します。ポリシーだけの変更では、変更のないメンバーや
 グループを再出力しません。変更と履歴は応答前にまとめて確定します。
-
-No Group
-DELETE, nested groups, bulk, arbitrary filters, password attributes, or full
-schema discovery. Entra and Okta can send unsupported attributes, discovery
-requests, group removals or filter forms; those profiles have not been tested
-against a live provider. Use a local scripted client to verify the subset.
-
-RFC 7643/7644 の一部に対応します。`userName` は固定の小文字名で、グループはユーザー
-ID のみを含みます。取得・作成・PUT・PATCH が利用でき、User DELETE は削除せず無効化します。
-同じ POST は重複を返し、変更のない再送は権限履歴を増やしません。グループ削除、入れ子、
-一括処理、任意のフィルター、パスワード、完全なスキーマ検出は対象外です。Entra・Okta の
-実環境や、未対応の属性・フィルターを使うクライアントは未検証です。
 
 For Studio, add a dedicated `{"kind":"resolver"}` socket role with the front
 process's UID. Publish exact backend assignments in policy:

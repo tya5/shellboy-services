@@ -16,13 +16,13 @@ pub fn slug(s: &str) -> bool {
             && s.as_bytes()[3].is_ascii_digit())
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Source {
     schema: u32,
     users: Vec<User>,
     groups: Vec<Group>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct User {
     id: String,
@@ -36,12 +36,12 @@ struct User {
     )]
     extension: Extension,
 }
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, Serialize)]
 struct Extension {
     #[serde(default)]
     description: String,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Group {
     id: String,
@@ -49,11 +49,11 @@ struct Group {
     external_id: Option<String>,
     members: Vec<GroupMember>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct GroupMember {
     value: String,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Policy {
     schema: u32,
@@ -65,24 +65,24 @@ struct Policy {
     studio_owners: Vec<Assignment>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Registry {
     ask: Relation,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Relation {
     transport: Transport,
     request_bytes: usize,
     answer_bytes: usize,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 enum Transport {
     RestrictedSsh,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Tuple {
     from: String,
@@ -257,6 +257,20 @@ pub(super) struct Member {
     pub display_name: String,
     pub description: String,
     pub active: bool,
+}
+
+// Use the validated field set, not unrecognized source JSON or policy formatting.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn audit_source(source: &serde_json::Value) -> Result<serde_json::Value> {
+    let source: Source =
+        serde_json::from_value(source.clone()).map_err(|_| "invalid_directory_input")?;
+    serde_json::to_value(source).map_err(|_| "invalid_directory_input")
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn audit_policy(policy: &str) -> Result<serde_json::Value> {
+    let policy: Policy = toml::from_str(policy).map_err(|_| "invalid_directory_input")?;
+    serde_json::to_value(policy).map_err(|_| "invalid_directory_input")
 }
 
 pub(super) fn validate(members: &str, policy: &str) -> Result<Directory> {

@@ -892,6 +892,7 @@ async fn scim_and_admin_changes_gate_receiver_and_resolver_on_next_request() {
             .collect::<Vec<_>>()
     };
     assert!(rows().iter().any(|row| row["actor"] == "fixture-idp"
+        && row["subject"] == json!(["group", "crew"])
         && row["before"]["members"] == json!([])
         && row["after"]["members"] == json!([{"value":id}])));
     assert_eq!(resolve(&resolver, &request_c), Some(entity(&backend_c)));
@@ -1016,8 +1017,61 @@ async fn scim_and_admin_changes_gate_receiver_and_resolver_on_next_request() {
     assert_eq!(resolve(&resolver, &request_d), Some(entity(&backend_d)));
     assert!(rows().iter().any(|row| row["actor"] == "admin"
         && row["action"] == "disable"
+        && row["subject"] == json!(["member", "d"])
         && row["before"]["effective_active"] == true
         && row["after"]["effective_active"] == false));
+    // A policy-only revocation must emit its two changed subjects at the
+    // acknowledged revision, without republishing any SCIM source records.
+    let prior = rows();
+    let text = fs::read_to_string(&policy).unwrap();
+    let updated = text
+        .replace(
+            "[[tuples]]\nfrom='group:crew'\nto='member:b'\nrelation='ask'\n",
+            "",
+        )
+        .replace("request_bytes=128", "request_bytes=64");
+    fs::write(&policy, updated).unwrap();
+    let published = cmd(&[
+        "publish",
+        "--socket",
+        admin,
+        "--policy",
+        policy.to_str().unwrap(),
+    ]);
+    assert!(published.status.success(), "{published:?}");
+    let revision: Value = serde_json::from_slice(&published.stdout).unwrap();
+    let after = rows();
+    assert!(after.starts_with(&prior));
+    let delta = &after[prior.len()..];
+    assert!(
+        delta
+            .iter()
+            .all(|row| row["actor"] == "admin" && row["revision"] == revision["revision"])
+    );
+    let subjects: std::collections::BTreeSet<_> =
+        delta.iter().map(|row| row["subject"].to_string()).collect();
+    assert_eq!(
+        subjects,
+        [
+            json!(["relation", "ask", "group:crew", "member:b"]).to_string(),
+            json!(["relation-settings", "ask"]).to_string()
+        ]
+        .into_iter()
+        .collect()
+    );
+    assert_eq!(delta.len(), subjects.len());
+    assert!(delta.iter().any(|row| row["subject"][0] == "relation"
+        && row["before"] == json!({"from":"group:crew","to":"member:b","relation":"ask"})
+        && row["after"].is_null()));
+    assert!(
+        delta
+            .iter()
+            .any(|row| row["subject"][0] == "relation-settings"
+                && row["before"]["request_bytes"] == 128
+                && row["after"]["request_bytes"] == 64)
+    );
+    assert_eq!(observe_d()["blocked"], "rejected-no-edge");
+    assert_eq!(resolve(&resolver, &request_d), Some(entity(&backend_d)));
     fs::write(root.join("release"), "").unwrap();
     service.0.kill().unwrap();
     service.0.wait().unwrap();

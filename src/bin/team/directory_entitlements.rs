@@ -2,7 +2,7 @@ use super::{INVALID, Result, Store, UNAVAILABLE, directory_policy, sql};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Inputs {
@@ -20,6 +20,61 @@ impl Inputs {
             }
         }
         Ok(current)
+    }
+
+    fn subjects(&self) -> Result<BTreeMap<Vec<String>, Value>> {
+        let source = directory_policy::audit_source(&self.source)?;
+        let policy = directory_policy::audit_policy(&self.policy)?;
+        let mut subjects = BTreeMap::new();
+        let mut add = |kind: &str, keys: &[&Value], value: Value| -> Result<()> {
+            let mut key = vec![kind.into()];
+            for item in keys {
+                key.push(item.as_str().ok_or(INVALID)?.into());
+            }
+            subjects.insert(key, value);
+            Ok(())
+        };
+        for user in source["users"].as_array().ok_or(INVALID)? {
+            let member = &user["userName"];
+            let active = user["active"].as_bool().ok_or(INVALID)?;
+            let denied = self.deny.contains(member.as_str().ok_or(INVALID)?);
+            add(
+                "member",
+                &[member],
+                json!({"source":user,"source_active":active,"admin_denied":denied,"effective_active":active && !denied}),
+            )?;
+        }
+        for group in source["groups"].as_array().ok_or(INVALID)? {
+            add("group", &[&group["id"]], group.clone())?;
+        }
+        for tuple in policy["tuples"].as_array().ok_or(INVALID)? {
+            add(
+                "relation",
+                &[&tuple["relation"], &tuple["from"], &tuple["to"]],
+                tuple.clone(),
+            )?;
+        }
+        add(
+            "relation-settings",
+            &[&json!("ask")],
+            policy["relations"]["ask"].clone(),
+        )?;
+        for assignment in policy["studio_owners"].as_array().ok_or(INVALID)? {
+            if assignment["principal"].is_null() {
+                add(
+                    "studio-oidc",
+                    &[&assignment["issuer"], &assignment["subject"]],
+                    assignment.clone(),
+                )?;
+            } else {
+                add(
+                    "studio-principal",
+                    &[&assignment["principal"]],
+                    assignment.clone(),
+                )?;
+            }
+        }
+        Ok(subjects)
     }
 }
 
@@ -65,22 +120,15 @@ impl Store {
                 .map(|(_, i)| i.deny.clone())
                 .unwrap_or_default(),
         };
-        let before = previous
-            .as_ref()
-            .map(|(_, i)| json!(i))
-            .unwrap_or(Value::Null);
-        let audit =
-            json!({"actor":self.admin_actor,"action":"publish","before":before,"after":after});
-        self.commit(after, audit)
+        self.commit(after, &self.admin_actor.clone(), "publish")
     }
 
     pub(super) fn set_deny(&mut self, member: &str, deny: bool) -> Result<Value> {
         let mut next = self.inputs()?;
-        let record = next.source["users"]
+        next.source["users"]
             .as_array()
             .and_then(|users| users.iter().find(|row| row["userName"] == member))
             .ok_or("unknown_member")?;
-        let active = record["active"].as_bool().ok_or(UNAVAILABLE)?;
         let was_denied = next.deny.contains(member);
         if deny {
             next.deny.insert(member.into());
@@ -90,35 +138,43 @@ impl Store {
         if was_denied == deny {
             return Ok(json!({"revision":self.directory()?.0}));
         }
-        let fact = |denied: bool| json!({"source_active":active,"admin_denied":denied,"effective_active":active && !denied});
-        let audit = json!({"actor":self.admin_actor,"action":if deny {"disable"} else {"enable"},"member":member,"before":fact(was_denied),"after":fact(deny)});
-        self.commit(next, audit)
+        self.commit(
+            next,
+            &self.admin_actor.clone(),
+            if deny { "disable" } else { "enable" },
+        )
     }
 
-    pub(super) fn commit(&mut self, inputs: Inputs, mut audit: Value) -> Result<Value> {
+    pub(super) fn commit(&mut self, inputs: Inputs, actor: &str, action: &str) -> Result<Value> {
         let effective = inputs.effective()?;
-        let revision = match self.saved_inputs()? {
-            Some((revision, _)) => {
+        let (revision, before) = match self.saved_inputs()? {
+            Some((revision, previous)) => {
                 if self.directory()?.1.team != effective.team {
                     return Err(INVALID);
                 }
-                revision.checked_add(1).ok_or(UNAVAILABLE)?
+                (
+                    revision.checked_add(1).ok_or(UNAVAILABLE)?,
+                    previous.subjects()?,
+                )
             }
-            None => 1,
+            None => (1, BTreeMap::new()),
         };
+        let after = inputs.subjects()?;
+        let keys: BTreeSet<_> = before.keys().chain(after.keys()).collect();
         let snapshot = serde_json::to_string(&effective).map_err(|_| INVALID)?;
         let data = serde_json::to_string(&inputs).map_err(|_| INVALID)?;
-        audit["revision"] = json!(revision);
-        let row = serde_json::to_string(&audit).map_err(|_| INVALID)?;
-        if row.len() > super::WIRE_LIMIT / 2 {
-            return Err(INVALID);
-        }
         let tx = sql(self.db.transaction())?;
         sql(tx.execute("INSERT INTO directory VALUES(1,?1,?2,?3) ON CONFLICT(singleton) DO UPDATE SET revision=excluded.revision,snapshot=excluded.snapshot,inputs=excluded.inputs",params![revision,snapshot,data]))?;
-        sql(tx.execute(
-            "INSERT INTO entitlement VALUES(?1,?2)",
-            params![revision, row],
-        ))?;
+        {
+            let mut insert = sql(tx.prepare("INSERT INTO entitlement(record) VALUES(?1)"))?;
+            for subject in keys {
+                let (before, after) = (before.get(subject), after.get(subject));
+                if before != after {
+                    let row = json!({"revision":revision,"actor":actor,"action":action,"subject":subject,"before":before,"after":after});
+                    sql(insert.execute([row.to_string()]))?;
+                }
+            }
+        }
         sql(tx.commit())?;
         Ok(json!({"revision":revision}))
     }
@@ -127,11 +183,19 @@ impl Store {
         if after < 0 {
             return Err(INVALID);
         }
-        let row: Option<(i64,String)>=sql(self.db.query_row("SELECT revision,record FROM entitlement WHERE revision>?1 ORDER BY revision LIMIT 1",[after],|r|Ok((r.get(0)?,r.get(1)?))).optional())?;
+        // The row cursor is independent of the directory revision stored in each record.
+        let row: Option<(i64, String)> = sql(self
+            .db
+            .query_row(
+                "SELECT rowid,record FROM entitlement WHERE rowid>?1 ORDER BY rowid LIMIT 1",
+                [after],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional())?;
         match row {
-            Some((revision, row)) => {
+            Some((seq, row)) => {
                 let row: Value = serde_json::from_str(&row).map_err(|_| UNAVAILABLE)?;
-                Ok(json!({"entries":[row],"last":revision}))
+                Ok(json!({"entries":[row],"last":seq}))
             }
             None => Ok(json!({"entries":[],"last":null})),
         }
