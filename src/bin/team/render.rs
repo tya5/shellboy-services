@@ -362,9 +362,14 @@ pub fn render(members: &Path, policy: &Path, output: &Path) -> Result<()> {
     let policy = toml::from_str(std::str::from_utf8(&bytes).map_err(|_| "policy is not UTF-8")?)
         .map_err(|_| "invalid team TOML")?;
     let files = stage(&source, &policy)?;
-    let mut root = fs::DirBuilder::new();
+    let root = fs::DirBuilder::new();
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut root, 0o700);
+    let root = {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut root = root;
+        root.mode(0o700);
+        root
+    };
     root.create(output)
         .map_err(|_| "render needs a new staging directory")?;
     for (name, body) in files {
