@@ -19,6 +19,12 @@ The recommended small-team choices are starting points, not permission to make s
 
 Resolve sign-in and membership before provisioning. Decide isolation and admin power before putting data on a host. Approve contact rules before enabling routes. Do not create accounts, containers, network access, or contact permissions based on an unanswered question.
 
+## Architecture contract: one transactional authority
+
+The proposed `shellboy-directory` is a single-writer service backed by one private SQLite database. Its committed authorization revision is the only live authority for member activity and contact relations. SCIM membership changes and admin policy edits commit transactionally; each live enforcement point (the restricted-SSH receiver, and later the Studio team front) asks the service to check the exact request. A request is admitted against one committed revision; if the service is unavailable, new requests fail closed. Already admitted work finishes under its saved admission.
+
+Rendered views, relay/receiver configuration, Studio identity maps, and account/container plans are for offline staging, review, inspection, and export only. They are never live authorization sources or fallbacks. Do not edit generated files to grant access. Keep Core data and the directory database as separate stores; reconcile operations only from the exact Core receipt for the saved operation ID, never by holding a SQL transaction across a Core call. Revoking a relation does not imply closing an already-open session or revoking an SSH key.
+
 ## Choices
 
 ### 1. How should people sign in?
@@ -26,7 +32,7 @@ Resolve sign-in and membership before provisioning. Decide isolation and admin p
 Ask: **“How should each person open their Shellboy workspace?”**
 
 - **A. Individual token link / pairing QR [EXISTS]:** Admin hands each person their own Studio entry. Easiest for a small team with no identity service; access is based on possession. Rotate/revoke a person's token if exposed or when they leave. Replace the sign-in method later without changing team membership or contact rules. **Shellboy:** Studio personal entry.
-- **B. Reverse-proxy password [EXISTS mapping; proxy is STANDARD]:** Caddy/nginx checks a separate password per person and forwards the verified identity to Studio's trusted-proxy team front. Familiar and independent of an identity provider, but the team must issue, protect, rotate, and revoke passwords. Later replace the proxy login with OIDC; keep the Studio owner mapping. **Shellboy:** Studio team front; proxy is external.
+- **B. Reverse-proxy password [EXISTS mapping; proxy is STANDARD]:** Caddy/nginx checks a separate password per person and forwards the verified identity to Studio's trusted-proxy team front. Familiar and independent of an identity provider, but the team must issue, protect, rotate, and revoke passwords. Later replace the proxy login with OIDC; keep the Studio owner mapping. **Shellboy:** Studio team front; proxy is external. For the existing trusted-proxy front's Unix-socket provisioning and verification procedure, see [Studio front operator runbook](studio-provisioning.md).
 - **C. Amazon Cognito [STANDARD]:** Managed AWS user sign-in. Adds AWS setup and service cost; useful if the team wants hosted accounts without its own IdP. Later switch identity provider; keep membership and contact policy separate. **Shellboy:** Studio gateway integration is not established; confirm support before selecting.
 - **D. Company identity provider via OIDC [STANDARD; gateway verification PROPOSED]:** Entra ID, Okta, or Google Workspace sign-in. Best fit when IT requires company accounts and central offboarding; needs an IT-managed app and gateway configuration. Group claims are not the member directory. Can change providers later, but coordinate user identity mapping with IT. **Shellboy:** Studio gateway verification is proposed.
 
@@ -36,7 +42,7 @@ Ask: **“How should each person open their Shellboy workspace?”**
 
 Ask: **“Who keeps the list of people, teams, and who has left?”**
 
-- **A. Local member file [PROPOSED]:** Admin maintains a simple file. Low setup and works without an IdP; the admin must update it when people join, move, or leave. Switch to SCIM later using the same member/group model. **Shellboy:** proposed directory reads the file.
+- **A. Local member file [PROPOSED]:** Admin maintains a simple file. Low setup and works without an IdP; the admin must update it when people join, move, or leave. Switch to SCIM later using the same member/group model. **Shellboy:** the proposed directory imports this local SCIM-shaped input into its transactional database; the source file is not a live authorization store.
 - **B. SCIM from Entra ID, Okta, or Google Workspace [PROPOSED; IdP endpoint is STANDARD]:** Company identity system sends joiner/mover/leaver changes. Less duplicate work and better offboarding, but IT must configure provisioning and test its timing and group behavior. SCIM supports deactivation; it does not decide who may contact whom. Can return to a file, but reconcile all changes made since the last sync. **Shellboy:** proposed directory implements the SCIM endpoint.
 
 **Default:** A for a small team; B for company use after IT approves the app, groups, and deprovisioning. Google custom SCIM profiles may require beta access and a super administrator. Do not use OIDC group claims as the directory: they can be incomplete or stale.
@@ -46,7 +52,7 @@ Ask: **“Who keeps the list of people, teams, and who has left?”**
 Ask: **“What level of separation does your IT policy require between people's data and processes?”**
 
 - **A. Separate OS account per person [EXISTS]:** Each owner has its own account, Core, and data. Straightforward and low extra runtime cost; people still share one host and its administrator. Can move an account and data to a container or VM, but migration needs a planned stop and restore. **Shellboy:** existing per-person Core owner.
-- **B. Rootless Podman/Docker container per person [PROPOSED as team layout; runtime is STANDARD]:** Separate container environments, manageable by a non-root admin. Easier to create and limit than a VM, but all containers run under the same host admin UID; this is weaker isolation if that account is compromised. Can move one person to a VM later with more operations work. **Shellboy:** proposed directory/renderer and host runtime.
+- **B. Rootless Podman/Docker container per person [PROPOSED as team layout; runtime is STANDARD]:** Separate container environments, manageable by a non-root admin. Easier to create and limit than a VM, but all containers run under the same host admin UID; this is weaker isolation if that account is compromised. Can move one person to a VM later with more operations work. **Shellboy:** the proposed directory records desired state transactionally; rendered plans are staging output for the external host runtime.
 - **C. VM per person [STANDARD]:** Stronger separation and a clearer boundary for IT, at higher compute and maintenance cost. Moving later is possible, but requires moving data and rebuilding the environment. **Shellboy:** Core owner runs inside each VM; VM is external.
 
 **Default:** A for a small team whose policy accepts one shared host; C when company policy requires stronger isolation. Choose B only after IT explicitly accepts the shared-admin boundary. Never substitute a shared owner or shared data directory.
@@ -75,21 +81,21 @@ Ask: **“Where should sign-in be reachable from?”**
 
 Ask: **“Should permission be granted to a team, or to named people?”**
 
-- **A. Group-based directional relations [PROPOSED]:** For example, “Support may ask Engineering.” Easier to review and follows membership changes; every matching member gets the relation. Remove a person from the group to remove that membership-derived access. **Shellboy:** proposed `team.toml` policy and renderer.
-- **B. Individual directional relations [PROPOSED]:** For example, “Alex may ask Sam.” Precise for exceptional cases; more work to review and update when people move. Remove or edit the edge when roles change. **Shellboy:** proposed `team.toml` policy and renderer.
+- **A. Group-based directional relations [PROPOSED]:** For example, “Support may ask Engineering.” Easier to review and follows membership changes; every matching member gets the relation. Remove a person from the group to remove that membership-derived access. **Shellboy:** the proposed directory commits policy changes to its SQLite authority; rendered files are offline output only.
+- **B. Individual directional relations [PROPOSED]:** For example, “Alex may ask Sam.” Precise for exceptional cases; more work to review and update when people move. Remove or edit the edge when roles change. **Shellboy:** the proposed directory commits policy changes to its SQLite authority; rendered files are offline output only.
 
 Both deny by default; permission to ask does not grant permission to receive or inspect unrelated data. Relations may have size bounds. The proposed model uses Zanzibar-style tuples and ListObjects/ListUsers-style discovery; no OpenFGA service is required. Existing restricted-SSH relay and fixed receiver command are **[EXISTS]**, but team relation checks and the `shellboy-team` directory are **[PROPOSED]**.
 
-**Default:** Small team and company: group-based for normal work; add individual edges only for an approved exception. Reversible by editing the desired policy, then rendering it. Keep an audit trail of who approved changes; company IT should approve the groups and bounds.
+**Default:** Small team and company: group-based for normal work; add individual edges only for an approved exception. Reversible by submitting a policy change and committing a new authorization revision. Keep an audit trail of who approved changes; company IT should approve the groups and bounds.
 
 ### 7. Who can see the roster?
 
 Ask: **“Should everyone see the full team list, or only people connected to them?”**
 
-- **A. Whole-team roster [PROPOSED]:** Easier to discover colleagues and route requests; reveals team membership to everyone on the roster. **Shellboy:** proposed `shellboy-team members` view.
-- **B. Related members only [PROPOSED]:** Shows only people with an approved relation to the viewer; limits exposure but makes discovery less complete. **Shellboy:** proposed per-member view and discovery CLI.
+- **A. Whole-team roster [PROPOSED]:** Easier to discover colleagues and route requests; reveals team membership to everyone on the roster. **Shellboy:** proposed `shellboy-team members` query asks the directory service.
+- **B. Related members only [PROPOSED]:** Shows only people with an approved relation to the viewer; limits exposure but makes discovery less complete. **Shellboy:** proposed discovery CLI queries the directory service.
 
-**Default:** Small team: whole roster if membership is not sensitive. Company: ask IT/security; choose related-only when membership itself is sensitive. This is a view policy and can be changed without changing relations. Proposed commands are `shellboy-team members`, `show`, and `reach`; do not claim they are available today.
+**Default:** Small team: whole roster if membership is not sensitive. Company: ask IT/security; choose related-only when membership itself is sensitive. This is a query policy and can be changed without changing relations. Proposed commands are `shellboy-team members`, `show`, and `reach`; do not claim they are available today.
 
 ### 8. How should a contact request be transported?
 
@@ -133,11 +139,11 @@ Ask: **“Which actions must be reviewed later, who can read the logs, and when 
 
 Ask: **“When the member list changes, should Shellboy prepare an environment, or should an admin approve creation?”**
 
-- **A. Admin-confirmed OS accounts [EXISTS workflow]:** Renderer may show desired accounts, but a person explicitly creates OS accounts. Safer to review; slower for joiners. Can automate later after testing. **Shellboy:** existing per-person owner; proposed renderer only reports desired state.
-- **B. Automatic rootless containers [PROPOSED workflow]:** Admin's rootless runtime creates containers from approved desired state. Faster joiners and consistent setup; mistakes can create many environments and still share the admin UID. Disable automation and review pending state if unexpected. **Shellboy:** proposed renderer output consumed by external runtime.
+- **A. Admin-confirmed OS accounts [EXISTS workflow]:** The directory may report desired accounts as staging output, but a person explicitly creates OS accounts. Safer to review; slower for joiners. Can automate later after testing. **Shellboy:** existing per-person owner; proposed directory reports desired state; no live authorization is read from rendered output.
+- **B. Automatic rootless containers [PROPOSED workflow]:** Admin's rootless runtime creates containers from approved desired state. Faster joiners and consistent setup; mistakes can create many environments and still share the admin UID. Disable automation and review pending state if unexpected. **Shellboy:** transactionally recorded desired state consumed by an external runtime; rendered output is not live authorization.
 
 **Default:** First slice and small team: explicit admin step for OS accounts. For containers, the approved decision allows automatic creation by the admin's rootless runtime; keep it opt-in and reviewable. Company: admin-confirmed until IT approves automation and lifecycle rules. Deprovisioning must disable access and preserve data; never automatically delete a leaver's data.
 
 ## Before making changes
 
-Summarize the choices, defaults accepted or changed, who approved each security-sensitive item, and what is **[EXISTS]**, **[PROPOSED]**, or **[STANDARD]**. Stop for unanswered identity, network exposure, isolation, admin-power, secret, or audit questions. Start with the approved first slice from #2: two members on one host, a local SCIM-shaped member file, individual token-link sign-in, and a visible peer relation. The directory, renderer, relation enforcement, and team discovery CLI remain **[PROPOSED]**; do not try to install or invoke them as if implemented.
+Summarize the choices, defaults accepted or changed, who approved each security-sensitive item, and what is **[EXISTS]**, **[PROPOSED]**, or **[STANDARD]**. Stop for unanswered identity, network exposure, isolation, admin-power, secret, or audit questions. Start with the approved first slice from #2: two members on one host, a local SCIM-shaped input imported into the directory, individual token-link sign-in, and a visible peer relation. The transactional directory, live checks, renderer, and team discovery CLI remain **[PROPOSED]**; do not try to install or invoke them as if implemented. Rendered files are never the live authorization authority.
