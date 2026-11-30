@@ -1257,6 +1257,7 @@ impl Actor {
                                 generation: self.out.generation.clone(),
                                 offer,
                                 message,
+                                published: None,
                             });
                         if dismissal {
                             followup = Some(Input::Retired(None));
