@@ -67,12 +67,15 @@ class Model(http.server.BaseHTTPRequestHandler):
         emit(dict(type='response.completed', response=dict(id='fixture', output=[item], status='completed')))
 
 
-def lines(stream):
+def lines(stream, after_frame=lambda _: None):
     result = queue.Queue()
     def read():
         try:
             for line in stream:
-                result.put(json.loads(line))
+                if line.strip():
+                    frame = json.loads(line)
+                    result.put(frame)
+                    after_frame(frame)
         finally:
             result.put(None)
     threading.Thread(target=read, daemon=True).start()
@@ -102,6 +105,8 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127
     release_fd = None
     interrupt_fd = None
     opening_fd = None
+    stdout = None
+    resume_output = threading.Event()
     try:
         assert lines(owner.stdout).get(timeout=15)['event'] == 'ready'
         def cli(*args):
@@ -137,6 +142,8 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127
         os.mkfifo(interrupt_release)
         os.mkfifo(admitted)
         os.mkfifo(release)
+        pressure_project = root / "pressure-project"
+        pressure_project.mkdir()
         witnessed = root / 'witnessed'
         gate_dir = root / 'cli-gates'
         gate_dir.mkdir()
@@ -162,6 +169,10 @@ import json, os, pathlib, subprocess, sys
 core = {core!r}
 argv = sys.argv[1:]
 gates = pathlib.Path({str(gate_dir)!r})
+if argv[2:6] == ['thread', 'list', '--cwd', {str(pressure_project)!r}]:
+    # Output traffic only: do not spend the real owner's CLI admission budget.
+    print(json.dumps(dict(protocol_version=61, ok=True, result=dict(items=[]))))
+    sys.exit(0)
 def hold(name, value):
     marker = gates / name
     if not marker.exists():
@@ -243,9 +254,25 @@ os.execv(core, [core, *argv])
                 openings_seen.put(json.load(ready))
         threading.Thread(target=read_opening, daemon=True).start()
         opening_fd = os.open(opening_release, os.O_RDWR)
-        acp = subprocess.Popen([bridge, '--shellboy', str(adapter), '--data-dir', str(data)], env=env,
-                               stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-        output = lines(acp.stdout)
+        # Use a real FIFO with separate blocking bridge and nonblocking fixture
+        # writers. The reader parks after the selected form, before its next read.
+        stdout_fifo = root / 'acp-stdout'
+        os.mkfifo(stdout_fifo)
+        reader = os.open(stdout_fifo, os.O_RDONLY | os.O_NONBLOCK)
+        filler = os.open(stdout_fifo, os.O_WRONLY | os.O_NONBLOCK)
+        gate_fds.append(filler)
+        os.set_blocking(reader, True)
+        with stdout_fifo.open('wb', buffering=0) as writer:
+            acp = subprocess.Popen([bridge, '--shellboy', str(adapter), '--data-dir', str(data)], env=env,
+                                   stdin=subprocess.PIPE, stdout=writer)
+        output_parked = threading.Event()
+        def after_frame(frame):
+            if (frame.get('method') == 'elicitation/create'
+                    and frame['params']['message'] == 'Which option should I use for case 42?'):
+                output_parked.set()
+                resume_output.wait()
+        stdout = os.fdopen(reader, 'rb')
+        output = lines(stdout, after_frame)
         def tx(method, params, id=None):
             frame = dict(jsonrpc='2.0', method=method, params=params)
             if id is not None:
@@ -253,9 +280,12 @@ os.execv(core, [core, *argv])
             acp.stdin.write((json.dumps(frame) + '\n').encode())
             acp.stdin.flush()
         def rx():
-            frame = output.get(timeout=35)
-            assert frame is not None and 'error' not in frame, frame
-            return frame
+            while True:
+                frame = output.get(timeout=35)
+                assert frame is not None, frame
+                if not str(frame.get('id', '')).startswith('backpressure-'):
+                    assert 'error' not in frame, frame
+                    return frame
         def prompt(id, text):
             tx('session/prompt', dict(sessionId=session, prompt=[dict(type='text', text=text)]), id)
         tx('initialize', dict(protocolVersion=1, clientInfo=dict(name='Zed', version='1.30.2'),
@@ -522,8 +552,30 @@ os.execv(core, [core, *argv])
 
         form, ask = open_form(42)
         cancelled_question = ask['sender']['turn_id']
+        assert output_parked.wait(10)
+        # Fill the OS transport without adding ACP frames. A complete line is
+        # included in each write, so none of the padding can split a JSON frame.
+        for padding in (b'\n' * os.fpathconf(filler, 'PC_PIPE_BUF'), b'\n'):
+            while True:
+                try:
+                    os.write(filler, padding)
+                except BlockingIOError:
+                    break
+        # Generate output while the writer is stalled without making the
+        # dispatcher wait for a response before it reads session/cancel.
+        for n in range(48):
+            tx('session/list', dict(cwd=str(pressure_project)), f'backpressure-{n}')
         tx('session/cancel', dict(sessionId=session))
         tx('session/cancel', dict(sessionId=session))
+        try:
+            result = cli('wait', '--timeout-ms', '5000', '--conditions-json',
+                         json.dumps([dict(type='turn_completed', turn_id=cancelled_question)]))
+            assert result['status'] == 'satisfied', result
+            assert cli('turn', 'get', '--turn', cancelled_question)['state'] == 'stopped'
+        finally:
+            gate_fds.remove(filler)
+            os.close(filler)
+            resume_output.set()
         dismissal(form)
         finish(42, 'cancelled')
         allow_question_finish.set()
@@ -620,8 +672,9 @@ os.execv(core, [core, *argv])
             (withdrawn, 'cancelled'), (raced, 'already_admitted')], withdrawals
         answers = [value for op, value in writes if op == 'answer']
         assert answers == [settled['message_id'], saved['message_id']], answers
-        print('ACP mock client: 1 passed (project list, bounded load, close, resume, live output, saved History, forms, queued withdrawal, admission-wins, later page, validation Cancel, dispatched Cancel)')
+        print('ACP mock client: 1 passed (project list, bounded load, close, resume, live output, saved History, forms, blocked dismissal, queued withdrawal, admission-wins, later page, validation Cancel, dispatched Cancel)')
     finally:
+        resume_output.set()
         allow_answer.set()
         allow_queue.set()
         allow_dequeued.set()
@@ -640,6 +693,8 @@ os.execv(core, [core, *argv])
         if acp is not None and acp.poll() is None:
             acp.kill()
             acp.wait(timeout=5)
+        if stdout is not None:
+            stdout.close()
         try:
             subprocess.run(base + ['shutdown'], env=env, capture_output=True, timeout=5)
             owner.wait(timeout=8)
