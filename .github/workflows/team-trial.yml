@@ -6,6 +6,10 @@ on:
       - .github/workflows/team-trial.yml
       - tests/team-trial.py
       - tests/team_relay.rs
+      - tests/team_exec.rs
+      - tests/team-exec.py
+      - tests/fixtures/team-exec/**
+      - src/bin/team/exec_*.rs
       - tests/team-oidc-trial.py
       - src/bin/shellboy-team.rs
       - src/bin/shellboy-directory.rs
@@ -107,3 +111,5 @@ jobs:
         run: rustup toolchain install 1.99.1 --profile minimal
       - name: Witness transactional directory and SCIM through public commands
         run: cargo +1.99.1 test --locked --test team_relay -- --include-ignored
+      - name: Witness the fixed exec transport with a fake runtime
+        run: cargo +1.99.1 test --locked --test team_exec

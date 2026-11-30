@@ -321,6 +321,34 @@ async fn health_and_exact_reply_across_two_disposable_owners() {
         })
     };
     let key = ask("ask_fixture_1");
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::io::Write;
+        let read_for = |recipient: &str| {
+            let config = a.config(
+                "exec-source.json",
+                json!({"recipient":recipient,"request_bytes":128,"answer_bytes":64}),
+            );
+            let mut child = a
+                .command(TEAM)
+                .args(["exec-sender", &config])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(&serde_json::to_vec(&json!({"kind":"read","ask":key})).unwrap())
+                .unwrap();
+            let result = child.wait_with_output().unwrap();
+            assert!(result.status.success(), "{result:?}");
+            serde_json::from_slice::<Value>(&result.stdout).unwrap()
+        };
+        assert_eq!(read_for("bridge-b"), json!({"text":"remote_fixture_one"}));
+        assert!(read_for("bridge-other").get("blocked").is_some());
+    }
     b.stop();
     assert!(!a.relay("bridge", &sender).status.success());
     assert_eq!(a.message(&key)["reply"]["state"], "pending");
