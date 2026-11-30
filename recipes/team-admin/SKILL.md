@@ -57,6 +57,17 @@ Ask: **“What level of separation does your IT policy require between people's 
 
 **Default:** A for a small team whose policy accepts one shared host; C when company policy requires stronger isolation. Choose B only after IT explicitly accepts the shared-admin boundary. Never substitute a shared owner or shared data directory.
 
+For container installs, choose exec only if IT accepts that all rootless
+containers share one host admin UID. Keep runtime access in the fixed admin
+host relay; never give members or their containers the runtime socket. See the
+container exec transport section of `docs/team-directory.md` for setup and
+verification. Restricted SSH remains the alternative for separate host accounts.
+
+コンテナ間の exec 転送は、rootless コンテナがホストの管理者 UID を共有する点を
+IT が許容できる場合に選びます。ランタイムは管理者の転送サービスだけが使い、
+メンバーやそのコンテナにソケットを渡しません。別々のホストアカウントを使う
+場合は制限付き SSH を選べます。
+
 ### 4. What can the administrator do?
 
 Ask: **“Should the administrator be able to become root on each person's environment, or only manage it without root?”**
@@ -147,7 +158,3 @@ Ask: **“When the member list changes, should Shellboy prepare an environment, 
 ## Before making changes
 
 Summarize the choices, defaults accepted or changed, who approved each security-sensitive item, and what is **[EXISTS]**, **[PROPOSED]**, or **[STANDARD]**. Stop for unanswered identity, network exposure, isolation, admin-power, secret, or audit questions. Start with the approved first slice from #2: two members on one host, a local SCIM-shaped input imported into the directory, individual token-link sign-in, and a visible peer relation. The transactional directory, live checks, renderer, and team discovery CLI remain **[PROPOSED]**; do not try to install or invoke them as if implemented. Rendered files are never the live authorization authority.
-
-For a standalone inbound route, keep one private `state_dir` per route. Managed
-routes omit `state_dir`; use the [transactional directory setup](../../docs/team-directory.md)
-and its dedicated submission lock directory instead.

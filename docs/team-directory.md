@@ -214,3 +214,47 @@ Studio 用には接続を許可するフロントの UID と `resolver` 用ソ�
 識別子は完全一致とし、現在有効で管理者に拒否されていないメンバーだけを許可します。
 Studio は認証と転送を担当し、新しいリクエストごとに確認します。Services のテストは
 ソケットを直接検証するもので、Studio と組み合わせた検証は別途行います。
+
+## Container exec transport / コンテナの exec 転送
+
+The admin publishes an explicit `[[bindings]]` entry for each exec direction. Set
+`from` and `to` to member slugs, `transport = "exec"`, `runtime` to the absolute
+Podman or Docker executable, and `sender` and `receiver` to inline tables with
+`container` (the full 64-character lowercase container ID), `binary`, and `config`
+(absolute paths inside that container). Use distinct container IDs. The fixture
+uses no real runtime. `render` includes the binding for review, but the relay
+reads only the committed directory revision. This is not a member runtime API.
+
+| State | Command and result |
+|---|---|
+| Binding published with matching directory sockets | The admin host service runs `shellboy-team exec-bridge RELAY_SOCKET` for the fixed direction. A dedicated `exec_relay` socket role pins `from`, `to`, and the admin service's peer UID. |
+| Exact named ask is pending | Sender helper checks the current `message get` receipt before reading or replying; discovery only enumerates candidates. |
+| Fresh ask or accepted reply | Fixed receiver helper uses the directional directory socket and the same admission path as SSH. Revoking the edge or member blocks the next fresh admission; it does not retract accepted work. |
+| Binding missing, directory unavailable, or exact recipient not confirmed | No fallback; the bridge does not authorize a read or a reply from discovery. |
+
+Keep the helpers and their configs at fixed paths on an admin-owned read-only
+mount. Mount the directional receiver socket read-only in the destination
+container and configure its expected host-side peer UID. Use the existing
+private receiver submission lock directory. Do not mount the relay socket or
+container runtime socket into member containers. The relay invokes only
+`exec -i -- CONTAINER BINARY MODE CONFIG` with framed stdin: no shell, PTY,
+or caller-supplied argv. Use Core v0.20.0 for `message get` named recipients;
+there is no compatibility fallback. Real rootless Podman and Docker were not run.
+
+管理者は方向ごとに `[[bindings]]` を公開します。`from` と `to` はメンバー名、
+`transport = "exec"`、`runtime` はランタイムの絶対パスです。`sender` と
+`receiver` に別々の完全なコンテナ ID と、コンテナ内の実行ファイルと設定の絶対
+パスを指定します。`render` は確認用です。転送は確定済みのディレクトリだけを読みます。
+
+| 状態 | コマンドと結果 |
+|---|---|
+| バインドを公開済み | 管理者サービスが `shellboy-team exec-bridge RELAY_SOCKET` を実行します。方向と接続元 UID は `exec_relay` ソケット設定で固定します。 |
+| 宛先付きの依頼が保留中 | 読み取りと返信の前に `message get` でその依頼を確認します。一覧は候補の列挙にだけ使います。 |
+| 新しい依頼または受付済みの返信 | 受信側は SSH と同じ経路でディレクトリに照会します。取り消しは次の新規受付から有効で、受付済みの作業は取り消しません。 |
+| バインドやディレクトリが利用できない、または宛先を確認できない | 代替経路はありません。一覧から読み取りや返信を許可しません。 |
+
+ヘルパーと設定は管理者所有の読み取り専用マウントに置きます。宛先のコンテナに
+は方向専用の受信ソケットだけを読み取り専用でマウントし、ホスト側で見える UID
+を設定します。転送用やランタイム用のソケットはメンバーのコンテナに渡しません。
+シェルも PTY も使いません。宛先の確認には Core v0.20.0 が必要です。実機の
+rootless Podman と Docker は未検証です。
