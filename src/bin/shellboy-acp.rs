@@ -24,9 +24,15 @@ use tokio::{
 const FRAME: usize = 1024 * 1024;
 const IPC: u64 = 61;
 type Result<T> = std::result::Result<T, String>;
+struct Outbound {
+    generation: Option<Weak<u64>>,
+    offer: Option<Weak<questions::Publication>>,
+    message: Value,
+}
+
 #[derive(Clone)]
 struct Output {
-    tx: mpsc::Sender<(Option<Weak<u64>>, Value)>,
+    tx: mpsc::Sender<Outbound>,
     generation: Option<Weak<u64>>,
 }
 
@@ -154,9 +160,21 @@ struct ActivePrompt {
     cancel: Option<oneshot::Sender<()>>,
 }
 
-async fn send(out: &Output, msg: Value) -> Result<()> {
+async fn send(out: &Output, message: Value) -> Result<()> {
+    send_frame(out, message, None).await
+}
+
+async fn send_frame(
+    out: &Output,
+    message: Value,
+    offer: Option<Weak<questions::Publication>>,
+) -> Result<()> {
     out.tx
-        .send((out.generation.clone(), msg))
+        .send(Outbound {
+            generation: out.generation.clone(),
+            offer,
+            message,
+        })
         .await
         .map_err(|_| "ACP output closed".into())
 }
@@ -490,14 +508,22 @@ async fn main() {
         eprintln!("--data-dir must be absolute");
         std::process::exit(2);
     }
-    let (tx, mut rx) = mpsc::channel::<(Option<Weak<u64>>, Value)>(32);
+    let (tx, mut rx) = mpsc::channel::<Outbound>(32);
     let write = async {
         let mut stdout = tokio::io::stdout();
-        while let Some((generation, msg)) = rx.recv().await {
+        while let Some(Outbound {
+            generation,
+            offer,
+            message,
+        }) = rx.recv().await
+        {
             if generation.is_some_and(|g| g.upgrade().is_none()) {
                 continue;
             }
-            let mut line = serde_json::to_vec(&msg).map_err(|_| "Cannot encode ACP output")?;
+            if offer.is_some_and(|offer| !offer.upgrade().is_some_and(|offer| offer.begin())) {
+                continue;
+            }
+            let mut line = serde_json::to_vec(&message).map_err(|_| "Cannot encode ACP output")?;
             line.push(b'\n');
             stdout
                 .write_all(&line)

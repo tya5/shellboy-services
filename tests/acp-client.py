@@ -27,8 +27,10 @@ class Model(http.server.BaseHTTPRequestHandler):
             command = f'printf acp-terminal-marker; cat {shlex.quote(str(gate))}'
             item = dict(type='function_call', name='shell', call_id='fixture-shell',
                         arguments=json.dumps(dict(command=command)))
-        elif latest.get('role') == 'user' and 'ACP question fixture' in marker:
-            command = f"{shlex.quote(core)} --data-dir {shlex.quote(str(data))} message ask --to human --text 'Which option should I use?'"
+        elif latest.get('role') == 'user' and ('ACP question fixture' in marker or 'ACP old question' in marker):
+            question = 'Earlier question' if 'ACP old question' in marker else (
+                'Which option should I use for case ' + latest['content'][0]['text'].rsplit(' ', 1)[-1].rstrip(']') + '?')
+            command = f"{shlex.quote(core)} --data-dir {shlex.quote(str(data))} message ask --to human --text {shlex.quote(question)}"
             item = dict(type='function_call', name='shell', call_id='fixture-question',
                         arguments=json.dumps(dict(command=command)))
         else:
@@ -56,6 +58,11 @@ class Model(http.server.BaseHTTPRequestHandler):
             assert allow_slow_interrupt.wait(25), 'client never released the interrupt fixture'
         if latest.get('role') == 'user' and 'ACP stop then close fixture' in marker:
             assert allow_stop_close.wait(25), 'client never verified Stop followed by Close'
+        if latest.get('role') == 'user' and 'ACP queue blocker' in marker:
+            assert allow_queue.wait(25), 'client never released earlier Turn'
+        if latest.get('role') == 'user' and 'ACP queued fixture' in marker:
+            queued_model_started.set()
+            assert allow_dequeued.wait(25), 'client never settled newly admitted Turn'
         emit(dict(type='response.output_item.done', output_index=0, item=item))
         emit(dict(type='response.completed', response=dict(id='fixture', output=[item], status='completed')))
 
@@ -77,6 +84,9 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127
     gate = root / 'shell-gate'
     os.mkfifo(gate)
     allow_answer = threading.Event()
+    allow_queue = threading.Event()
+    allow_dequeued = threading.Event()
+    queued_model_started = threading.Event()
     allow_question_finish = threading.Event()
     allow_detached = threading.Event()
     allow_stop_close = threading.Event()
@@ -127,13 +137,67 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127
         os.mkfifo(interrupt_release)
         os.mkfifo(admitted)
         os.mkfifo(release)
+        witnessed = root / 'witnessed'
+        gate_dir = root / 'cli-gates'
+        gate_dir.mkdir()
+        gate_fds = []
+        def arm(name):
+            ready = gate_dir / (name + '.ready')
+            release_gate = gate_dir / (name + '.release')
+            os.mkfifo(ready)
+            os.mkfifo(release_gate)
+            reader = os.open(ready, os.O_RDWR)
+            writer = os.open(release_gate, os.O_RDWR)
+            gate_fds.extend([reader, writer])
+            result = queue.Queue()
+            def read():
+                with os.fdopen(os.dup(reader), 'rb') as stream:
+                    result.put(json.loads(stream.readline()))
+            threading.Thread(target=read, daemon=True).start()
+            (gate_dir / name).touch()
+            return result, writer
+
         adapter.write_text(f"""#!{sys.executable}
 import json, os, pathlib, subprocess, sys
 core = {core!r}
 argv = sys.argv[1:]
+gates = pathlib.Path({str(gate_dir)!r})
+def hold(name, value):
+    marker = gates / name
+    if not marker.exists():
+        return
+    marker.unlink()
+    with open(gates / (name + '.ready'), 'w') as ready:
+        ready.write(json.dumps(value) + '\\n')
+    with open(gates / (name + '.release'), 'rb') as release:
+        release.read(1)
+def log(op, data):
+    with open({str(witnessed)!r}, 'a') as stream:
+        stream.write(json.dumps([op, data]) + '\\n')
+if argv[2:4] == ['status', '--limit']:
+    hold('validation', True)
+if argv[2:4] == ['message', 'cancel']:
+    result = subprocess.run([core, *argv], stdout=subprocess.PIPE)
+    log('withdraw', json.loads(result.stdout))
+    sys.stdout.buffer.write(result.stdout)
+    sys.exit(result.returncode)
+if argv[2] == '--operation-id' and argv[4:6] == ['message', 'reply']:
+    log('answer', argv[7])
+    result = subprocess.run([core, *argv], stdin=sys.stdin, stdout=subprocess.PIPE)
+    hold('reply-receipt', json.loads(result.stdout))
+    sys.stdout.buffer.write(result.stdout)
+    sys.exit(result.returncode)
+if argv[2:4] == ['message', 'list'] and (gates / 'one-per-page').exists():
+    argv += ['--limit', '1']
 if argv[2:4] == ['message', 'send']:
     text = sys.stdin.buffer.read()
+    # Select Core's public deferred-delivery mode only to reach the queued branches.
+    if text == b'ACP queued fixture':
+        argv += ['--deliver', 'complete']
     result = subprocess.run([core, *argv], input=text, stdout=subprocess.PIPE)
+    if text == b'ACP queued fixture':
+        for case in ['withdrawal', 'admission-wins']:
+            hold(case, json.loads(result.stdout))
     if text == b'ACP stop then close fixture':
         with open({str(admitted)!r}, 'wb') as ready:
             ready.write(result.stdout)
@@ -402,14 +466,14 @@ os.execv(core, [core, *argv])
 
         def open_form(prompt_id):
             allow_question_finish.clear()
-            prompt(prompt_id, 'ACP question fixture')
+            prompt(prompt_id, f'ACP question fixture {prompt_id}')
             while True:
                 frame = rx()
                 if frame.get('method') == 'elicitation/create':
                     break
                 assert frame.get('method') == 'session/update', frame
             assert frame['params']['sessionId'] == session
-            assert frame['params']['message'] == 'Which option should I use?'
+            assert frame['params']['message'] == f'Which option should I use for case {prompt_id}?'
             pending = cli('message', 'list', '--asked-by-thread', session, '--to', 'human', '--awaiting')
             [row] = [row for row in pending['items'] if row['excerpt'] == frame['params']['message']]
             return frame['id'], cli('message', 'get', '--message', row['message_id'])
@@ -463,17 +527,110 @@ os.execv(core, [core, *argv])
         dismissal(form)
         finish(42, 'cancelled')
         allow_question_finish.set()
+        def barrier(request_id):
+            tx('session/new', dict(cwd=tmp, mcpServers=[]), request_id)
+            while True:
+                frame = rx()
+                if frame.get('id') == request_id:
+                    return
+                assert frame.get('method') == 'session/update', frame
+
+        def wait_saved(kind, key, value):
+            result = cli('wait', '--timeout-ms', '5000', '--conditions-json',
+                         json.dumps([dict(type=kind, **{key: value})]))
+            assert result['status'] == 'satisfied', result
+
+        def queued_case(prompt_id, race):
+            allow_queue.clear()
+            earlier = cli('message', 'send', '--thread', session, '--text', 'ACP queue blocker')['turn_id']
+            saved, release_gate = arm(race)
+            prompt(prompt_id, 'ACP queued fixture')
+            receipt = saved.get(timeout=10)['result']
+            assert receipt.get('turn_id') is None, receipt
+            message = receipt['message_id']
+            tx('session/cancel', dict(sessionId=session))
+            barrier(prompt_id + 10)
+            if race == 'admission-wins':
+                allow_queue.set()
+                assert queued_model_started.wait(10), 'queued prompt did not reach its model'
+                exact = cli('message', 'get', '--message', message)['turn_id']
+                assert exact != earlier
+            else:
+                exact = None
+            os.write(release_gate, b'1')
+            finish(prompt_id, 'cancelled')
+            if exact is None:
+                assert cli('turn', 'get', '--turn', earlier)['state'] == 'running'
+                allow_queue.set()
+                wait_saved('turn_completed', 'turn_id', earlier)
+            else:
+                assert cli('turn', 'get', '--turn', exact)['state'] == 'stopped'
+            return exact, message
+
+        _, withdrawn = queued_case(43, 'withdrawal')
+        admission_winner, raced = queued_case(44, 'admission-wins')
+
+        # Keep a saved duty from an earlier Turn. Force one row per real Core page
+        # so the actor must continue past the earlier duty without a new event.
+        allow_question_finish.set()
+        earlier = cli('message', 'send', '--thread', session, '--text', 'ACP old question')['turn_id']
+        wait_saved('turn_completed', 'turn_id', earlier)
+        pending = cli('message', 'list', '--asked-by-thread', session, '--to', 'human', '--awaiting')
+        [earlier_ask] = [row['message_id'] for row in pending['items'] if row['excerpt'] == 'Earlier question']
+        (gate_dir / 'one-per-page').touch()
+        form, ask = open_form(45)
+        assert ask['sender']['turn_id'] != earlier and ask['message_id'] != earlier_ask
+        cli('message', 'reply', '--message', ask['message_id'], '--text', 'Correct later question.')
+        dismissal(form)
+        allow_question_finish.set()
+        finish(45, 'end_turn')
+        (gate_dir / 'one-per-page').unlink()
+
+        form, ask = open_form(46)
+        validation_turn = ask['sender']['turn_id']
+        validating, release_validation = arm('validation')
+        answer_form(form, 'Must not be sent.')
+        assert validating.get(timeout=10)
+        tx('session/cancel', dict(sessionId=session))
+        finish(46, 'cancelled')
+        os.write(release_validation, b'1')
+        assert cli('message', 'get', '--message', ask['message_id'])['reply']['state'] != 'replied'
+
+        form, ask = open_form(47)
+        dispatched_turn = ask['sender']['turn_id']
+        replies, release_reply = arm('reply-receipt')
+        answer_form(form, 'Already dispatched.')
+        assert replies.get(timeout=10)['ok']
+        tx('session/cancel', dict(sessionId=session))
+        finish(47, 'cancelled')
+        os.write(release_reply, b'1')
+        saved = cli('message', 'get', '--message', ask['message_id'])
+        assert saved['reply']['state'] == 'replied'
+        answer = cli('history', 'read', '--node', saved['reply']['node_id'], '--limit-bytes', '65536')
+        assert answer['text'] == 'Already dispatched.', answer
+        allow_question_finish.set()
         acp.stdin.close()
         assert acp.wait(timeout=10) == 0
         targets = [json.loads(line) for line in interrupts.read_text().splitlines()]
-        assert targets == [shell['turn_id'], stopped, slow, cancelled_question], targets
-        print('ACP mock client: 1 passed (project list, bounded load, close, resume, live output, saved History)')
+        assert targets == [shell['turn_id'], stopped, slow, cancelled_question, admission_winner,
+                           validation_turn, dispatched_turn], targets
+        writes = [json.loads(line) for line in witnessed.read_text().splitlines()]
+        withdrawals = [value['result']['items'][0] for op, value in writes if op == 'withdraw']
+        assert [(row['message_id'], row['outcome']) for row in withdrawals] == [
+            (withdrawn, 'cancelled'), (raced, 'already_admitted')], withdrawals
+        answers = [value for op, value in writes if op == 'answer']
+        assert answers == [settled['message_id'], saved['message_id']], answers
+        print('ACP mock client: 1 passed (project list, bounded load, close, resume, live output, saved History, forms, queued withdrawal, admission-wins, later page, validation Cancel, dispatched Cancel)')
     finally:
         allow_answer.set()
+        allow_queue.set()
+        allow_dequeued.set()
         allow_question_finish.set()
         allow_detached.set()
         allow_stop_close.set()
         allow_slow_interrupt.set()
+        for fd in locals().get("gate_fds", ()):
+            os.close(fd)
         if interrupt_fd is not None:
             os.close(interrupt_fd)
         if opening_fd is not None:

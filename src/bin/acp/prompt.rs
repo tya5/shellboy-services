@@ -1,8 +1,9 @@
-use super::{Args, Output, Result, questions, send, string};
+use super::{Args, Output, Result, questions, send, send_frame, string};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashSet},
     future::{Future, pending},
+    sync::Weak,
 };
 use tokio::{sync::oneshot, task::JoinHandle};
 
@@ -322,6 +323,49 @@ pub struct Actor {
     stopping: bool,
     interrupt: Option<JoinHandle<Result<()>>>,
     form: Option<questions::Form>,
+    answer: Answer,
+    output: Option<JoinHandle<Result<()>>>,
+}
+
+// Each handle is owned by the phase that admitted it, so a completion cannot
+// authorize a different offer. A dispatched write is never aborted.
+enum Answer {
+    Idle,
+    Validating {
+        ask: String,
+        text: String,
+        job: JoinHandle<Result<Option<String>>>,
+    },
+    Dispatched {
+        ask: String,
+        job: JoinHandle<Result<Value>>,
+    },
+}
+
+enum AnswerFact {
+    Validated(Result<Option<String>>),
+    Receipt(Result<Value>),
+}
+
+impl Answer {
+    async fn completed(&mut self) -> Result<AnswerFact> {
+        match self {
+            Self::Idle => pending().await,
+            Self::Validating { job, .. } => Ok(AnswerFact::Validated(
+                job.await.map_err(|_| "Answer validation task failed")?,
+            )),
+            Self::Dispatched { job, .. } => Ok(AnswerFact::Receipt(
+                job.await.map_err(|_| "Answer effect task failed")?,
+            )),
+        }
+    }
+
+    fn revoke(&mut self) {
+        if let Self::Validating { job, .. } = self {
+            job.abort();
+            *self = Self::Idle;
+        }
+    }
 }
 
 async fn receive_cancel(cancel: &mut Option<oneshot::Receiver<()>>) -> Result<()> {
@@ -384,6 +428,8 @@ impl Actor {
             stopping: false,
             interrupt: None,
             form: None,
+            answer: Answer::Idle,
+            output: None,
         }
     }
 
@@ -417,21 +463,104 @@ impl Actor {
                 Err("Shellboy did not confirm the Turn interrupt".into())
             }
         }));
-        if let Some(form) = self.form.take() {
-            let frame = form.cancel_frame();
-            let out = self.out.clone();
-            tokio::spawn(async move {
-                let _ = send(&out, frame).await;
-            });
-        }
+        self.retire_offer();
         Ok(())
     }
 
-    async fn dismiss(&mut self) -> Result<()> {
-        if let Some(form) = self.form.take() {
-            let frame = form.cancel_frame();
-            drop(form);
-            send(&self.out, frame).await?;
+    fn output(&mut self, frame: Value, offer: Option<Weak<questions::Publication>>) {
+        let out = self.out.clone();
+        let previous = self.output.take();
+        self.output = Some(tokio::spawn(async move {
+            if let Some(previous) = previous {
+                previous.await.map_err(|_| "ACP output effect failed")??;
+            }
+            send_frame(&out, frame, offer).await
+        }));
+    }
+
+    fn retire_offer(&mut self) {
+        self.answer.revoke();
+        if let Some(frame) = self.form.take().and_then(questions::Form::retire) {
+            self.output(frame, None);
+        }
+    }
+
+    fn notice(&mut self, ask: &str, text: &str) {
+        self.output(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":self.thread,
+            "update":{"sessionUpdate":"agent_message_chunk","messageId":ask,"content":{"type":"text","text":text}}}}), None);
+    }
+
+    fn validate(&mut self, turn: &str, text: String, ask: String) {
+        let args = self.args.clone();
+        let thread = self.thread.clone();
+        let turn = turn.to_owned();
+        let selected = ask.clone();
+        let job = tokio::spawn(async move {
+            let status = Args::receipt(args.dispatch(&["status", "--limit", "1"])?, None).await?;
+            if status["ok"] != true {
+                return Err("Shellboy could not confirm the owner for this answer".into());
+            }
+            let epoch = string(&status["result"], "operation_epoch")?;
+            let (_, nonce) = string(&status, "operation_id")?
+                .split_once(':')
+                .ok_or("Missing operation nonce")?;
+            if live(&turn_state(&args, &thread, &turn).await?)
+                && questions::eligible(&args, &thread, &turn, &selected).await?
+            {
+                Ok(Some(format!("{epoch}:acp-reply-{nonce}")))
+            } else {
+                Ok(None)
+            }
+        });
+        self.answer = Answer::Validating { ask, text, job };
+    }
+
+    fn answer_fact(&mut self, fact: AnswerFact) -> Result<()> {
+        match (std::mem::replace(&mut self.answer, Answer::Idle), fact) {
+            (Answer::Validating { ask, text, .. }, AnswerFact::Validated(validation)) => {
+                match validation {
+                    Ok(Some(operation)) => {
+                        let child = self.args.dispatch(&[
+                            "--operation-id",
+                            &operation,
+                            "message",
+                            "reply",
+                            "--message",
+                            &ask,
+                            "--text-stdin",
+                        ])?;
+                        let job =
+                            tokio::spawn(async move { Args::receipt(child, Some(&text)).await });
+                        self.answer = Answer::Dispatched { ask, job };
+                    }
+                    Ok(None) => (),
+                    Err(_) => {
+                        self.notice(&ask, "No reply was sent. Check the question in Shellboy.")
+                    }
+                }
+            }
+            (Answer::Dispatched { ask, .. }, AnswerFact::Receipt(outcome)) => {
+                let text = match outcome {
+                    Ok(value) if value["ok"] == true => "Your reply was saved.",
+                    Ok(value)
+                        if value["error"]["code"] == "invalid_state"
+                            && matches!(
+                                value["error"]["details"]["reply_state"].as_str(),
+                                Some("replied" | "ignored" | "cancelled" | "recipient_deleted")
+                            ) =>
+                    {
+                        "The question was already settled in Shellboy."
+                    }
+                    Ok(value) if value["error"]["code"].is_string() => {
+                        "Shellboy refused or could not confirm the reply. Check the question in Shellboy before trying again."
+                    }
+                    _ => {
+                        "No reply receipt was confirmed. Check the question in Shellboy before trying again."
+                    }
+                };
+                self.notice(&ask, text);
+            }
+            _ => unreachable!("answer completion came from the currently owned phase"),
         }
         Ok(())
     }
@@ -528,7 +657,10 @@ impl Actor {
             self.stop(&turn)?;
         }
         let result = self.observe(&turn, cursor, event).await;
-        self.dismiss().await?;
+        self.retire_offer();
+        if let Some(output) = self.output.take() {
+            output.await.map_err(|_| "ACP output effect failed")??;
+        }
         result
     }
 
@@ -552,14 +684,14 @@ impl Actor {
         loop {
             let state = self.read(turn_state(args, thread, turn), turn).await?;
             if !live(&state) {
-                self.dismiss().await?;
+                self.retire_offer();
                 self.cancelled = None;
             } else if let Some(ask) = self.form.as_ref().map(|form| form.ask.clone())
                 && !self
                     .read(questions::eligible(args, thread, turn, &ask), turn)
                     .await?
             {
-                self.dismiss().await?;
+                self.retire_offer();
             }
             self.read(display.live(&event, args, turn), turn).await?;
             self.read(display.cut(args, turn, &event), turn).await?;
@@ -614,42 +746,18 @@ impl Actor {
                         settled?;
                     }
                     next = &mut next_event => break next?,
+                    fact = self.answer.completed() => self.answer_fact(fact?)?,
+                    sent = interrupt_result(&mut self.output) => {
+                        self.output = None;
+                        sent?;
+                    }
                     answer = form_answer(&mut self.form) => {
-                        let ask = self.form.take().expect("answer has a form").ask.clone();
+                        let form = self.form.take().expect("answer has a form");
                         if let Some(answer) = answer.and_then(|value| questions::accepted(&value)) {
-                            let validation = async {
-                                let status = Args::receipt(args.dispatch(&["status", "--limit", "1"])?, None).await?;
-                                if status["ok"] != true {
-                                    return Err("Shellboy could not confirm the owner for this answer".into());
-                                }
-                                let epoch = string(&status["result"], "operation_epoch")?;
-                                let (_, nonce) = string(&status, "operation_id")?.split_once(':').ok_or("Missing operation nonce")?;
-                                if live(&turn_state(args, thread, turn).await?) && questions::eligible(args, thread, turn, &ask).await? {
-                                    Ok(Some(format!("{epoch}:acp-reply-{nonce}")))
-                                } else {
-                                    Ok(None)
-                                }
-                            };
-                            if let Some(operation) = self.read(validation, turn).await?
-                                && !self.stopping
-                            {
-                                let child = args.dispatch(&["--operation-id", &operation, "message", "reply", "--message", &ask, "--text-stdin"])?;
-                                let reply = tokio::spawn(async move { Args::receipt(child, Some(&answer)).await });
-                                let outcome = self.read(async { reply.await.map_err(|_| "Answer effect failed".to_owned()) }, turn).await?;
-                                let text = match outcome {
-                                    Ok(value) if value["ok"] == true => "Your reply was saved.",
-                                    Ok(value) if value["error"]["code"] == "invalid_state"
-                                        && matches!(value["error"]["details"]["reply_state"].as_str(), Some("replied" | "ignored" | "cancelled" | "recipient_deleted")) => {
-                                        "The question was already settled in Shellboy."
-                                    }
-                                    Ok(value) if value["error"]["code"].is_string() => "Shellboy refused or could not confirm the reply. Check the question in Shellboy before trying again.",
-                                    _ => "No reply receipt was confirmed. Check the question in Shellboy before trying again.",
-                                };
-                                self.read(display.chunk(&ask, text), turn).await?;
-                            }
+                            self.validate(turn, answer, form.ask.clone());
                         }
                     }
-                    candidate = discovery.step(args, thread, turn), if discovery.ready() && self.form.is_none() && !self.stopping => {
+                    candidate = discovery.step(args, thread, turn), if discovery.ready() && self.form.is_none() && matches!(self.answer, Answer::Idle) && !self.stopping => {
                         if let Some((ask, question)) = candidate? {
                             if !live(&self.read(turn_state(args, thread, turn), turn).await?) || self.stopping {
                                 continue;
@@ -657,12 +765,12 @@ impl Actor {
                             if self.can_form {
                                 offer += 1;
                                 let id = format!("shellboy-form-{}-{offer}", self.prompt_id);
-                                let forms = self.forms.clone();
-                                let form = self.read(questions::present(out, &forms, id, thread, ask, question), turn).await?;
+                                let form = questions::Form::open(&self.forms, id, ask);
+                                let (message, token) = form.presentation(thread, question);
                                 self.form = Some(form);
-                                if self.stopping { self.dismiss().await?; }
+                                self.output(message, Some(token));
                             } else {
-                                self.read(display.chunk(&ask, &format!("Question for you: {question}\n\nReply to this question in Shellboy.")), turn).await?;
+                                self.notice(&ask, &format!("Question for you: {question}\n\nReply to this question in Shellboy."));
                             }
                         }
                     }
