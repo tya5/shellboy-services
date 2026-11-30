@@ -30,14 +30,16 @@ Use an approved private workspace outside synced folders, with disposable output
 
 ## Questions to ask the person
 
+Ask only what the request leaves unresolved about scope, tool installation, disclosure, or the destination. Do not ask the person to repeat authorization they already gave.
+
 - Which exact files, workbook sheets, slides, or PDF pages are in scope? Are the files fully local and readable under this account?
-- Is the request read-only, conversion, creation, or editing a copy? What exact edits and output format, folder, and names should be approved? Never replace an original, even if asked for an edit in place.
+- Is the request read-only, conversion, creation, or editing a copy? Which edits, output format, folder, and names should be used if not specified? Never replace an original, even if asked for an edit in place.
 - What must survive: page layout, tables, comments, tracked changes, formulas, charts, notes, template masters, or accessibility metadata? Who will verify the output in the intended Office app?
 - May we install the named tools? Is document content allowed in the chosen model, Docs index, or report? If it must stay on the machine, verify the whole route, not just the converter; if unsure, keep the result out of the model and Docs and let the person inspect it locally.
 
 ## Steps
 
-1. Show the proposed read paths, commands, installs, and output paths for approval. Smoke-test with harmless synthetic files. Use absolute quoted paths, a new private scratch/output directory per run, and distinct filenames; abort if an output already exists. Do not supply passwords on a command line. In the examples, `input` is an approved absolute path, `out` is an empty private directory, `lo` is the `soffice` executable, and `profile_uri` is the `file://` URI for a new private LibreOffice profile (escape spaces with `%20`).
+1. Proceed within the authorized scope using available tools. If a missing tool needs installation, get permission before installing it unless that installation is already authorized. For an unfamiliar workflow, smoke-test with harmless synthetic files. Use absolute quoted paths, a new private scratch/output directory per run, and distinct filenames; abort if an output already exists. Do not supply passwords on a command line. In the examples, `input` is an approved absolute path, `out` is an empty private directory, `lo` is the `soffice` executable, and `profile_uri` is the `file://` URI for a new private LibreOffice profile (escape spaces with `%20`).
 2. **Read or prepare for search.** Choose one extractor per approved file:
 
    ```sh
