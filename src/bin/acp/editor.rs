@@ -5,7 +5,7 @@ use super::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
-use shellboy_cgi::editor_channel::{TEXT_LIMIT, failure, frame_fits};
+use shellboy_cgi::editor_channel::{Reply as SocketReply, TEXT_LIMIT, failure, frame_fits};
 use std::{
     collections::HashMap,
     io::ErrorKind,
@@ -266,21 +266,25 @@ impl Session {
             thread: self.thread.clone(),
         }
     }
-    pub async fn dispatch(&self, request: Value) -> Value {
-        self.dispatch_inner(request).await.unwrap_or_else(failure)
+    pub async fn dispatch(&self, request: Value) -> SocketReply {
+        self.dispatch_inner(request)
+            .await
+            .unwrap_or_else(|code| failure(code).into())
     }
 
-    async fn dispatch_inner(&self, mut request: Value) -> Result<Value, &'static str> {
+    async fn dispatch_inner(&self, mut request: Value) -> Result<SocketReply, &'static str> {
         let operation = match request["method"].as_str() {
-            Some("ping") if request["params"] == json!({}) => return Ok(json!({"ok":true})),
+            Some("ping") if request["params"] == json!({}) => return Ok(json!({"ok":true}).into()),
             #[cfg(unix)]
-            Some("mcp_servers") if request["params"] == json!({}) => return Ok(self.mcp.clone()),
+            Some("mcp_servers") if request["params"] == json!({}) => {
+                return Ok(self.mcp.clone().into());
+            }
             Some("plan") => {
                 let entries = serde_json::from_value(request["params"]["entries"].take())
                     .map_err(|_| "invalid_request")?;
                 let update = super::plan::update(self.identified_plan, entries);
                 super::publish(&self.out, json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":self.thread,"update":update}})).await?;
-                return Ok(json!({"ok":true}));
+                return Ok(json!({"ok":true}).into());
             }
             Some(method @ ("terminal" | "terminal-stop")) => {
                 if !self.caps.terminal {
@@ -299,6 +303,7 @@ impl Session {
                     self.terminals
                         .stop(self.transport(), request["params"].take())
                         .await
+                        .map(Into::into)
                 };
             }
             Some("read") => Operation::Read,
@@ -342,16 +347,16 @@ impl Session {
             if !result.is_object() && !result.is_null() {
                 return Err("invalid_editor_response");
             }
-            return Ok(json!({"ok":true}));
+            return Ok(json!({"ok":true}).into());
         }
         let content = result["content"]
             .as_str()
             .ok_or("invalid_editor_response")?;
         if content.len() > TEXT_LIMIT {
             return Ok(
-                json!({"ok":false,"error":{"code":"buffer_too_large","line_count":content.lines().count()}}),
+                json!({"ok":false,"error":{"code":"buffer_too_large","line_count":content.lines().count()}}).into(),
             );
         }
-        Ok(json!({"ok":true,"content":content}))
+        Ok(json!({"ok":true,"content":content}).into())
     }
 }

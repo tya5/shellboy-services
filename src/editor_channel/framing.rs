@@ -10,6 +10,10 @@ use tokio::{
     time::{Duration, timeout},
 };
 
+// A foreground terminal, an exact-ID Stop, a buffer operation, and an
+// independent short control request can all be in flight for one session.
+pub(super) const CONNECTION_LIMIT: usize = 4;
+
 pub(super) const FRAME_WATCHDOG: Duration = Duration::from_secs(2);
 
 pub(super) fn request_limit(value: &Value) -> usize {
@@ -107,13 +111,14 @@ pub(super) async fn exchange(
     }
 }
 
-pub(super) async fn serve_request<F, R>(
+pub(super) async fn serve_request<F, R, T>(
     stream: impl AsyncRead + AsyncWrite + Unpin,
     dispatch: &F,
 ) -> io::Result<()>
 where
     F: Fn(Value) -> R,
-    R: Future<Output = Value>,
+    R: Future<Output = T>,
+    T: Into<super::Reply>,
 {
     let (reader, mut writer) = tokio::io::split(stream);
     let mut reader = BufReader::new(reader);
@@ -135,11 +140,57 @@ where
             let (reply, limit) = match request {
                 Ok(request) => {
                     let limit = reply_limit(&request);
-                    (dispatch(request).await, limit)
+                    (dispatch(request).await.into(), limit)
                 }
-                Err(code) => (failure(code), FRAME),
+                Err(code) => (failure(code).into(), FRAME),
             };
-            timeout(FRAME_WATCHDOG, writer.write_all(&encode_frame(&reply, limit)?)).await?
+            let frame = encode_frame(&reply.value, limit)?;
+            timeout(FRAME_WATCHDOG, writer.write_all(&frame)).await??;
+            if let Some(published) = reply.published {
+                published();
+            }
+            Ok(())
         } => result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editor_channel::Reply;
+    use serde_json::json;
+    use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn partial_reply_followed_by_eof_never_publishes() {
+        let (server, mut client) = tokio::io::duplex(64);
+        let (published, receipt) = oneshot::channel();
+        let callback = std::sync::Mutex::new(Some(published));
+        let dispatch = |_| async {
+            let published = callback.lock().unwrap().take().unwrap();
+            Reply::on_published(
+                json!({"ok":true,"terminal_id":"x".repeat(128)}),
+                move || {
+                    let _ = published.send(());
+                },
+            )
+        };
+        let (served, settled) = timeout(FRAME_WATCHDOG, async {
+            tokio::join!(serve_request(server, &dispatch), async {
+                client
+                    .write_all(b"{\"method\":\"terminal\"}\n")
+                    .await
+                    .unwrap();
+                let mut partial = [0; 64];
+                client.read_exact(&mut partial).await.unwrap();
+                assert!(!partial.contains(&b'\n'));
+                drop(client);
+                receipt.await
+            })
+        })
+        .await
+        .unwrap();
+        served.unwrap();
+        assert!(settled.is_err());
     }
 }

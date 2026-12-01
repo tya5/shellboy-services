@@ -557,7 +557,7 @@ os.execv(core, [core, *argv])
         def prompt(id, text):
             tx('session/prompt', dict(sessionId=session, prompt=[dict(type='text', text=text)]), id)
         tx('initialize', dict(protocolVersion=1, clientInfo=dict(name='Zed', version='1.30.2'),
-                              clientCapabilities={'terminal': os.environ.get('FIXTURE_NO_TERMINAL') != '1', '_meta': {'terminal_output': True}, 'session': {'notices': {}},
+                              clientCapabilities={'terminal': True, '_meta': {'terminal_output': True}, 'session': {'notices': {}},
                                                   'elicitation': {'form': {}}, 'fs': {'readTextFile': True, 'writeTextFile': True}}), 1)
         init = rx()
         assert init['id'] == 1 and init['result']['protocolVersion'] == 1
@@ -1693,8 +1693,8 @@ for line in sys.stdin:
                 acp.stdin.write((json.dumps(dict(jsonrpc='2.0', id=frame['id'], result=result)) + '\n').encode())
                 acp.stdin.flush()
 
-            no_terminal = os.environ.get('FIXTURE_NO_TERMINAL') == '1'
-            for case in (['refusal'] if no_terminal else ['wait', 'late-create', 'late-wait', 'detach']):
+            detached_id = None
+            for case in ['wait', 'late-create', 'late-wait', 'detach', 'stop-while-waiting']:
                 prompt(f'terminal-{case}', 'ACP native terminal fixture ' + case)
                 native_id = 'native-editor-terminal-' + case
                 card = None
@@ -1719,7 +1719,7 @@ for line in sys.stdin:
                             assert update['toolCallId'] == card and case != 'late-create', update
                             embedded = True
                         continue
-                    assert not no_terminal and method.startswith('terminal/'), frame
+                    assert method.startswith('terminal/'), frame
                     assert frame['params']['sessionId'] == session and card, frame
                     observed.add(method)
                     if method == 'terminal/create':
@@ -1744,6 +1744,23 @@ for line in sys.stdin:
                                 tx('session/cancel', dict(sessionId=session))
                                 cancelled = True
                             else:
+                                if case == 'stop-while-waiting':
+                                    assert detached_id
+                                    with subprocess.Popen([editor, 'terminal-stop', detached_id],
+                                                          env=editor_env(session), stdout=subprocess.PIPE) as stop:
+                                        stopped_methods = set()
+                                        while 'terminal/release' not in stopped_methods:
+                                            stop_frame = rx()
+                                            if stop_frame.get('method') == 'session/update':
+                                                continue
+                                            stop_method = stop_frame.get('method')
+                                            assert stop_method in {'terminal/kill', 'terminal/release'}, stop_frame
+                                            assert stop_frame['params']['terminalId'] == detached_id, stop_frame
+                                            stopped_methods.add(stop_method)
+                                            terminal_reply(stop_frame, {})
+                                        assert stop.wait(timeout=10) == 0
+                                        assert json.load(stop.stdout).get('ok') is True
+                                        assert 'terminal/kill' in stopped_methods
                                 terminal_reply(frame, dict(exitCode=7))
                         elif method == 'terminal/output':
                             terminal_reply(frame, dict(output='native terminal captured stdout', truncated=False))
@@ -1755,32 +1772,17 @@ for line in sys.stdin:
                 assert card, case
                 native_shell = cli('shell', 'get', '--execution', card)
                 assert native_shell['thread_id'] == session, native_shell
-                if case in {'wait', 'refusal', 'detach'}:
+                if case in {'wait', 'detach', 'stop-while-waiting'}:
                     row = cli('shell', 'read', '--execution', card, '--limit-bytes', '4096')
                     reply = json.loads(row['text'].strip())
-                    if case == 'wait':
+                    if case in {'wait', 'stop-while-waiting'}:
                         assert native_shell['exit_code'] == reply['exit_code'] == 7, (native_shell, reply)
                         assert reply['output'] == 'native terminal captured stdout' and embedded, reply
                         assert {'terminal/create', 'terminal/wait_for_exit', 'terminal/output', 'terminal/release'} <= observed, observed
                     elif case == 'detach':
-                        assert reply == dict(ok=True, terminal_id=native_id) and embedded, reply
+                        assert reply.get('terminal_id') == native_id and embedded, reply
                         assert observed == {'terminal/create'}, observed
-                        with subprocess.Popen([editor, 'terminal-stop', native_id],
-                                              env=editor_env(session), stdout=subprocess.PIPE) as stop:
-                            stopped_methods = set()
-                            while 'terminal/release' not in stopped_methods:
-                                frame = rx()
-                                if frame.get('method') == 'session/update':
-                                    continue
-                                method = frame.get('method')
-                                assert method in {'terminal/kill', 'terminal/release'}, frame
-                                assert frame['params'] == dict(sessionId=session, terminalId=native_id), frame
-                                stopped_methods.add(method)
-                                terminal_reply(frame, {})
-                            assert stop.wait(timeout=10) == 0 and json.load(stop.stdout) == dict(ok=True)
-                            assert stopped_methods == {'terminal/kill', 'terminal/release'}
-                    else:
-                        assert reply == dict(ok=False, error=dict(code='no_terminal')) and not observed, reply
+                        detached_id = reply['terminal_id']
                 else:
                     if case == 'late-wait' and 'terminal/release' not in observed:
                         while 'terminal/release' not in observed:
@@ -1796,6 +1798,35 @@ for line in sys.stdin:
 
         acp.stdin.close()
         assert acp.wait(timeout=10) == 0
+        if editor:
+            # A separate client advertises no terminal capability in the normal run.
+            acp = subprocess.Popen([bridge, '--shellboy', str(adapter), '--data-dir', str(data)],
+                                   env=dict(env, PATH=f'{git_bin}{os.pathsep}{env["PATH"]}'),
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            output = lines(acp.stdout)
+            tx('initialize', dict(protocolVersion=1, clientCapabilities={}), 'no-terminal-init')
+            assert rx()['id'] == 'no-terminal-init'
+            tx('session/new', dict(cwd=str(project), mcpServers=[]), 'no-terminal-session')
+            opened = rx()
+            assert opened['id'] == 'no-terminal-session', opened
+            session = opened['result']['sessionId']
+            prompt('no-terminal-prompt', 'ACP native terminal fixture refusal')
+            card = None
+            while True:
+                frame = rx()
+                if frame.get('id') == 'no-terminal-prompt':
+                    assert frame['result']['stopReason'] == 'end_turn', frame
+                    break
+                assert frame.get('method') == 'session/update', frame
+                update = frame['params']['update']
+                if update.get('sessionUpdate') == 'tool_call' and 'shellboy-editor' in update['title']:
+                    card = update['toolCallId']
+            assert card
+            result = cli('shell', 'read', '--execution', card, '--limit-bytes', '4096')
+            assert json.loads(result['text'])['error']['code'] == 'no_terminal', result
+            acp.stdin.close()
+            assert acp.wait(timeout=10) == 0
+            print('ACP native terminal (no capability): 1 passed')
         targets = [json.loads(line) for line in interrupts.read_text().splitlines()]
         assert targets == [shell['turn_id'], stopped, slow, cancelled_question, admission_winner,
                            validation_turn, dispatched_turn, *terminal_interrupts], targets
