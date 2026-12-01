@@ -224,6 +224,14 @@ The two-second watchdog bounds request intake and frame writes, and bounds
 reply reads once the first byte arrives. It does not limit dispatch or the
 wait for a reply to begin.
 
+A session accepts up to four simultaneous one-request connections, so an
+exact-ID terminal Stop can reach the bridge during an unrelated foreground
+wait. The cap leaves room for one unresolved buffer operation and one short
+control request alongside them. At capacity the new connection closes
+without dispatch or a reply (`no_editor` before the full send, or the
+operation's existing uncertain-reply result after send). Close joins socket
+work before draining the session's terminals.
+
 Thread のシェルで `shellboy-editor ping` を実行します。ローカルの ACP セッションが
 その Thread のチャネルを所有していれば `{"ok":true}` を返します。利用できない場合は
 `error.code: "no_editor"` と非ゼロの終了コードを返すため、通常のファイル操作を
@@ -256,6 +264,12 @@ Windows では現在のユーザー SID と Thread UUID ごとにローカル名
 処理中の要求を中止します。要求の読み取りとフレームの書き込みには 2 秒の上限が
 あります。応答の読み取りは先頭のバイトを受け取ってから 2 秒が上限です。要求の処理や
 応答が始まるまでの待ち時間には、この上限は適用されません。
+
+1 セッションあたり、要求 1 件の接続を同時に 4 本まで受け付けます。別のターミナルの
+終了を待っている最中でも、ID を指定して停止できます。残りの 2 本はバッファー操作
+1 件と短い制御要求 1 件のためです。上限に達すると新しい接続は処理も応答もせずに
+閉じます。送信完了前は `no_editor`、送信完了後は操作ごとの既存の応答不明結果を
+返します。セッションを閉じると、接続の処理を終了してからターミナルを片付けます。
 
 ### Publish plans from a Thread / Thread から計画を表示する
 

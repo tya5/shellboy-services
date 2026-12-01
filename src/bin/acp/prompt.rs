@@ -369,6 +369,8 @@ impl Display<'_> {
         code: &Value,
         cancelled: bool,
     ) -> Result<()> {
+        #[cfg(any(unix, windows))]
+        self.cards.finished(id);
         let mut patch = json!({"sessionUpdate":"tool_call_update","toolCallId":id,"status":status});
         if self.terminal {
             patch["_meta"] = json!({"terminal_exit":{"terminal_id":id,"exit_code":code}});

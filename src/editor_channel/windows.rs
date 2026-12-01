@@ -14,7 +14,8 @@ use std::{
 };
 use tokio::{
     net::windows::named_pipe::{NamedPipeClient, NamedPipeServer, ServerOptions},
-    task::JoinHandle,
+    sync::oneshot,
+    task::{JoinHandle, JoinSet},
 };
 use windows_sys::Win32::{
     Foundation::{GENERIC_READ, GENERIC_WRITE, LocalFree},
@@ -161,7 +162,7 @@ fn listen(name: &str, sid: &str, first: bool) -> io::Result<NamedPipeServer> {
         ServerOptions::new()
             .first_pipe_instance(first)
             .reject_remote_clients(true)
-            .max_instances(2)
+            .max_instances(super::framing::CONNECTION_LIMIT + 2)
             .create_with_security_attributes_raw(
                 name,
                 (&mut attributes as *mut SECURITY_ATTRIBUTES).cast(),
@@ -192,38 +193,58 @@ pub(super) async fn request(value: Value) -> Result<Value, &'static str> {
     exchange(pipe, &frame, reply_limit(&value)).await
 }
 
-pub struct SessionSocket(JoinHandle<()>);
+pub struct SessionSocket {
+    accept: JoinHandle<()>,
+    close: Option<oneshot::Sender<()>>,
+}
 
 impl SessionSocket {
     pub async fn close(mut self) {
-        self.0.abort();
-        let _ = (&mut self.0).await;
+        self.close.take();
+        let _ = (&mut self.accept).await;
     }
 
-    pub fn bind<F, R>(thread: &str, dispatch: F) -> io::Result<Self>
+    pub fn bind<F, R, T>(thread: &str, dispatch: F) -> io::Result<Self>
     where
         F: Fn(Value) -> R + Send + Sync + 'static,
-        R: Future<Output = Value> + Send,
+        R: Future<Output = T> + Send,
+        T: Into<super::Reply>,
     {
         let sid = User::current()?.sid_string()?;
         let name = name(&sid, thread)?;
         let mut listener = listen(&name, &sid, true)?;
-        Ok(Self(tokio::spawn(async move {
-            while listener.connect().await.is_ok() {
-                let Ok(next) = listen(&name, &sid, false) else {
-                    break;
-                };
-                // Keep a listener published while the connected instance serves its one request.
-                let pipe = std::mem::replace(&mut listener, next);
-                let _ = serve_request(pipe, &dispatch).await;
+        let dispatch = std::sync::Arc::new(dispatch);
+        let (close, mut closed) = oneshot::channel::<()>();
+        let accept = tokio::spawn(async move {
+            let mut connections = JoinSet::new();
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut closed => break,
+                    _ = connections.join_next(), if !connections.is_empty() => {},
+                    connected = listener.connect() => {
+                        if connected.is_err() { break }
+                        let Ok(next) = listen(&name, &sid, false) else { break };
+                        let pipe = std::mem::replace(&mut listener, next);
+                        if connections.len() < super::framing::CONNECTION_LIMIT {
+                            let dispatch = dispatch.clone();
+                            connections.spawn(async move { let _ = serve_request(pipe, &*dispatch).await; });
+                        }
+                    }
+                }
             }
-        })))
+            connections.shutdown().await;
+        });
+        Ok(Self {
+            accept,
+            close: Some(close),
+        })
     }
 }
 
 impl Drop for SessionSocket {
     fn drop(&mut self) {
-        self.0.abort();
+        self.accept.abort();
     }
 }
 

@@ -12,6 +12,33 @@ mod unix;
 #[cfg(unix)]
 pub use unix::SessionSocket;
 
+/// Dispatch output whose ownership may depend on publishing the whole frame.
+#[cfg(any(unix, windows))]
+pub struct Reply {
+    value: Value,
+    published: Option<Box<dyn FnOnce() + Send>>,
+}
+
+#[cfg(any(unix, windows))]
+impl From<Value> for Reply {
+    fn from(value: Value) -> Self {
+        Self {
+            value,
+            published: None,
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
+impl Reply {
+    pub fn on_published(value: Value, published: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            value,
+            published: Some(Box::new(published)),
+        }
+    }
+}
+
 pub const FRAME: usize = 4096;
 pub const TERMINAL_OUTPUT_LIMIT: usize = 32 * 1024;
 pub const TEXT_LIMIT: usize = 1024 * 1024;

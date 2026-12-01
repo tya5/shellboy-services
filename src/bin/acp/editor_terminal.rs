@@ -2,29 +2,29 @@
 use super::{
     Args, Output,
     editor::{Calls, Operation},
-    publish,
+    publish_card,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
 };
 use tokio::{
-    sync::{oneshot, watch},
+    sync::{Semaphore, oneshot, watch},
     task::JoinSet,
 };
 
+use shellboy_cgi::editor_channel::Reply;
 use shellboy_cgi::editor_channel::TERMINAL_OUTPUT_LIMIT as OUTPUT_BYTES;
-const DETACHED_LIMIT: usize = 16;
 
 #[derive(Clone)]
 pub(super) struct Cards(watch::Sender<Option<PromptCards>>);
 
 struct PromptCards {
     turn: String,
-    published: HashSet<String>,
+    published: HashMap<String, Arc<()>>,
 }
 
 impl Default for Cards {
@@ -44,7 +44,7 @@ impl Cards {
     pub(super) fn begin(&self, turn: &str) -> ActiveCards {
         self.0.send_replace(Some(PromptCards {
             turn: turn.into(),
-            published: HashSet::new(),
+            published: HashMap::new(),
         }));
         ActiveCards(self.clone())
     }
@@ -53,7 +53,15 @@ impl Cards {
         self.0.send_if_modified(|active| {
             active
                 .as_mut()
-                .is_some_and(|active| active.published.insert(id.into()))
+                .is_some_and(|active| active.published.insert(id.into(), Arc::new(())).is_none())
+        });
+    }
+
+    pub(super) fn finished(&self, id: &str) {
+        self.0.send_if_modified(|active| {
+            active
+                .as_mut()
+                .is_some_and(|active| active.published.remove(id).is_some())
         });
     }
 
@@ -88,19 +96,24 @@ impl Cards {
                     .as_ref()
                     .filter(|active| active.turn == turn)
                     .ok_or("no_active_prompt")?;
-                if active.published.contains(id) {
+                if active.published.contains_key(id) {
                     break;
                 }
             }
             state.changed().await.map_err(|_| "no_active_prompt")?;
         }
-        Ok(Admission { state, turn })
+        Ok(Admission {
+            state,
+            turn,
+            execution: id.into(),
+        })
     }
 }
 
 struct Admission {
     state: watch::Receiver<Option<PromptCards>>,
     turn: String,
+    execution: String,
 }
 
 impl Admission {
@@ -109,6 +122,16 @@ impl Admission {
             .borrow()
             .as_ref()
             .is_some_and(|active| active.turn == self.turn)
+    }
+
+    fn card(&self) -> Result<Weak<()>, &'static str> {
+        self.state
+            .borrow()
+            .as_ref()
+            .filter(|active| active.turn == self.turn)
+            .and_then(|active| active.published.get(&self.execution))
+            .map(Arc::downgrade)
+            .ok_or("no_active_prompt")
     }
 
     async fn retired(&mut self) {
@@ -125,11 +148,19 @@ struct Start {
     detach: bool,
 }
 
+enum Detach {
+    Publishing(watch::Receiver<()>),
+    Published,
+}
+
+type Detached = Arc<Mutex<HashMap<String, Detach>>>;
+
 pub(super) struct Terminals {
     pub(super) cards: Cards,
     closed: watch::Sender<bool>,
     jobs: Mutex<JoinSet<()>>,
-    detached: Arc<Mutex<HashSet<String>>>,
+    starting: Arc<Semaphore>,
+    detached: Detached,
 }
 
 impl Default for Terminals {
@@ -138,6 +169,7 @@ impl Default for Terminals {
             cards: Cards::default(),
             closed: watch::channel(false).0,
             jobs: Mutex::new(JoinSet::new()),
+            starting: Arc::new(Semaphore::new(1)),
             detached: Arc::default(),
         }
     }
@@ -181,7 +213,7 @@ impl Terminals {
         let mut jobs = std::mem::take(&mut *self.jobs.lock().unwrap());
         while jobs.join_next().await.is_some() {}
         let ids = std::mem::take(&mut *self.detached.lock().unwrap());
-        for id in ids {
+        for id in ids.into_keys() {
             client.release(&id, true).await;
         }
     }
@@ -192,7 +224,7 @@ impl Terminals {
         args: &Args,
         cwd: &std::path::Path,
         params: Value,
-    ) -> Result<Value, &'static str> {
+    ) -> Result<Reply, &'static str> {
         let start: Start = serde_json::from_value(params).map_err(|_| "invalid_request")?;
         if start.command.is_empty()
             || start.command.contains('\0')
@@ -215,14 +247,15 @@ impl Terminals {
             if *closing.borrow() {
                 return Err("no_editor");
             }
-            if !jobs.is_empty()
-                || (start.detach && self.detached.lock().unwrap().len() >= DETACHED_LIMIT)
-            {
-                return Err("editor_busy");
-            }
+            let permit = self
+                .starting
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| "editor_busy")?;
             let detached = self.detached.clone();
             let cwd = cwd.to_owned();
             jobs.spawn(async move {
+                let _permit = permit;
                 run(client, cwd, start, admission, closing, reply, detached).await
             });
         }
@@ -242,29 +275,39 @@ impl Terminals {
         let Stop { id } = serde_json::from_value(params).map_err(|_| "invalid_request")?;
         // Stop is session-owned once accepted, even if its caller goes away.
         let (reply, wait) = oneshot::channel();
-        {
-            let mut jobs = self.jobs.lock().unwrap();
-            while jobs.try_join_next().is_some() {}
-            if *self.closed.borrow() {
-                return Err("no_editor");
-            }
-            if !jobs.is_empty() {
-                return Err("editor_busy");
-            }
-            if !self.detached.lock().unwrap().contains(&id) {
-                return Err("no_terminal");
-            }
-            let detached = self.detached.clone();
-            jobs.spawn(async move {
-                let result = async {
-                    client.rpc(Operation::TerminalKill, &id).await?;
-                    client.rpc(Operation::TerminalRelease, &id).await?;
-                    detached.lock().unwrap().remove(&id);
-                    Ok(json!({"ok":true}))
+        loop {
+            let mut publishing = {
+                let mut jobs = self.jobs.lock().unwrap();
+                while jobs.try_join_next().is_some() {}
+                if *self.closed.borrow() {
+                    return Err("no_editor");
                 }
-                .await;
-                let _ = reply.send(result);
-            });
+                let mut detached = self.detached.lock().unwrap();
+                match detached.get(&id) {
+                    Some(Detach::Publishing(receipt)) => receipt.clone(),
+                    Some(Detach::Published) => {
+                        detached.remove(&id);
+                        let detached = self.detached.clone();
+                        jobs.spawn(async move {
+                            let result = async {
+                                client.rpc(Operation::TerminalKill, &id).await?;
+                                client.rpc(Operation::TerminalRelease, &id).await?;
+                                Ok(json!({"ok":true}))
+                            }
+                            .await;
+                            if result.is_err() {
+                                detached.lock().unwrap().insert(id, Detach::Published);
+                            }
+                            let _ = reply.send(result);
+                        });
+                        break;
+                    }
+                    None => return Err("no_terminal"),
+                }
+            };
+            // The peer can read the final byte before this process runs the
+            // write-completion callback. Wait only for that exact ID's verdict.
+            publishing.changed().await.map_err(|_| "no_terminal")?;
         }
         wait.await.map_err(|_| "no_editor")?
     }
@@ -276,8 +319,8 @@ async fn run(
     start: Start,
     mut admission: Admission,
     mut closing: watch::Receiver<bool>,
-    mut reply: oneshot::Sender<Result<Value, &'static str>>,
-    detached: Arc<Mutex<HashSet<String>>>,
+    mut reply: oneshot::Sender<Result<Reply, &'static str>>,
+    detached: Detached,
 ) {
     if !admission.active() {
         let _ = reply.send(Err("no_active_prompt"));
@@ -299,13 +342,14 @@ async fn run(
             return;
         }
     };
+    let card = admission.card();
     let result = tokio::select! {
         biased;
         _ = reply.closed() => None,
         _ = closing.wait_for(|closed| *closed) => None,
         _ = admission.retired() => None,
         result = async {
-            publish(&client.out, json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":client.thread,"update":{
+            publish_card(&client.out, card?, json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":client.thread,"update":{
                 "sessionUpdate":"tool_call_update","toolCallId":start.execution_id,"content":[{"type":"terminal","terminalId":id}]
             }}})).await?;
             if start.detach { return Ok(json!({"ok":true,"terminal_id":id})); }
@@ -319,14 +363,29 @@ async fn run(
             Ok(json!({"ok":true,"output":output,"truncated":truncated,"exit_code":exit_code,"signal":signal}))
         } => Some(result),
     };
-    if start.detach && matches!(result, Some(Ok(_))) {
-        detached.lock().unwrap().insert(id.clone());
-        if reply.send(result.unwrap()).is_err() {
-            detached.lock().unwrap().remove(&id);
-            client.release(&id, true).await;
+    match result {
+        Some(Ok(value)) if start.detach => {
+            let (publish, published) = watch::channel(());
+            detached
+                .lock()
+                .unwrap()
+                .insert(id.clone(), Detach::Publishing(published));
+            let detached_id = id.clone();
+            let state = detached.clone();
+            let (settle, settled) = oneshot::channel();
+            let response = Reply::on_published(value, move || {
+                state.lock().unwrap().insert(detached_id, Detach::Published);
+                publish.send_replace(());
+                let _ = settle.send(());
+            });
+            if reply.send(Ok(response)).is_err() || settled.await.is_err() {
+                detached.lock().unwrap().remove(&id);
+                client.release(&id, true).await;
+            }
         }
-    } else {
-        client.release(&id, !matches!(result, Some(Ok(_)))).await;
-        let _ = reply.send(result.unwrap_or(Err("no_active_prompt")));
+        result => {
+            client.release(&id, !matches!(result, Some(Ok(_)))).await;
+            let _ = reply.send(result.unwrap_or(Err("no_active_prompt")).map(Into::into));
+        }
     }
 }

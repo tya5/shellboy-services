@@ -13,7 +13,8 @@ use std::{
 };
 use tokio::{
     net::{UnixListener, UnixStream},
-    task::JoinHandle,
+    sync::oneshot,
+    task::{JoinHandle, JoinSet},
 };
 
 fn effective_uid() -> u32 {
@@ -75,27 +76,31 @@ pub(super) async fn request(value: Value) -> Result<Value, &'static str> {
 pub struct SessionSocket {
     path: PathBuf,
     accept: JoinHandle<()>,
+    close: Option<oneshot::Sender<()>>,
     _claim: File,
 }
 
 impl SessionSocket {
-    pub async fn close(self) {
-        drop(self);
+    pub async fn close(mut self) {
+        self.close.take();
+        let _ = (&mut self.accept).await;
     }
 
-    pub fn bind<F, R>(thread: &str, dispatch: F) -> io::Result<Self>
+    pub fn bind<F, R, T>(thread: &str, dispatch: F) -> io::Result<Self>
     where
         F: Fn(Value) -> R + Send + Sync + 'static,
-        R: Future<Output = Value> + Send,
+        R: Future<Output = T> + Send,
+        T: Into<super::Reply>,
     {
         let (dir, _) = directory(true)?;
         Self::bind_in(&dir, thread, dispatch)
     }
 
-    fn bind_in<F, R>(dir: &Path, thread: &str, dispatch: F) -> io::Result<Self>
+    fn bind_in<F, R, T>(dir: &Path, thread: &str, dispatch: F) -> io::Result<Self>
     where
         F: Fn(Value) -> R + Send + Sync + 'static,
-        R: Future<Output = Value> + Send,
+        R: Future<Output = T> + Send,
+        T: Into<super::Reply>,
     {
         let path = socket_path(dir, thread)?;
         let claim = OpenOptions::new()
@@ -124,16 +129,30 @@ impl SessionSocket {
             Err(err) => return Err(err),
         }
         let listener = UnixListener::bind(&path)?;
+        let dispatch = std::sync::Arc::new(dispatch);
+        let (close, mut closed) = oneshot::channel::<()>();
         let accept = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                if same_uid(&stream) {
-                    let _ = serve_request(stream, &dispatch).await;
+            let mut connections = JoinSet::new();
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut closed => break,
+                    _ = connections.join_next(), if !connections.is_empty() => {},
+                    connected = listener.accept() => {
+                        let Ok((stream, _)) = connected else { break };
+                        if connections.len() < super::framing::CONNECTION_LIMIT && same_uid(&stream) {
+                            let dispatch = dispatch.clone();
+                            connections.spawn(async move { let _ = serve_request(stream, &*dispatch).await; });
+                        }
+                    }
                 }
             }
+            connections.shutdown().await;
         });
         Ok(Self {
             path,
             accept,
+            close: Some(close),
             _claim: claim,
         })
     }
@@ -163,10 +182,15 @@ mod tests {
         SessionSocket::bind_in(dir, thread, |_| async { json!({"ok":true}) })
     }
 
+    fn unexpected_dispatch(message: &str) -> Value {
+        panic!("{message}")
+    }
+
     #[tokio::test]
     async fn write_text_allowance_cannot_pay_for_control_padding() {
         let (server, client) = UnixStream::pair().unwrap();
-        let dispatch = |_| async { panic!("oversized control envelope was dispatched") };
+        let dispatch =
+            |_| async { unexpected_dispatch("oversized control envelope was dispatched") };
         let mut raw = br#"{"method":"write","params":{"path":"file","content":"x"}}"#.to_vec();
         raw.extend(std::iter::repeat_n(b' ', FRAME));
         raw.push(b'\n');
@@ -208,6 +232,46 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(reply, failure("mcp_offers_too_large"));
+    }
+
+    #[tokio::test]
+    async fn capacity_refuses_dispatch_and_close_joins_handlers() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let path = socket_path(dir.path(), FIRST).unwrap();
+        let (started, mut dispatched) = tokio::sync::mpsc::unbounded_channel();
+        let session = SessionSocket::bind_in(dir.path(), FIRST, move |_| {
+            let started = started.clone();
+            async move {
+                started.send(()).unwrap();
+                std::future::pending::<Value>().await
+            }
+        })
+        .unwrap();
+        timeout(FRAME_WATCHDOG, async {
+            let mut clients = Vec::new();
+            for _ in 0..super::super::framing::CONNECTION_LIMIT {
+                let mut stream = UnixStream::connect(&path).await.unwrap();
+                stream.write_all(b"{\"method\":\"ping\"}\n").await.unwrap();
+                dispatched.recv().await.unwrap();
+                clients.push(stream);
+            }
+            let extra = UnixStream::connect(&path).await.unwrap();
+            assert!(
+                exchange(extra, b"{\"method\":\"ping\"}\n", FRAME)
+                    .await
+                    .is_err()
+            );
+            session.close().await;
+            assert!(
+                dispatched.recv().await.is_none(),
+                "an excess connection was dispatched"
+            );
+            for mut client in clients {
+                assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -296,7 +360,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn incomplete_request_expires_without_dispatch() {
         let (server, mut client) = UnixStream::pair().unwrap();
-        let dispatch = |_| async { panic!("incomplete request was dispatched") };
+        let dispatch = |_| async { unexpected_dispatch("incomplete request was dispatched") };
         client.write_all(b"{").await.unwrap();
         let result = timeout(FRAME_WATCHDOG * 4, serve_request(server, &dispatch))
             .await
