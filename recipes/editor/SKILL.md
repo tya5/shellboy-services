@@ -3,19 +3,18 @@ name: editor-channel
 description: Use an attached editor for plans and unsaved text in the current Shellboy Thread.
 metadata:
   category: editor
-  platforms: macos,linux
+  platforms: macos,linux,windows
 ---
 
 # Use the attached editor
 
 ## Purpose
 
-Use the editor channel attached to this Shellboy Thread to publish a plan and read or write its open text buffers. It is optional and Thread-local. It reads unsaved text on request and can request editor-mediated writes; the editor controls confirmation. Commands route to the editor channel for the current Thread; routing by Thread ID is not cross-Thread access control. The channel trusts same-UID processes.
+Use the editor channel attached to this Shellboy Thread to publish a plan and read or write its open text buffers. It is optional and Thread-local. It reads unsaved text on request and can request editor-mediated writes; the editor controls confirmation. Commands route to the editor channel for the current Thread; routing by Thread ID is not cross-Thread access control. The channel trusts processes of the same OS user (UID on Unix, SID on Windows).
 
 ## Not built
 
 - No automatic prompt injection: install this recipe explicitly if you want the model to follow it.
-- No Windows editor channel; Windows commands refuse with `no_editor`.
 - No disk fallback, write bypass, automatic retry, or guarantee that a published plan was displayed.
 
 ## Prerequisites

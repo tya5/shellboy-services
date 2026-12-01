@@ -42,6 +42,22 @@ jobs:
           )
           cargo +"$RUST_TOOLCHAIN" build --locked --bin shellboy-acp --bin shellboy-mcp
           python3 -B tests/acp-client.py "$core_dir/${archive%.tar.gz}/shellboy" target/debug/shellboy-acp - target/debug/shellboy-mcp
+      - name: Run Windows scripted editor channel against released Core v0.20.0
+        if: runner.os == 'Windows'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          core_dir=$(mktemp -d)
+          trap 'rm -rf "$core_dir"' EXIT
+          archive=shellboy-v0.20.0-x86_64-pc-windows-msvc.zip
+          gh release download v0.20.0 -R tya5/shellboy -p "$archive" -p SHA256SUMS -D "$core_dir"
+          (
+            cd "$core_dir"
+            awk -v name="$archive" '$2 == name {print; n++} END {if (n != 1) exit 1}' SHA256SUMS | sha256sum --strict -c -
+            unzip -q "$archive"
+          )
+          cargo +"$RUST_TOOLCHAIN" build --locked --bin shellboy-acp --bin shellboy-editor
+          python -B tests/acp-editor-windows.py "$core_dir/${archive%.zip}/shellboy.exe" target/debug/shellboy-acp.exe target/debug/shellboy-editor.exe
       - name: Check POSIX recipes
         if: runner.os != 'Windows' # Requires POSIX shell and executable permissions.
         run: |

@@ -89,14 +89,14 @@ enum Transport {
 
 enum Source {
     User(Vec<String>),
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     Editor(std::collections::BTreeMap<String, String>),
 }
 
 #[derive(Clone, Copy)]
 enum Diagnostics {
     Detailed,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     Quiet,
 }
 
@@ -118,7 +118,7 @@ impl Source {
     fn allow_list(&self) -> &[String] {
         match self {
             Self::User(keys) => keys,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::Editor(_) => &[],
         }
     }
@@ -139,7 +139,7 @@ impl Source {
                 child.stderr(Stdio::inherit());
                 Ok(Diagnostics::Detailed)
             }
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::Editor(env) => {
                 child.envs(env).stderr(Stdio::null());
                 Ok(Diagnostics::Quiet)
@@ -224,7 +224,7 @@ impl Config {
         Ok(Self { servers })
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     async fn add_session(&mut self) -> io::Result<()> {
         use shellboy_cgi::{editor_channel, session_mcp};
         let mut reply =
@@ -395,7 +395,7 @@ async fn run(cli: Cli) -> io::Result<()> {
             servers: Vec::new(),
         },
     };
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let config = {
         let mut config = config;
         if std::env::var_os("SHELLBOY_THREAD_ID").is_some() {

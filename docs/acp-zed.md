@@ -148,7 +148,7 @@ Turn に対して受領済みのキャンセルは終了後も実行され、新
 Run `shellboy-editor ping` from a Thread's shell. While a local ACP session
 owns that Thread's editor channel, it returns `{"ok":true}`. If no channel
 is available, the command exits nonzero with `error.code: "no_editor"`; use
-ordinary files instead. Windows returns the same refusal.
+ordinary files instead.
 
 For a model-facing quick start on when to use `ping`, `plan`, `read`, and
 `write`, see the [editor channel recipe](../recipes/editor/SKILL.md). It is
@@ -159,16 +159,18 @@ with several steps; use `read` when unsaved editor text matters; use `write`
 only when the person is working in that editor and wants the change there.
 Honor confirmation if the editor asks.
 Without an editor (`no_editor`), use ordinary file tools for saved text. Each
-text payload is limited to 1 MiB of UTF-8. Windows refuses editor-channel
-commands; editor-mediated writes are subject to editor confirmation.
+text payload is limited to 1 MiB of UTF-8. Editor-mediated writes are subject
+to editor confirmation.
 
-The bridge owns a Unix socket under `/tmp/shellboy-editor-UID` until the ACP
+On Windows the bridge claims a local named pipe for the current user SID and
+Thread UUID. Its access list grants access only to that user. On Unix the
+bridge owns a socket under `/tmp/shellboy-editor-UID` until the ACP
 session closes. The directory must be owned by the effective UID with mode
 `0700`. The CLI routes by Core's `SHELLBOY_THREAD_ID`; that value identifies a
-route, not a trusted caller. The channel trusts same-UID processes. If another
-ACP session already owns the channel, a second session opens without taking
-it over and receives one notice. Each Thread has its own claim lock. Close
-removes the socket and releases the lock; the empty lock file is reused.
+route, not a trusted caller. If another ACP session already owns the channel, a
+second session opens without taking it over and receives one notice. On Unix,
+Close removes the socket and releases the claim lock; the empty lock file is
+reused. On Windows, Close releases the pipe handles.
 
 Each exchange uses one newline-terminated JSON request and one newline-terminated
 JSON reply. Each control frame is at most 4,096 bytes including its newline.
@@ -181,7 +183,7 @@ wait for a reply to begin.
 Thread のシェルで `shellboy-editor ping` を実行します。ローカルの ACP セッションが
 その Thread のチャネルを所有していれば `{"ok":true}` を返します。利用できない場合は
 `error.code: "no_editor"` と非ゼロの終了コードを返すため、通常のファイル操作を
-使ってください。Windows も同じ結果を返します。
+使ってください。
 
 `ping`、`plan`、`read`、`write` をいつ使うかは、モデル向けの
 [エディターチャネルレシピ](../recipes/editor/SKILL.md)を参照してください。
@@ -193,16 +195,16 @@ Thread のシェルで `shellboy-editor ping` を実行します。ローカル�
 エディターで作業しており、その変更を希望している場合に限ります。
 エディターが確認を求めた場合は従ってください。
 `no_editor` の場合は保存済みテキストに通常のファイル操作を使います。テキストの上限は
-UTF-8 で 1 MiB です。Windows のエディターチャネル操作は拒否され、書き込みには
+UTF-8 で 1 MiB です。書き込みには
 エディター側の確認が適用されます。
 
-Unix ソケットは `/tmp/shellboy-editor-UID` にあり、ACP セッションを閉じるまでブリッジが
+Windows では現在のユーザー SID と Thread UUID ごとにローカル名前付きパイプを確保し、
+アクセスをそのユーザーだけに許可します。Unix ソケットは `/tmp/shellboy-editor-UID` にあり、ACP セッションを閉じるまでブリッジが
 所有します。ディレクトリは実効 UID の所有で、モードは `0700` が必要です。Core が渡す
 `SHELLBOY_THREAD_ID` は接続先を選ぶ値で、呼び出し元を認証するものではありません。
-同じ UID のプロセスを信頼します。すでにチャネルがある場合、2 つ目のセッションは
-チャネルを引き継がずに開き、そのことを一度だけ通知します。ロックは Thread ごとに
-独立しています。セッションを閉じるとソケットを削除してロックを解放し、空のロック
-ファイルは次回再利用します。
+すでにチャネルがある場合、2 つ目のセッションはチャネルを引き継がずに開き、そのことを
+一度だけ通知します。Unix ではセッションを閉じるとソケットを削除してロックを解放し、
+空のロックファイルは次回再利用します。Windows ではパイプのハンドルを閉じます。
 
 要求と応答はそれぞれ改行で終わる JSON 1 件です。制御フレームは改行を含めて
 各 4,096 バイトが上限です。本文には別の上限があります。クライアントは応答を待つ間は
@@ -358,7 +360,7 @@ sharing it; it may contain prompt text, shell output, and local paths.
 
 ### Editor-provided MCP servers
 
-On macOS and Linux, a new ACP session can offer stdio and Streamable HTTP MCP servers for its
+On macOS, Linux, and Windows, a new ACP session can offer stdio and Streamable HTTP MCP servers for its
 Thread. Put `shellboy-mcp` on the Thread shell's `PATH` to use the bare
 commands `shellboy-mcp list`, `shellboy-mcp list-tools SERVER`, and `shellboy-mcp call SERVER TOOL '{}'`. The model still uses its
 usual shell tool. Legacy HTTP+SSE offers are not supported and do not appear in the list. Load or resume does not restore offers from an earlier session.
@@ -399,7 +401,7 @@ response for that request.
 
 #### 日本語
 
-macOS と Linux では、新しい ACP セッションでエディターが指定した stdio または Streamable HTTP の MCP
+macOS、Linux、Windows では、新しい ACP セッションでエディターが指定した stdio または Streamable HTTP の MCP
 サーバーを、そのスレッドの `shellboy-mcp list` と `call` で利用できます。
 これらのコマンドを使うには、スレッドのシェルの `PATH` に `shellboy-mcp` を
 置いてください。旧方式の HTTP+SSE は未対応です。設定はセッションのメモリにのみ保持し、既存のエディターチャネルで渡します。
