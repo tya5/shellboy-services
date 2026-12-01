@@ -1,12 +1,12 @@
 //! ACP v1 over stdio, backed by the local Shellboy CLI and Git worktree observations.
 #[path = "acp/diffs.rs"]
 mod diffs;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[path = "acp/editor.rs"]
 mod editor;
 #[path = "acp/sessions.rs"]
 mod lifecycle;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[path = "acp/plan.rs"]
 mod plan;
 #[path = "acp/prompt.rs"]
@@ -155,9 +155,9 @@ enum Session {
         generation: Arc<u64>,
         cwd: PathBuf,
         prompt: Option<ActivePrompt>,
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         _editor: Option<shellboy_cgi::editor_channel::SessionSocket>,
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         _replies: editor::ReplyScope,
     },
 }
@@ -166,11 +166,11 @@ impl Session {
     fn open(
         generation: Arc<u64>,
         cwd: PathBuf,
-        #[cfg(unix)] context: editor::Session,
+        #[cfg(any(unix, windows))] context: editor::Session,
     ) -> (Self, bool) {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let replies = context.calls.scope(*generation);
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let editor = {
             let context = Arc::new(context);
             let thread = context.thread.clone();
@@ -180,18 +180,18 @@ impl Session {
             })
             .ok()
         };
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let unavailable = editor.is_none();
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let unavailable = false;
         (
             Self::Open {
                 generation,
                 cwd,
                 prompt: None,
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 _editor: editor,
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 _replies: replies,
             },
             unavailable,
@@ -231,7 +231,7 @@ async fn send_frame(
         .map_err(|_| "ACP output closed".into())
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 async fn publish(out: &Output, msg: Value) -> Publication {
     let (published, receipt) = oneshot::channel();
     out.tx
@@ -285,9 +285,9 @@ struct Client {
     terminal: bool,
     notices: bool,
     form: bool,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     identified_plan: bool,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fs: editor::Capabilities,
 }
 
@@ -296,12 +296,12 @@ type ProjectRoot = Option<PathBuf>;
 struct SessionPaths {
     cwd: PathBuf,
     root: ProjectRoot,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     mcp: Value,
 }
 
 async fn project_root(p: &Value) -> ProjectRoot {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         let root = tokio::fs::canonicalize(string(p, "cwd").ok()?).await.ok()?;
         tokio::fs::metadata(&root)
@@ -310,7 +310,7 @@ async fn project_root(p: &Value) -> ProjectRoot {
             .is_dir()
             .then_some(root)
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = p;
         None
@@ -348,9 +348,9 @@ async fn initialize(args: &Args, p: &Value) -> Result<Client> {
         terminal: p["clientCapabilities"]["_meta"]["terminal_output"] == true,
         notices: p["clientCapabilities"]["session"]["notices"].is_object(),
         form: p["clientCapabilities"]["elicitation"]["form"].is_object(),
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         identified_plan: p["clientCapabilities"]["plan"].is_object(),
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         fs: editor::Capabilities {
             read: p["clientCapabilities"]["fs"]["readTextFile"] == true,
             write: p["clientCapabilities"]["fs"]["writeTextFile"] == true,
@@ -363,7 +363,7 @@ async fn open(args: &Args, p: &Value) -> Result<(String, SessionPaths)> {
     if !std::path::Path::new(cwd).is_absolute() {
         return Err("Session cwd must be absolute".into());
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let mcp = shellboy_cgi::session_mcp::reply(p.get("mcpServers"))?;
     let result = args.cli(&["thread", "create", "--cwd", cwd], None).await?;
     let thread = string(&result, "thread_id")?;
@@ -372,7 +372,7 @@ async fn open(args: &Args, p: &Value) -> Result<(String, SessionPaths)> {
         SessionPaths {
             cwd: cwd.into(),
             root: project_root(p).await,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             mcp,
         },
     ))
@@ -388,7 +388,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
     let mut effects = JoinSet::new();
     let mut generation = 0;
     let mut generation_counter = 0;
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let calls = editor::Calls::default();
     let enter_open = |sessions: &mut HashMap<String, Session>,
                       generation: &Arc<u64>,
@@ -398,15 +398,15 @@ async fn serve(args: Args, out: Output) -> Result<()> {
         let SessionPaths {
             cwd,
             root,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             mcp,
         } = paths;
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let _ = (thread, root, client);
         let (session, unavailable) = Session::open(
             generation.clone(),
             cwd,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             editor::Session {
                 thread: thread.into(),
                 root,
@@ -421,9 +421,9 @@ async fn serve(args: Args, out: Output) -> Result<()> {
         unavailable.then(|| (thread.to_owned(), out.scoped(generation)))
     };
     loop {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let frame = shellboy_cgi::editor_channel::TEXT_FRAME;
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let frame = FRAME;
         let mut line = Vec::new();
         let read = async {
@@ -506,7 +506,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
             serde_json::from_slice::<Value>(&line).map_err(|_| "Invalid ACP input JSON")?;
         let id = msg.get("id").cloned();
         if msg.get("method").is_none() {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             if calls.route_response(&mut msg, &line) {
                 continue;
             }
@@ -612,7 +612,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                             result = async {
                                 let cwd = lifecycle::existing(&args, &p, &thread).await?;
                                 if load { lifecycle::replay(&args, &out, &thread, notices).await?; }
-                                Ok(SessionPaths { cwd, root: project_root(&p).await, #[cfg(unix)] mcp: shellboy_cgi::session_mcp::empty_reply() })
+                                Ok(SessionPaths { cwd, root: project_root(&p).await, #[cfg(any(unix, windows))] mcp: shellboy_cgi::session_mcp::empty_reply() })
                             } => result,
                         };
                         Effect::Attach(id, thread, g, result)
@@ -623,7 +623,17 @@ async fn serve(args: Args, out: Output) -> Result<()> {
             "session/close" if client.is_some() => {
                 async {
                     let thread = string(p, "sessionId")?;
-                    sessions.remove(thread);
+                    let closed = sessions.remove(thread);
+                    #[cfg(any(unix, windows))]
+                    if let Some(Session::Open {
+                        _editor: Some(channel),
+                        ..
+                    }) = closed
+                    {
+                        channel.close().await;
+                    }
+                    #[cfg(not(any(unix, windows)))]
+                    drop(closed);
                     Ok(json!({}))
                 }
                 .await
@@ -740,7 +750,7 @@ async fn main() {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 mod tests {
     use super::*;
 

@@ -1,6 +1,12 @@
 //! Local editor channel shared by the ACP bridge and the stateless CLI.
 use serde_json::Value;
 
+#[cfg(any(unix, windows))]
+mod framing;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::SessionSocket;
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
@@ -34,7 +40,7 @@ pub fn frame_fits(wire: &[u8], text: Option<&serde_json::value::RawValue>) -> bo
             .is_some_and(|control| control <= FRAME)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn encode_frame(value: &Value, limit: usize) -> std::io::Result<Vec<u8>> {
     let mut bytes = serde_json::to_vec(value)?;
     bytes.push(b'\n');
@@ -44,7 +50,7 @@ fn encode_frame(value: &Value, limit: usize) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn bounded_control_reply(reply: Value, too_large: &str) -> Value {
     match encode_frame(&reply, FRAME) {
         Ok(_) => reply,
@@ -62,9 +68,22 @@ pub async fn request(value: Value) -> Result<Value, &'static str> {
     {
         unix::request(value).await
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows::request(value).await
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = value;
         Err("no_editor")
     }
+}
+
+#[cfg(any(unix, windows))]
+fn valid_thread(thread: &str) -> bool {
+    thread.len() == 36
+        && thread.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_digit() || (b'a'..=b'f').contains(&b),
+        })
 }
