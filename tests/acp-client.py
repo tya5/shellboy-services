@@ -386,7 +386,8 @@ if argv[2:4] == ['status', '--limit']:
     if hold('validation-failure', True):
         sys.exit(1)
 if argv[2:5] == ['thread', 'set', '--thread'] and any(arg.startswith('--model=') for arg in argv[6:]):
-    hold('model-before-set', argv[5])
+    hold('model-before-close-set', argv[5])
+    hold('model-before-refused-set', argv[5])
     result = subprocess.run([core, *argv], stdout=subprocess.PIPE)
     frame = json.loads(result.stdout)
     if frame['ok']:
@@ -599,7 +600,7 @@ os.execv(core, [core, *argv])
 
         # Close with the Core write still in flight. Resume must not let a prompt
         # overtake that write even though it belongs to the previous ACP generation.
-        mutation, release_mutation = arm('model-before-set')
+        mutation, release_mutation = arm('model-before-close-set')
         tx('session/set_config_option', dict(model_session, configId=model_config, value='fixture-other'), 'model-close')
         assert mutation.get(timeout=10) == external_to_project
         model_request('session/close', model_session)
@@ -621,7 +622,7 @@ os.execv(core, [core, *argv])
         assert selected_models.get_nowait() == 'fixture-other'
 
         # Delete only this disposable fixture Thread after validation, before the real Core write.
-        selection, release_selection = arm('model-before-set')
+        selection, release_selection = arm('model-before-refused-set')
         receipt, release_receipt = arm('model-after-set-receipt')
         tx('session/set_config_option', dict(target, configId=model_config, value='fixture-other'), 'model-core-refusal')
         assert selection.get(timeout=10) == target['sessionId']
