@@ -4,6 +4,8 @@ mod diffs;
 #[cfg(any(unix, windows))]
 #[path = "acp/editor.rs"]
 mod editor;
+#[path = "acp/images.rs"]
+mod images;
 #[path = "acp/sessions.rs"]
 mod lifecycle;
 #[path = "acp/models.rs"]
@@ -32,6 +34,9 @@ use tokio::{
 };
 
 const FRAME: usize = 1024 * 1024;
+// Core defaults to a 20 MiB attachment. Base64 needs 4 bytes per 3 input
+// bytes (rounded up); keep the existing 1 MiB for the JSON envelope.
+const REQUEST_FRAME: usize = (20 * FRAME).div_ceil(3) * 4 + FRAME;
 const IPC: u64 = 71;
 type Result<T> = std::result::Result<T, String>;
 type Publication = std::result::Result<(), &'static str>;
@@ -329,7 +334,7 @@ enum Effect {
     Initialize(Value, Result<Client>),
     Open(Value, Arc<u64>, Result<(String, SessionPaths)>),
     Attach(Value, String, u64, Result<SessionPaths>),
-    Prompt(Value, String, u64, Result<Value>),
+    Prompt(Value, String, u64, prompt::Outcome<Value>),
     ValidateModel(Value, String, u64, String, models::ModelResult<Vec<String>>),
     SetModel(Value, String, models::ModelResult<Value>),
 }
@@ -448,14 +453,10 @@ async fn serve(args: Args, out: Output) -> Result<()> {
         })
     };
     loop {
-        #[cfg(any(unix, windows))]
-        let frame = shellboy_cgi::editor_channel::TEXT_FRAME;
-        #[cfg(not(any(unix, windows)))]
-        let frame = FRAME;
         let mut line = Vec::new();
         let read = async {
             (&mut input)
-                .take(frame as u64 + 1)
+                .take(REQUEST_FRAME as u64 + 1)
                 .read_until(b'\n', &mut line)
                 .await
         };
@@ -471,7 +472,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                             initializing = false;
                             (id, result.map(|ready| {
                                 client = Some(ready);
-                                json!({"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"embeddedContext":true},"loadSession":true,"sessionCapabilities":{"list":{},"resume":{},"close":{}}},"authMethods":[],"agentInfo":{"name":"shellboy-acp","version":env!("CARGO_PKG_VERSION")}})
+                                json!({"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"embeddedContext":true,"image":true},"loadSession":true,"sessionCapabilities":{"list":{},"resume":{},"close":{}}},"authMethods":[],"agentInfo":{"name":"shellboy-acp","version":env!("CARGO_PKG_VERSION")}})
                             }))
                         }
                         Effect::Open(id, generation, result) => match result {
@@ -531,14 +532,22 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                             }
                             continue;
                         }
-                        Effect::Prompt(id, thread, g, result) => (
-                            id,
-                            if matches!(sessions.get(&thread), Some(Session::Open { generation, .. }) if **generation == g) {
-                                result
+                        Effect::Prompt(id, thread, g, result) => {
+                            let reply = if !matches!(sessions.get(&thread), Some(Session::Open { generation, .. }) if **generation == g) {
+                                rpc_error(id, -32000, "ACP session closed")
                             } else {
-                                Err("ACP session closed".into())
-                            },
-                        ),
+                                match result {
+                                    Ok(value) => response(id, Ok(value)),
+                                    Err(prompt::Failure::Bridge(error)) => rpc_error(id, -32000, &error),
+                                    Err(prompt::Failure::Attachment(error)) => json!({
+                                        "jsonrpc":"2.0", "id":id,
+                                        "error":{"code":-32000,"message":error["message"],"data":error}
+                                    }),
+                                }
+                            };
+                            send(&out, reply).await?;
+                            continue;
+                        }
                     };
                     send(&out, response(id, result)).await?;
                     if let Some((thread, notice)) = initial_selector {
@@ -558,8 +567,17 @@ async fn serve(args: Args, out: Output) -> Result<()> {
         if n == 0 {
             return Ok(());
         }
-        if n > frame {
-            return Err("ACP input exceeds frame limit".into());
+        if n > REQUEST_FRAME {
+            send(
+                &out,
+                rpc_error(
+                    Value::Null,
+                    -32600,
+                    &format!("ACP request exceeds the {REQUEST_FRAME}-byte frame limit"),
+                ),
+            )
+            .await?;
+            return Ok(());
         }
         #[allow(unused_mut)]
         let mut msg =
@@ -580,12 +598,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
             }
             continue;
         }
-        if n > FRAME {
-            if let Some(id) = id {
-                send(&out, rpc_error(id, -32600, "Request exceeds frame limit")).await?;
-            }
-            continue;
-        }
+        drop(line);
         let method = msg["method"].as_str().unwrap_or_default();
         let p = &msg["params"];
         if msg["jsonrpc"] != "2.0" || method.is_empty() {
