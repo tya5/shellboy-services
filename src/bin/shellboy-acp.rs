@@ -240,14 +240,29 @@ async fn send_frame(
 #[cfg(unix)]
 async fn publish(out: &Output, msg: Value) -> Publication {
     let (published, receipt) = oneshot::channel();
-    out.tx.send(Outbound { generation: out.generation.clone(), offer: None, message: msg, published: Some(published) })
+    out.tx
+        .send(Outbound {
+            generation: out.generation.clone(),
+            offer: None,
+            message: msg,
+            published: Some(published),
+        })
         .await
         .map_err(|_| "not_published")?;
     receipt.await.unwrap_or(Err("publication_unknown"))
 }
 
-async fn write_output(mut stdout: impl AsyncWrite + Unpin, mut rx: mpsc::Receiver<Outbound>) -> Result<()> {
-    while let Some(Outbound { generation, offer, message, published }) = rx.recv().await {
+async fn write_output(
+    mut stdout: impl AsyncWrite + Unpin,
+    mut rx: mpsc::Receiver<Outbound>,
+) -> Result<()> {
+    while let Some(Outbound {
+        generation,
+        offer,
+        message,
+        published,
+    }) = rx.recv().await
+    {
         if generation.is_some_and(|g| g.upgrade().is_none()) {
             if let Some(published) = published {
                 let _ = published.send(Err("not_published"));
@@ -259,7 +274,10 @@ async fn write_output(mut stdout: impl AsyncWrite + Unpin, mut rx: mpsc::Receive
         }
         let mut line = serde_json::to_vec(&message).map_err(|_| "Cannot encode ACP output")?;
         line.push(b'\n');
-        stdout.write_all(&line).await.map_err(|_| "ACP output failed")?;
+        stdout
+            .write_all(&line)
+            .await
+            .map_err(|_| "ACP output failed")?;
         stdout.flush().await.map_err(|_| "ACP output failed")?;
         if let Some(published) = published {
             let _ = published.send(Ok(()));
@@ -570,7 +588,8 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                 match start {
                     Ok((thread, g, scoped, text, detached, cancelled, prompt_id)) => {
                         let client = client.as_ref().expect("initialized");
-                        let (label, terminal, form) = (client.label.clone(), client.terminal, client.form);
+                        let (label, terminal, form) =
+                            (client.label.clone(), client.terminal, client.form);
                         let args = args.clone();
                         let active_thread = thread.clone();
                         let forms = forms.clone();
