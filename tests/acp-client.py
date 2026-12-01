@@ -54,7 +54,7 @@ class HttpMcp(http.server.BaseHTTPRequestHandler):
             self.server.sessions[session] = False
             result = {'protocolVersion': '2025-11-25', 'capabilities': {'tools': {}}}
             body = json.dumps(dict(jsonrpc='2.0', id=request['id'], result=result)).encode()
-            return self.send(200, body, Content_Type='application/json', Mcp_Session_Id=session)
+            return self.send(200, body, Content_Type='Application/JSON; charset=UTF-8', Mcp_Session_Id=session)
         session = self.verify_session()
         if method == 'notifications/initialized':
             assert 'id' not in request and not self.server.sessions[session]
@@ -70,12 +70,14 @@ class HttpMcp(http.server.BaseHTTPRequestHandler):
         assert method == 'tools/call' and request['params'] == {'name': 'verify_http', 'arguments': {}}
         result = {'content': [{'type': 'text', 'text': 'HTTP fixture verified'}]}
         body = json.dumps(dict(jsonrpc='2.0', id=request['id'], result=result)).encode()
-        self.send(200, b': fixture\r\n\r\ndata: ' + body + b'\r\n\r\n', Content_Type='text/event-stream')
+        self.send(200, b': fixture\r\ndata: ' + body + b'\r\r', Content_Type='Text/Event-Stream')
 
     def do_DELETE(self):
         session = self.verify_session()
         assert self.headers['Authorization'] == 'Bearer synthetic-http-fixture'
         del self.server.sessions[session]
+        if self.path == '/cleanup-refused':
+            return self.send(401, b'synthetic-http-fixture')
         self.send(204)
 
 
@@ -523,6 +525,7 @@ for line in sys.stdin:
             user_http = pathlib.Path(tmp) / 'http-mcp.json'
             user_http.write_text(json.dumps({'servers': [
                 dict(type='http', name='user-http', url=endpoint + '/mcp', headers={'Authorization': auth}),
+                dict(type='http', name='cleanup-refused', url=endpoint + '/cleanup-refused', headers={'Authorization': auth}),
                 dict(type='http', name='refused-http', url=endpoint + '/refused', headers={'Authorization': auth}),
             ]}))
             def http_run(*args):
@@ -535,6 +538,10 @@ for line in sys.stdin:
             assert call.returncode == 0, call.stderr
             assert json.loads(call.stdout)['content'][0]['text'] == 'HTTP fixture verified'
             assert not http_mcp.sessions
+            cleanup = http_run('call', 'cleanup-refused', 'verify_http', '{}')
+            assert cleanup.returncode == 0 and json.loads(cleanup.stdout)['content'][0]['text'] == 'HTTP fixture verified'
+            assert 'mcp_http_cleanup_failed' in cleanup.stderr and 'mcp_http_unauthorized' not in cleanup.stderr
+            assert 'synthetic-http-fixture' not in cleanup.stderr and not http_mcp.sessions
             refused = http_run('tools', 'refused-http')
             assert refused.returncode != 0 and not refused.stdout
             assert 'mcp_http_unauthorized:' in refused.stderr and 'refused-http' in refused.stderr
@@ -553,8 +560,13 @@ for line in sys.stdin:
                 return subprocess.run([mcp, '--config', str(cfg), *args],
                                       env={**os.environ, 'SHELLBOY_THREAD_ID': thread},
                                       capture_output=True, text=True, timeout=20, check=True)
-            assert {line.split('\t')[0] for line in mcp_run(mcp_thread, 'list').stdout.splitlines()} == {'editor-fixture', 'editor-http', 'user-fixture'}
-            assert 'editor-fixture' not in mcp_run(external_to_project, 'list').stdout
+            def listed_names(listing):
+                return {line.split('\t')[0] for line in listing.splitlines()}
+            offered = {'editor-fixture', 'editor-http'}
+            merged = listed_names(mcp_run(mcp_thread, 'list').stdout)
+            assert offered | {'user-fixture'} <= merged and 'unsupported' not in merged
+            other = listed_names(mcp_run(external_to_project, 'list').stdout)
+            assert 'user-fixture' in other and offered.isdisjoint(other)
             tx('session/prompt', dict(sessionId=mcp_thread,
                prompt=[dict(type='text', text='ACP MCP shell fixture')]), 'mcp-prompt')
             while (frame := rx()).get('id') != 'mcp-prompt':
@@ -566,7 +578,8 @@ for line in sys.stdin:
             assert execution['exit_code'] == 0
             mcp_output = cli('shell', 'read', '--execution', execution['execution_id'])['text']
             listing, _, result = mcp_output.partition('\n{')
-            assert {line.split('\t')[0] for line in listing.splitlines()} == {'editor-fixture', 'editor-http'}
+            names = listed_names(listing)
+            assert offered <= names and {'user-fixture', 'unsupported'}.isdisjoint(names)
             assert json.loads('{' + result)['content'][0]['text'] == 'fixture verified'
             assert 'synthetic-acp-fixture-value' not in mcp_output
             tx('session/prompt', dict(sessionId=mcp_thread,

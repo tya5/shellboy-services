@@ -389,9 +389,10 @@ Use `shellboy-mcp --config FILE tools local-mcp` and
 are equivalent. A stdio entry can specify `"type":"stdio"` or omit `type` as
 before. Use HTTPS for remote credentials and keep header values out of shared
 configs and logs. HTTP authentication uses configured headers only; there is
-no OAuth flow or environment interpolation for HTTP headers. HTTP 401 reports
+no OAuth flow or environment interpolation for HTTP headers. HTTP 401 during the operation reports
 `mcp_http_unauthorized` and the configured server name. Each tool request starts
-a new MCP session and attempts DELETE if the server issued a session ID. The
+a new MCP session and attempts DELETE if the server issued a session ID. A failed
+DELETE is reported separately on stderr and does not change the tool result. The
 CLI does not follow redirects, open a standalone SSE stream, or reuse sessions
 across invocations. A Streamable HTTP POST can return JSON or an event-stream
 response for that request.
@@ -408,5 +409,6 @@ macOS と Linux では、新しい ACP セッションでエディターが指�
 `--config FILE` で指定したユーザー設定は変更しません。同名のサーバーが両方にある
 場合はエラーになります。すでに開始した呼び出しは Close では停止しません。
 HTTP の認証には設定したヘッダーだけを使います。OAuth の操作や環境変数の展開は
-行いません。HTTP 401 の場合は `mcp_http_unauthorized` とサーバー名を表示します。
+行いません。操作中に HTTP 401 を受けた場合は `mcp_http_unauthorized` とサーバー名を表示します。
 CLI は操作ごとに MCP セッションを開き、ID が発行されていれば DELETE を試みます。
+DELETE に失敗した場合は標準エラーに別途表示し、ツールの結果は変わりません。

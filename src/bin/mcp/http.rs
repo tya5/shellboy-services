@@ -49,20 +49,16 @@ pub async fn invoke(
         version: None,
     };
     let result = session.operation(method, params).await;
-    let cleanup = if session.id.is_some() {
-        session.delete().await
-    } else {
-        Ok(())
-    };
-    result
-        .and_then(|value| cleanup.map(|()| value))
-        .map_err(|error| {
-            if error.kind() == io::ErrorKind::PermissionDenied {
-                io::Error::new(io::ErrorKind::PermissionDenied, Unauthorized(name.into()))
-            } else {
-                error
-            }
-        })
+    if session.id.is_some() && session.delete().await.is_err() {
+        eprintln!("mcp_http_cleanup_failed: could not close the HTTP session for server {name:?}");
+    }
+    result.map_err(|error| {
+        if error.kind() == io::ErrorKind::PermissionDenied {
+            io::Error::new(io::ErrorKind::PermissionDenied, Unauthorized(name.into()))
+        } else {
+            error
+        }
+    })
 }
 
 impl Session<'_> {
@@ -172,8 +168,8 @@ async fn read_reply(mut reply: Response, id: u64) -> io::Result<Value> {
         .and_then(|h| h.split(';').next())
         .map(str::trim)
     {
-        Some("text/event-stream") => true,
-        Some("application/json") => false,
+        Some(media) if media.eq_ignore_ascii_case("text/event-stream") => true,
+        Some(media) if media.eq_ignore_ascii_case("application/json") => false,
         _ => {
             return Err(io::Error::other(
                 "Unsupported MCP HTTP response content type",
@@ -181,8 +177,7 @@ async fn read_reply(mut reply: Response, id: u64) -> io::Result<Value> {
         }
     };
     let mut body = Vec::new();
-    let mut event = Vec::new();
-    let mut line_start = 0;
+    let mut events = EventStream::default();
     let mut total = 0;
     while let Some(chunk) = reply
         .chunk()
@@ -193,24 +188,12 @@ async fn read_reply(mut reply: Response, id: u64) -> io::Result<Value> {
         if total > LIMIT {
             return Err(io::Error::other("MCP HTTP response exceeds 1 MiB"));
         }
-        let start = body.len();
-        body.extend_from_slice(&chunk);
-        if !stream {
-            continue;
-        }
-        for end in (start..body.len()).filter(|&i| body[i] == b'\n') {
-            let line = &body[line_start..end];
-            line_start = end + 1;
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
-            if line.is_empty() && !event.is_empty() {
-                if let Some(result) = rpc_reply(&event, id)? {
-                    return Ok(result);
-                }
-                event.clear();
-            } else if let Some(data) = line.strip_prefix(b"data:") {
-                event.extend_from_slice(data.strip_prefix(b" ").unwrap_or(data));
-                event.push(b'\n');
+        if stream {
+            if let Some(result) = events.push(&chunk, id)? {
+                return Ok(result);
             }
+        } else {
+            body.extend_from_slice(&chunk);
         }
     }
     if !stream && let Some(result) = rpc_reply(&body, id)? {
@@ -219,4 +202,69 @@ async fn read_reply(mut reply: Response, id: u64) -> io::Result<Value> {
     Err(io::Error::other(
         "MCP HTTP response did not contain the expected reply",
     ))
+}
+
+#[derive(Default)]
+struct EventStream {
+    line: Vec<u8>,
+    data: Vec<u8>,
+    after_cr: bool,
+    saw_line: bool,
+}
+
+impl EventStream {
+    fn push(&mut self, bytes: &[u8], id: u64) -> io::Result<Option<Value>> {
+        for &byte in bytes {
+            if std::mem::replace(&mut self.after_cr, byte == b'\r') && byte == b'\n' {
+                continue;
+            }
+            if !matches!(byte, b'\n' | b'\r') {
+                self.line.push(byte);
+                continue;
+            }
+            let mut line = self.line.as_slice();
+            if !std::mem::replace(&mut self.saw_line, true) {
+                line = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line);
+            }
+            if line.is_empty() && !self.data.is_empty() {
+                let result = rpc_reply(&self.data, id)?;
+                self.data.clear();
+                if result.is_some() {
+                    return Ok(result);
+                }
+            } else if let Some(data) = line
+                .strip_prefix(b"data:")
+                .or_else(|| (line == b"data").then_some(&b""[..]))
+            {
+                self.data
+                    .extend_from_slice(data.strip_prefix(b" ").unwrap_or(data));
+                self.data.push(b'\n');
+            }
+            self.line.clear();
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn post_event_stream_accepts_split_crlf_and_cr_delimiters() {
+        let mut stream = EventStream::default();
+        assert_eq!(stream.push(b"\xef\xbb", 2).unwrap(), None);
+        assert_eq!(stream.push(b"\xbf: comment\r", 2).unwrap(), None);
+        assert_eq!(
+            stream.push(b"\ndata: {\"jsonrpc\":\"2.0\",\r", 2).unwrap(),
+            None
+        );
+        assert_eq!(
+            stream
+                .push(b"\ndata: \"id\":2,\"result\":true}\r", 2)
+                .unwrap(),
+            None
+        );
+        assert_eq!(stream.push(b"\r", 2).unwrap(), Some(json!(true)));
+    }
 }
