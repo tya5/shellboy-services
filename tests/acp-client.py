@@ -604,7 +604,9 @@ os.execv(core, [core, *argv])
         tx('session/set_config_option', dict(model_session, configId=model_config, value='fixture-other'), 'model-close')
         assert mutation.get(timeout=10) == external_to_project
         model_request('session/close', model_session)
-        model_request('session/resume', dict(open_params, **model_session))
+        reopened = model_request('session/resume', dict(open_params, **model_session))
+        check_selector(reopened, 'fixture-other')
+        assert cli('thread', 'get', '--thread', external_to_project)['model'] == 'fixture'
         payload = dict(model_session, prompt=[dict(type='text', text='ACP selected model witness')])
         tx('session/prompt', payload, 'model-pending')
         pending = output.get(timeout=35)
@@ -613,6 +615,7 @@ os.execv(core, [core, *argv])
         settled = rx()
         assert settled['id'] == 'model-close', settled
         check_selector(settled['result'], 'fixture-other')
+        check_selector(read_model_update(), 'fixture-other')
         tx('session/prompt', payload, 'model-resumed-prompt')
         while True:
             frame = rx()

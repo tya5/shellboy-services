@@ -54,6 +54,29 @@ pub async fn options(args: &Args, thread: &str, saved: &Value) -> Value {
         .unwrap_or_else(|_| json!([]))
 }
 
+// Project the Thread's pending or newly settled model onto the attach catalogue.
+pub fn select_current(options: &mut Value, current: &str) {
+    if let Some(model) = options.as_array_mut().and_then(|options| {
+        options
+            .iter_mut()
+            .find(|option| option["category"] == "model")
+    }) {
+        model["currentValue"] = json!(current);
+    }
+}
+
+pub async fn settled_options(args: &Args, thread: &str, saved: Option<Value>) -> Value {
+    let saved = match saved {
+        Some(saved) => saved,
+        // A resumed generation may have advertised a target Core refused.
+        None => match args.cli(&["thread", "get", "--thread", thread], None).await {
+            Ok(saved) => saved,
+            Err(_) => return json!([]),
+        },
+    };
+    options(args, thread, &saved).await
+}
+
 async fn call(args: &Args, argv: &[&str]) -> std::result::Result<Value, Selection> {
     let child = args.dispatch(argv).map_err(Selection::Bridge)?;
     let envelope = Args::receipt(child, None)

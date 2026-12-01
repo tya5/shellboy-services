@@ -18,7 +18,7 @@ mod questions;
 use clap::Parser;
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     path::PathBuf,
     process::Stdio,
     sync::{Arc, Weak},
@@ -157,6 +157,7 @@ enum ModelSelection {
 enum Session {
     Opening {
         generation: Arc<u64>,
+        settled_model: Option<String>,
         _detach: oneshot::Sender<()>,
     },
     Open {
@@ -395,7 +396,7 @@ async fn open(args: &Args, p: &Value) -> Result<(String, SessionPaths)> {
 async fn serve(args: Args, out: Output) -> Result<()> {
     let mut input = BufReader::new(tokio::io::stdin());
     let mut sessions = HashMap::<String, Session>::new();
-    let mut model_mutations = HashSet::<String>::new();
+    let mut model_mutations = HashMap::<String, String>::new();
     let mut prompts = JoinSet::new();
     let mut client = None;
     let forms = questions::Responses::default();
@@ -474,9 +475,13 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                         })),
                         Effect::Attach(id, thread, g, result) => {
                             let result = match sessions.get(&thread) {
-                                Some(Session::Opening { generation, .. }) if **generation == g => {
+                                Some(Session::Opening { generation, settled_model, .. }) if **generation == g => {
                                     match result {
-                                        Ok(root) => {
+                                        Ok(mut root) => {
+                                            let current = model_mutations.get(&thread).or(settled_model.as_ref());
+                                            if let Some(current) = current {
+                                                models::select_current(&mut root.config_options, current);
+                                            }
                                             let generation = generation.clone();
                                             let (config_options, notice) = enter_open(&mut sessions, &generation, &thread, root, client.as_ref().expect("initialized"));
                                             editor_notice = notice;
@@ -494,18 +499,28 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                         }
                         Effect::SelectModel(id, thread, g, result) => {
                             model_mutations.remove(&thread);
-                            if let Some(Session::Open { generation, selecting_model, .. }) = sessions.get_mut(&thread)
-                                && **generation == g
-                            {
-                                *selecting_model = ModelSelection::Idle;
-                                if let models::Selection::Changed { saved, .. } = &result {
-                                    *selecting_model = ModelSelection::Refreshing;
-                                    let (args, saved) = (args.clone(), saved.clone());
-                                    effects.spawn(async move {
-                                        let config_options = models::options(&args, &thread, &saved).await;
-                                        Effect::RefreshModels(thread, g, config_options)
-                                    });
+                            let saved = match &result {
+                                models::Selection::Changed { saved, .. } => Some(saved),
+                                _ => None,
+                            };
+                            match sessions.get_mut(&thread) {
+                                Some(Session::Opening { settled_model, .. }) => {
+                                    // The attach worker may have read the pre-write Thread.
+                                    *settled_model = saved.and_then(|value| string(value, "model").ok()).map(str::to_owned);
                                 }
+                                Some(Session::Open { generation, selecting_model, .. }) => {
+                                    if saved.is_some() || **generation != g {
+                                        *selecting_model = ModelSelection::Refreshing;
+                                        let (args, saved, generation) = (args.clone(), saved.cloned(), **generation);
+                                        effects.spawn(async move {
+                                            let config_options = models::settled_options(&args, &thread, saved).await;
+                                            Effect::RefreshModels(thread, generation, config_options)
+                                        });
+                                    } else {
+                                        *selecting_model = ModelSelection::Idle;
+                                    }
+                                }
+                                None => {}
                             }
                             send(&out, result.reply(id)).await?;
                             continue;
@@ -660,6 +675,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                         thread.clone(),
                         Session::Opening {
                             generation: next,
+                            settled_model: None,
                             _detach: watch,
                         },
                     );
@@ -716,7 +732,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                         prompt,
                         ..
                     }) => {
-                        if model_mutations.contains(thread)
+                        if model_mutations.contains_key(thread)
                             || !matches!(selecting_model, ModelSelection::Idle)
                             || prompt
                                 .as_ref()
@@ -726,7 +742,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                             continue;
                         }
                         let (detach, detached) = oneshot::channel();
-                        model_mutations.insert(thread.to_owned());
+                        model_mutations.insert(thread.to_owned(), model.to_owned());
                         *selecting_model = ModelSelection::Validating { _detach: detach };
                         let g = **generation;
                         let (args, thread, model) =
@@ -743,7 +759,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
             "session/prompt" if client.is_some() => {
                 let start = (|| {
                     let thread = string(p, "sessionId")?.to_owned();
-                    if model_mutations.contains(&thread) {
+                    if model_mutations.contains_key(&thread) {
                         return Err("This Thread is changing its model".into());
                     }
                     let (generation, cwd, prompt) = match sessions.get_mut(&thread) {
