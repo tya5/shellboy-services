@@ -159,8 +159,6 @@ enum Session {
         _editor: Option<shellboy_cgi::editor_channel::SessionSocket>,
         #[cfg(unix)]
         _replies: editor::ReplyScope,
-        #[cfg(unix)]
-        _mcp: Option<shellboy_cgi::session_mcp::SessionConfig>,
     },
 }
 
@@ -168,7 +166,6 @@ impl Session {
     fn open(
         generation: Arc<u64>,
         cwd: PathBuf,
-        #[cfg(unix)] mcp: Option<shellboy_cgi::session_mcp::SessionConfig>,
         #[cfg(unix)] context: editor::Session,
     ) -> (Self, bool) {
         #[cfg(unix)]
@@ -196,8 +193,6 @@ impl Session {
                 _editor: editor,
                 #[cfg(unix)]
                 _replies: replies,
-                #[cfg(unix)]
-                _mcp: mcp,
             },
             unavailable,
         )
@@ -302,7 +297,7 @@ struct SessionPaths {
     cwd: PathBuf,
     root: ProjectRoot,
     #[cfg(unix)]
-    mcp: Option<shellboy_cgi::session_mcp::SessionConfig>,
+    mcp: Value,
 }
 
 async fn project_root(p: &Value) -> ProjectRoot {
@@ -368,11 +363,8 @@ async fn open(args: &Args, p: &Value) -> Result<(String, SessionPaths)> {
     if !std::path::Path::new(cwd).is_absolute() {
         return Err("Session cwd must be absolute".into());
     }
-    let offers = shellboy_cgi::session_mcp::offers(p.get("mcpServers"))?;
-    #[cfg(not(unix))]
-    if !offers.is_empty() {
-        return Err("ACP stdio MCP offers are not supported on this platform".into());
-    }
+    #[cfg(unix)]
+    let mcp = shellboy_cgi::session_mcp::reply(p.get("mcpServers"))?;
     let result = args.cli(&["thread", "create", "--cwd", cwd], None).await?;
     let thread = string(&result, "thread_id")?;
     Ok((
@@ -381,8 +373,7 @@ async fn open(args: &Args, p: &Value) -> Result<(String, SessionPaths)> {
             cwd: cwd.into(),
             root: project_root(p).await,
             #[cfg(unix)]
-            mcp: shellboy_cgi::session_mcp::SessionConfig::publish(thread, &offers)
-                .map_err(|_| "Cannot publish private ACP MCP config")?,
+            mcp,
         },
     ))
 }
@@ -416,8 +407,6 @@ async fn serve(args: Args, out: Output) -> Result<()> {
             generation.clone(),
             cwd,
             #[cfg(unix)]
-            mcp,
-            #[cfg(unix)]
             editor::Session {
                 thread: thread.into(),
                 root,
@@ -425,6 +414,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                 calls: calls.clone(),
                 caps: client.fs,
                 identified_plan: client.identified_plan,
+                mcp,
             },
         );
         sessions.insert(thread.into(), session);
@@ -622,7 +612,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                             result = async {
                                 let cwd = lifecycle::existing(&args, &p, &thread).await?;
                                 if load { lifecycle::replay(&args, &out, &thread, notices).await?; }
-                                Ok(SessionPaths { cwd, root: project_root(&p).await, #[cfg(unix)] mcp: None })
+                                Ok(SessionPaths { cwd, root: project_root(&p).await, #[cfg(unix)] mcp: shellboy_cgi::session_mcp::reply(None)? })
                             } => result,
                         };
                         Effect::Attach(id, thread, g, result)

@@ -32,6 +32,11 @@ class Model(http.server.BaseHTTPRequestHandler):
             command = f'{shlex.quote(editor)} ping'
             item = dict(type='function_call', name='shell', call_id='fixture-editor-ping',
                         arguments=json.dumps(dict(command=command)))
+        elif latest.get('role') == 'user' and 'ACP MCP shell fixture' in marker:
+            program = shlex.quote(mcp)
+            command = f"{program} list && {program} call editor-fixture verify '{{}}'"
+            item = dict(type='function_call', name='shell', call_id='fixture-mcp',
+                        arguments=json.dumps(dict(command=command)))
         elif latest.get('role') == 'user' and 'ACP run shell fixture' in marker:
             command = f'printf acp-terminal-marker; cat {shlex.quote(str(gate))}'
             item = dict(type='function_call', name='shell', call_id='fixture-shell',
@@ -449,8 +454,6 @@ for line in sys.stdin:
             opened = rx()
             assert opened['id'] == 'mcp-new'
             mcp_thread = opened['result']['sessionId']
-            private_config = pathlib.Path(f'/tmp/shellboy-editor-{os.geteuid()}') / f'{mcp_thread}.mcp.json'
-            assert private_config.stat().st_mode & 0o7777 == 0o600
             cfg = pathlib.Path(tmp) / 'user-mcp.json'
             original = json.dumps({'servers': [dict(name='user-fixture', version='1.0', command=['unused'])]})
             cfg.write_text(original)
@@ -460,12 +463,21 @@ for line in sys.stdin:
                                       capture_output=True, text=True, timeout=20, check=True)
             assert {line.split('\t')[0] for line in mcp_run(mcp_thread, 'list').stdout.splitlines()} == {'editor-fixture', 'user-fixture'}
             assert 'editor-fixture' not in mcp_run(external_to_project, 'list').stdout
-            call = mcp_run(mcp_thread, 'call', 'editor-fixture', 'verify', '{}')
-            assert json.loads(call.stdout)['content'][0]['text'] == 'fixture verified'
-            assert 'synthetic-acp-fixture-value' not in call.stdout + call.stderr
+            tx('session/prompt', dict(sessionId=mcp_thread,
+               prompt=[dict(type='text', text='ACP MCP shell fixture')]), 'mcp-prompt')
+            while (frame := rx()).get('id') != 'mcp-prompt':
+                pass
+            assert frame['result']['stopReason'] == 'end_turn'
+            executions = cli('shell', 'list', '--thread', mcp_thread)['items']
+            execution, = executions
+            assert execution['exit_code'] == 0
+            mcp_output = cli('shell', 'read', '--execution', execution['execution_id'])['text']
+            listing, _, result = mcp_output.partition('\n')
+            assert listing.split('\t')[0] == 'editor-fixture'
+            assert json.loads(result)['content'][0]['text'] == 'fixture verified'
+            assert 'synthetic-acp-fixture-value' not in mcp_output
             tx('session/close', dict(sessionId=mcp_thread), 'mcp-close')
             assert rx()['id'] == 'mcp-close'
-            assert not private_config.exists()
             assert 'editor-fixture' not in mcp_run(mcp_thread, 'list').stdout
             assert cfg.read_text() == original
         listed = {}
