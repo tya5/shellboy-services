@@ -372,7 +372,7 @@ argv = sys.argv[1:]
 gates = pathlib.Path({str(gate_dir)!r})
 if argv[2:6] == ['thread', 'list', '--cwd', {str(pressure_project)!r}]:
     # Output traffic only: do not spend the real owner's CLI admission budget.
-    print(json.dumps(dict(protocol_version=71, ok=True, result=dict(items=[]))))
+    print(json.dumps(dict(protocol_version=74, ok=True, result=dict(items=[]))))
     sys.exit(0)
 def hold(name, value):
     marker = gates / name
