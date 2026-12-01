@@ -8,6 +8,7 @@ import queue
 import re
 import shlex
 
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -39,6 +40,25 @@ class Model(http.server.BaseHTTPRequestHandler):
                 'Which option should I use for case ' + latest['content'][0]['text'].rsplit(' ', 1)[-1].rstrip(']') + '?')
             command = f"{shlex.quote(core)} --data-dir {shlex.quote(str(data))} message ask --to human --text {shlex.quote(question)}"
             item = dict(type='function_call', name='shell', call_id='fixture-question',
+                        arguments=json.dumps(dict(command=command)))
+        elif latest.get('role') == 'user' and 'ACP Git large report fixture' in marker:
+            create = "from pathlib import Path; d = Path('new-many'); d.mkdir(); " + (
+                "[(d / f'{i:04d}-'.ljust(200, 'x')).symlink_to('../untouched.txt') for i in range(5400)]"
+            )
+            command = f'rm -r many && {shlex.quote(sys.executable)} -c {shlex.quote(create)}'
+            item = dict(type='function_call', name='shell', call_id='fixture-git-large',
+                        arguments=json.dumps(dict(command=command)))
+        elif latest.get('role') == 'user' and 'ACP Git changes fixture' in marker:
+            command = ' && '.join([
+                "printf 'after\\n' > tracked.txt",
+                "printf 'new\\n' > 'new file.txt'",
+                "printf 'untracked after\\n' > edited.txt",
+                'rm removed.txt removed-untracked.txt kind.txt',
+                'ln -s untouched.txt kind.txt',
+                "printf '\\000binary' > binary.dat",
+                'head -c 1048577 /dev/zero | tr \'\\000\' x > large.txt',
+            ])
+            item = dict(type='function_call', name='shell', call_id='fixture-git-changes',
                         arguments=json.dumps(dict(command=command)))
         else:
             if latest.get('call_id') == 'fixture-question':
@@ -114,6 +134,8 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127
     opening_fd = None
     stdout = None
     resume_output = threading.Event()
+    display_gate = None
+    git_gate = None
     try:
         assert lines(owner.stdout).get(timeout=15)['event'] == 'ready'
         def cli(*args):
@@ -171,6 +193,58 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127
             (gate_dir / name).touch()
             return result, writer
 
+        terminal_thread = root / 'terminal-thread'
+        terminal_seen = root / 'terminal-seen'
+        display_seen = root / 'display-seen'
+        display_release = root / 'display-release'
+        os.mkfifo(display_seen)
+        os.mkfifo(display_release)
+        display_gate = os.open(display_release, os.O_RDWR)
+        display_frames = queue.Queue()
+        def read_display():
+            with display_seen.open() as ready:
+                display_frames.put(ready.read())
+        threading.Thread(target=read_display, daemon=True).start()
+        # Gate Git's final inventory after it is read but before it reaches ACP.
+        # The fixture directory is added to the bridge's PATH only.
+        git_bin = root / 'git-bin'
+        git_bin.mkdir()
+        git_wrapper = git_bin / 'git'
+        real_git = shutil.which('git', path=env['PATH'])
+        assert real_git
+        arm_git = root / 'arm-git'
+        hold_inventory = root / 'hold-inventory'
+        git_seen = root / 'git-seen'
+        git_release = root / 'git-release'
+        os.mkfifo(git_seen)
+        os.mkfifo(git_release)
+        git_gate = os.open(git_release, os.O_RDWR)
+        git_frames = queue.Queue()
+        def read_git():
+            with git_seen.open() as ready:
+                git_frames.put(ready.read())
+        threading.Thread(target=read_git, daemon=True).start()
+        git_wrapper.write_text(f"""#!{sys.executable}
+import os, pathlib, subprocess, sys
+real = {real_git!r}
+args = sys.argv[1:]
+arm = pathlib.Path({str(arm_git)!r})
+hold = pathlib.Path({str(hold_inventory)!r})
+if '--numstat' in args and arm.exists():
+    arm.unlink()
+    hold.touch()
+if 'ls-files' in args and '--others' in args and hold.exists():
+    hold.unlink()
+    result = subprocess.run([real, *args], stdout=subprocess.PIPE)
+    with open({str(git_seen)!r}, 'w') as ready:
+        ready.write('inventory ready')
+    with open({str(git_release)!r}, 'rb') as gate:
+        gate.read(1)
+    sys.stdout.buffer.write(result.stdout)
+    sys.exit(result.returncode)
+os.execv(real, [real, *args])
+""")
+        git_wrapper.chmod(0o700)
         adapter.write_text(f"""#!{sys.executable}
 import json, os, pathlib, subprocess, sys
 core = {core!r}
@@ -267,6 +341,22 @@ if argv[2:5] == ['turn', 'interrupt', '--turn']:
             gate.read(1)
     with open({str(interrupts)!r}, 'a') as log:
         log.write(json.dumps(argv[5]) + '\\n')
+target = pathlib.Path({str(terminal_thread)!r})
+terminal = pathlib.Path({str(terminal_seen)!r})
+if argv[2:4] == ['turn', 'get'] and target.exists():
+    result = subprocess.run([core, *argv], stdout=subprocess.PIPE)
+    state = json.loads(result.stdout).get('result', {{}})
+    if state.get('thread_id') == target.read_text() and state.get('state') == 'completed':
+        target.unlink()
+        terminal.touch()
+    sys.stdout.buffer.write(result.stdout)
+    sys.exit(result.returncode)
+if argv[2:4] == ['history', 'window'] and terminal.exists():
+    terminal.unlink()
+    with open({str(display_seen)!r}, 'w') as ready:
+        ready.write('held')
+    with open({str(display_release)!r}, 'rb') as gate:
+        gate.read(1)
 os.execv(core, [core, *argv])
 """)
         adapter.chmod(0o700)
@@ -297,7 +387,7 @@ os.execv(core, [core, *argv])
         gate_fds.append(filler)
         os.set_blocking(reader, True)
         with stdout_fifo.open('wb', buffering=0) as writer:
-            acp = subprocess.Popen([bridge, '--shellboy', str(adapter), '--data-dir', str(data)], env=env,
+            acp = subprocess.Popen([bridge, '--shellboy', str(adapter), '--data-dir', str(data)], env=dict(env, PATH=f'{git_bin}{os.pathsep}{env["PATH"]}'),
                                    stdin=subprocess.PIPE, stdout=writer)
         output_parked = threading.Event()
         def after_frame(frame):
@@ -423,6 +513,7 @@ os.execv(core, [core, *argv])
                 break
             assert frame['params']['sessionId'] == session
             update = frame['params']['update']
+            assert update.get('title') != 'Changed files', update  # non-Git session
             if update['sessionUpdate'] == 'agent_message_chunk':
                 text += update['content']['text']
                 if text == 'ACP saved ':
@@ -1058,6 +1149,96 @@ os.execv(core, [core, *argv])
             after_close = rx()
             assert after_close['id'] == 41 and 'result' in after_close, after_close
             print('ACP buffer reply handling: passed (local refusals, shared request ID, busy until reply, late reply after Close)')
+
+        repo = root / 'git-project'
+        repo.mkdir()
+        def git(*args):
+            return subprocess.run(['git', *args], cwd=repo, env=env, timeout=10,
+                                  capture_output=True, check=True).stdout
+        git('init', '-q')
+        (repo / 'tracked.txt').write_text('initial commit\n')
+        (repo / 'removed.txt').write_text('tracked deletion\n')
+        git('add', 'tracked.txt', 'removed.txt')
+        git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test',
+            'commit', '-qm', 'Fixture baseline')
+        (repo / 'tracked.txt').write_text('pre-prompt dirty\n')
+        (repo / 'edited.txt').write_text('untracked before\n')
+        (repo / 'kind.txt').write_text('regular before\n')
+        (repo / 'untouched.txt').write_text('leave alone\n')
+        (repo / 'removed-untracked.txt').write_text('untracked deletion\n')
+        tx('session/new', dict(cwd=str(repo), mcpServers=[]), 33)
+        opened = rx()
+        assert opened['id'] == 33, opened
+        session = opened['result']['sessionId']
+        terminal_thread.write_text(session)
+        arm_git.touch()
+        prompt(34, 'ACP Git changes fixture')
+        assert display_frames.get(timeout=10) == 'held'
+        # Git reaches this gate even while terminal History presentation is held.
+        assert git_frames.get(timeout=10) == 'inventory ready'
+        (repo / 'after-settlement.txt').write_text('after end observation\n')
+        os.write(display_gate, b'1')
+        # Conversely, the saved answer must reach ACP while Git is still held.
+        answer = ''
+        while 'ACP saved answer' not in answer:
+            frame = rx()
+            assert frame.get('method') == 'session/update' and frame['params']['sessionId'] == session, frame
+            update = frame['params']['update']
+            assert update.get('title') != 'Changed files', update
+            if update['sessionUpdate'] == 'agent_message_chunk':
+                answer += update['content']['text']
+        os.write(git_gate, b'1')
+        reports = []
+        while True:
+            frame = rx()
+            if frame.get('id') == 34:
+                assert frame['result']['stopReason'] == 'end_turn', frame
+                break
+            assert frame['params']['sessionId'] == session, frame
+            update = frame['params']['update']
+            if update.get('title') == 'Changed files':
+                reports.append(update)
+        assert len(reports) == 1, reports
+        report = reports[0]
+        assert report['sessionUpdate'] == 'tool_call' and report['status'] == 'completed', report
+        paths = {pathlib.Path(loc['path']) for loc in report['locations']}
+        assert paths == {repo.resolve() / name for name in (
+            'tracked.txt', 'new file.txt', 'edited.txt', 'removed.txt', 'removed-untracked.txt',
+            'binary.dat', 'large.txt', 'kind.txt')}, paths
+        diffs = {pathlib.Path(item['path']).name: (item['oldText'], item['newText'])
+                 for item in report['content'] if item['type'] == 'diff'}
+        assert diffs == {'tracked.txt': ('pre-prompt dirty\n', 'after\n'),
+                         'new file.txt': (None, 'new\n')}, diffs
+        deleted = [item['content']['text'] for item in report['content'] if item['type'] == 'content']
+        for name in ('removed.txt', 'removed-untracked.txt'):
+            assert any(name in text for text in deleted), deleted
+        # Both NUL-delimited Git inventories exceed the read cap before ACP
+        # serialization, as does the set of full locations and deletion notes.
+        many = repo / 'many'
+        many.mkdir()
+        for i in range(5400):
+            (many / f'{i:04d}-'.ljust(200, 'x')).touch()
+        git('add', 'many')
+        git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test',
+            'commit', '-qm', 'Many tracked files')
+        prompt(35, 'ACP Git large report fixture')
+        reports = []
+        while True:
+            frame = rx()
+            if frame.get('id') == 35:
+                assert frame['result']['stopReason'] == 'end_turn', frame
+                break
+            if frame['params']['update'].get('title') == 'Changed files':
+                reports.append(frame)
+        assert len(reports) == 1 and len(json.dumps(reports[0], separators=(',', ':')).encode()) < 1048576
+        partial = reports[0]['params']['update']
+        locations = {pathlib.Path(row['path']).relative_to(repo.resolve()) for row in partial['locations']}
+        assert locations and len(locations) < 10800
+        assert all(loc.parent.name in ('many', 'new-many') and len(loc.name) == 200 for loc in locations)
+        deleted_paths = {loc.as_posix() for loc in locations if loc.parent.name == 'many'}
+        notes = [row['content']['text'] for row in partial['content'] if row['type'] == 'content']
+        assert deleted_paths and all(any(path in note for note in notes) for path in deleted_paths)
+        assert any(note.strip() and not any(path in note for path in deleted_paths) for note in notes), 'missing size notice'
         acp.stdin.close()
         assert acp.wait(timeout=10) == 0
         targets = [json.loads(line) for line in interrupts.read_text().splitlines()]
@@ -1072,6 +1253,10 @@ os.execv(core, [core, *argv])
         print('ACP mock client: 1 passed (project list, bounded load, close, resume, live output, embedded context, saved History, forms, held-display dismissal, stale discovery, blocked dismissal, queued withdrawal, admission-wins, later page, validation Cancel, dispatched Cancel, terminal dismissal, watch recovery with display held, offer-read recovery, pre-dispatch validation failure)')
     finally:
         resume_output.set()
+        if git_gate is not None:
+            os.close(git_gate)
+        if display_gate is not None:
+            os.close(display_gate)
         allow_answer.set()
         allow_queue.set()
         allow_dequeued.set()

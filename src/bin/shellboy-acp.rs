@@ -1,4 +1,6 @@
-//! ACP v1 over stdio, backed only by the local Shellboy CLI.
+//! ACP v1 over stdio, backed by the local Shellboy CLI and Git worktree observations.
+#[path = "acp/diffs.rs"]
+mod diffs;
 #[cfg(unix)]
 #[path = "acp/editor.rs"]
 mod editor;
@@ -151,6 +153,7 @@ enum Session {
     },
     Open {
         generation: Arc<u64>,
+        cwd: PathBuf,
         prompt: Option<ActivePrompt>,
         #[cfg(unix)]
         _editor: Option<shellboy_cgi::editor_channel::SessionSocket>,
@@ -160,7 +163,11 @@ enum Session {
 }
 
 impl Session {
-    fn open(generation: Arc<u64>, #[cfg(unix)] context: editor::Session) -> (Self, bool) {
+    fn open(
+        generation: Arc<u64>,
+        cwd: PathBuf,
+        #[cfg(unix)] context: editor::Session,
+    ) -> (Self, bool) {
         #[cfg(unix)]
         let replies = context.calls.scope(*generation);
         #[cfg(unix)]
@@ -180,6 +187,7 @@ impl Session {
         (
             Self::Open {
                 generation,
+                cwd,
                 prompt: None,
                 #[cfg(unix)]
                 _editor: editor,
@@ -285,6 +293,11 @@ struct Client {
 
 type ProjectRoot = Option<PathBuf>;
 
+struct SessionPaths {
+    cwd: PathBuf,
+    root: ProjectRoot,
+}
+
 async fn project_root(p: &Value) -> ProjectRoot {
     #[cfg(unix)]
     {
@@ -305,8 +318,8 @@ async fn project_root(p: &Value) -> ProjectRoot {
 // Core effects that change routing state return here before their ACP reply.
 enum Effect {
     Initialize(Value, Result<Client>),
-    Open(Value, Arc<u64>, Result<(String, ProjectRoot)>),
-    Attach(Value, String, u64, Result<ProjectRoot>),
+    Open(Value, Arc<u64>, Result<(String, SessionPaths)>),
+    Attach(Value, String, u64, Result<SessionPaths>),
     Prompt(Value, String, u64, Result<Value>),
 }
 
@@ -343,13 +356,19 @@ async fn initialize(args: &Args, p: &Value) -> Result<Client> {
     })
 }
 
-async fn open(args: &Args, p: &Value) -> Result<(String, ProjectRoot)> {
+async fn open(args: &Args, p: &Value) -> Result<(String, SessionPaths)> {
     let cwd = string(p, "cwd")?;
     if !std::path::Path::new(cwd).is_absolute() {
         return Err("Session cwd must be absolute".into());
     }
     let result = args.cli(&["thread", "create", "--cwd", cwd], None).await?;
-    Ok((string(&result, "thread_id")?.into(), project_root(p).await))
+    Ok((
+        string(&result, "thread_id")?.into(),
+        SessionPaths {
+            cwd: cwd.into(),
+            root: project_root(p).await,
+        },
+    ))
 }
 
 async fn serve(args: Args, out: Output) -> Result<()> {
@@ -367,12 +386,14 @@ async fn serve(args: Args, out: Output) -> Result<()> {
     let enter_open = |sessions: &mut HashMap<String, Session>,
                       generation: &Arc<u64>,
                       thread: &str,
-                      root: ProjectRoot,
+                      paths: SessionPaths,
                       client: &Client| {
+        let SessionPaths { cwd, root } = paths;
         #[cfg(not(unix))]
         let _ = (thread, root, client);
         let (session, unavailable) = Session::open(
             generation.clone(),
+            cwd,
             #[cfg(unix)]
             editor::Session {
                 thread: thread.into(),
@@ -576,9 +597,9 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                         let result = tokio::select! {
                             _ = detached => Err("ACP session closed".into()),
                             result = async {
-                                lifecycle::existing(&args, &p, &thread).await?;
+                                let cwd = lifecycle::existing(&args, &p, &thread).await?;
                                 if load { lifecycle::replay(&args, &out, &thread, notices).await?; }
-                                Ok(project_root(&p).await)
+                                Ok(SessionPaths { cwd, root: project_root(&p).await })
                             } => result,
                         };
                         Effect::Attach(id, thread, g, result)
@@ -597,10 +618,13 @@ async fn serve(args: Args, out: Output) -> Result<()> {
             "session/prompt" if client.is_some() => {
                 let start = (|| {
                     let thread = string(p, "sessionId")?.to_owned();
-                    let (generation, prompt) = match sessions.get_mut(&thread) {
+                    let (generation, cwd, prompt) = match sessions.get_mut(&thread) {
                         Some(Session::Open {
-                            generation, prompt, ..
-                        }) => (generation, prompt),
+                            generation,
+                            cwd,
+                            prompt,
+                            ..
+                        }) => (generation, cwd, prompt),
                         Some(Session::Opening { .. }) => {
                             return Err("This session is already opening".into());
                         }
@@ -626,6 +650,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                         thread,
                         g,
                         scoped,
+                        cwd.clone(),
                         composed,
                         detached,
                         cancelled,
@@ -633,7 +658,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                     ))
                 })();
                 match start {
-                    Ok((thread, g, scoped, composed, detached, cancelled, prompt_id)) => {
+                    Ok((thread, g, scoped, cwd, composed, detached, cancelled, prompt_id)) => {
                         let client = client.as_ref().expect("initialized");
                         let (label, terminal, form) =
                             (client.label.clone(), client.terminal, client.form);
@@ -652,7 +677,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                                 prompt_id,
                                 cancelled,
                             );
-                            let _ = finished.send(actor.run(&label, composed).await);
+                            let _ = finished.send(actor.run(&label, composed, &cwd).await);
                         });
                         effects.spawn(async move {
                             let result = tokio::select! {

@@ -402,6 +402,7 @@ async fn observe(
     terminal: bool,
     admission: Admission,
     progress: watch::Sender<u64>,
+    snapshot: Option<super::diffs::Snapshot>,
 ) -> Result<Value> {
     let Admission {
         turn,
@@ -423,31 +424,52 @@ async fn observe(
         if state["turn_id"] != *turn || state["thread_id"] != thread {
             return Err("Turn ownership changed".into());
         }
-        display.live(&event, args, turn).await?;
-        display.cut(args, turn, &event).await?;
-        match state["state"].as_str() {
-            Some("completed" | "stopped") => {
-                if let Some(node) = state["end_message_node_id"].as_str() {
-                    display.saved(args, &json!({"node_id":node})).await?;
+        let state_name = state["state"].as_str();
+        let finished = matches!(state_name, Some("completed" | "stopped"));
+        let settled = finished || state_name == Some("failed");
+        let cancelled = state_name == Some("stopped");
+        let present = async {
+            display.live(&event, args, turn).await?;
+            display.cut(args, turn, &event).await?;
+            if finished && let Some(node) = state["end_message_node_id"].as_str() {
+                display.saved(args, &json!({"node_id":node})).await?;
+            }
+            if cancelled {
+                let active = display
+                    .shells
+                    .iter()
+                    .filter(|(_, s)| !s.background && !s.closed)
+                    .map(|(id, _)| id.clone())
+                    .collect::<Vec<_>>();
+                for id in active {
+                    display
+                        .finish_shell(&id, "failed", &Value::Null, true)
+                        .await?;
                 }
-                let cancelled = state["state"] == "stopped";
-                if cancelled {
-                    let active = display
-                        .shells
-                        .iter()
-                        .filter(|(_, s)| !s.background && !s.closed)
-                        .map(|(id, _)| id.clone())
-                        .collect::<Vec<_>>();
-                    for id in active {
-                        display
-                            .finish_shell(&id, "failed", &Value::Null, true)
-                            .await?;
-                    }
+            }
+            Ok::<_, String>(())
+        };
+        let report = if settled && let Some(snapshot) = &snapshot {
+            // Start observing at settlement, but don't gate existing updates on Git.
+            // Both effects belong to this prompt and are dropped on session Close.
+            let (report, ()) = tokio::try_join!(biased;
+                async { Ok(snapshot.report(thread, turn).await) },
+                present,
+            )?;
+            report
+        } else {
+            present.await?;
+            None
+        };
+        match state_name {
+            Some("completed" | "stopped" | "failed") => {
+                if let Some(report) = report {
+                    send(out, report).await?;
+                }
+                if state["state"] == "failed" {
+                    return Err("Shellboy Turn failed; see the saved Turn in Shellboy".into());
                 }
                 return Ok(json!({"stopReason":if cancelled { "cancelled" } else { "end_turn" }}));
-            }
-            Some("failed") => {
-                return Err("Shellboy Turn failed; see the saved Turn in Shellboy".into());
             }
             Some("recovery_wait") => {
                 return Err(
@@ -1285,7 +1307,19 @@ impl Actor {
         Ok(None)
     }
 
-    pub async fn run(mut self, label: &str, prompt: Prompt) -> Result<Value> {
+    pub async fn run(
+        mut self,
+        label: &str,
+        prompt: Prompt,
+        cwd: &std::path::Path,
+    ) -> Result<Value> {
+        let mut snapshot = tokio::select! {
+            biased;
+            cancel = &mut self.cancel => {
+                return if cancel.is_ok() { Ok(cancelled()) } else { Err("ACP session closed".into()) };
+            }
+            snapshot = super::diffs::Snapshot::capture(cwd) => snapshot,
+        };
         let mut state = State::new();
         let mut effects = JoinSet::new();
         let (display_progress, mut progress) = watch::channel(0);
@@ -1315,9 +1349,13 @@ impl Actor {
                             self.terminal,
                         );
                         let progress = display_progress.clone();
+                        let snapshot = snapshot.take();
                         effects.spawn(async move {
                             Ok(Fact::DisplayDone(
-                                observe(&args, &out, &thread, terminal, admission, progress).await,
+                                observe(
+                                    &args, &out, &thread, terminal, admission, progress, snapshot,
+                                )
+                                .await,
                             ))
                         });
                     }
