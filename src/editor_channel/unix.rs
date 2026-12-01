@@ -1,5 +1,7 @@
-use super::FRAME;
-use serde_json::{Value, json};
+use super::{FRAME, TEXT_FRAME, TEXT_LIMIT, failure, frame_fits};
+use serde::Deserialize;
+use serde_json::Value;
+use serde_json::value::RawValue;
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
     future::Future,
@@ -63,29 +65,81 @@ fn same_uid(stream: &UnixStream) -> bool {
         .is_ok_and(|peer| peer.uid() == effective_uid())
 }
 
-fn encode_frame(value: &Value) -> io::Result<Vec<u8>> {
+fn encode_frame(value: &Value, limit: usize) -> io::Result<Vec<u8>> {
     let mut bytes = serde_json::to_vec(value)?;
     bytes.push(b'\n');
-    if bytes.len() > FRAME {
+    if bytes.len() > limit {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(bytes)
 }
 
-async fn read_frame(reader: &mut (impl AsyncBufRead + Unpin)) -> io::Result<Value> {
-    let mut bytes = Vec::new();
-    reader
-        .take(FRAME as u64)
-        .read_until(b'\n', &mut bytes)
-        .await?;
-    match bytes.strip_suffix(b"\n") {
-        Some(json) => Ok(serde_json::from_slice(json)?),
-        None if bytes.len() == FRAME => Err(io::ErrorKind::InvalidData.into()),
-        None => Err(io::ErrorKind::UnexpectedEof.into()),
+fn request_limit(value: &Value) -> usize {
+    if value["method"] == "write" {
+        TEXT_FRAME
+    } else {
+        FRAME
     }
 }
 
-async fn exchange(mut stream: UnixStream, frame: &[u8]) -> Result<Value, &'static str> {
+#[derive(Deserialize)]
+struct WriteFrame<'a> {
+    #[serde(borrow)]
+    params: WriteParams<'a>,
+}
+
+#[derive(Deserialize)]
+struct WriteParams<'a> {
+    #[serde(borrow)]
+    content: &'a RawValue,
+}
+
+fn validate_request(raw: &[u8], request: &Value) -> Result<(), &'static str> {
+    if request["method"] == "write" {
+        let content = request["params"]["content"]
+            .as_str()
+            .ok_or("invalid_request")?;
+        let write: WriteFrame<'_> = serde_json::from_slice(raw).map_err(|_| "invalid_request")?;
+        if !frame_fits(raw, Some(write.params.content)) {
+            return Err("invalid_request");
+        }
+        if content.len() > TEXT_LIMIT {
+            return Err("buffer_too_large");
+        }
+    } else if !frame_fits(raw, None) {
+        return Err("invalid_request");
+    }
+    Ok(())
+}
+
+fn reply_limit(value: &Value) -> usize {
+    if value["method"] == "read" {
+        TEXT_FRAME
+    } else {
+        FRAME
+    }
+}
+
+async fn read_frame(reader: &mut (impl AsyncBufRead + Unpin), limit: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader
+        .take(limit as u64)
+        .read_until(b'\n', &mut bytes)
+        .await?;
+    if bytes.ends_with(b"\n") {
+        Ok(bytes)
+    } else if bytes.len() == limit {
+        Err(io::ErrorKind::InvalidData.into())
+    } else {
+        Err(io::ErrorKind::UnexpectedEof.into())
+    }
+}
+
+async fn exchange(
+    mut stream: UnixStream,
+    frame: &[u8],
+    limit: usize,
+) -> Result<Value, &'static str> {
     timeout(FRAME_WATCHDOG, stream.write_all(frame))
         .await
         .map_err(|_| "no_editor")?
@@ -100,10 +154,11 @@ async fn exchange(mut stream: UnixStream, frame: &[u8]) -> Result<Value, &'stati
     {
         return Err("reply_unknown");
     }
-    let reply = timeout(FRAME_WATCHDOG, read_frame(&mut reader))
+    let raw = timeout(FRAME_WATCHDOG, read_frame(&mut reader, limit))
         .await
         .map_err(|_| "reply_unknown")?
         .map_err(|_| "reply_unknown")?;
+    let reply: Value = serde_json::from_slice(&raw).map_err(|_| "reply_unknown")?;
     if reply["ok"] == true || (reply["ok"] == false && reply["error"]["code"].is_string()) {
         Ok(reply)
     } else {
@@ -118,9 +173,14 @@ where
 {
     let (reader, mut writer) = stream.split();
     let mut reader = BufReader::new(reader);
-    let request = match timeout(FRAME_WATCHDOG, read_frame(&mut reader)).await? {
-        Ok(request) => Some(request),
-        Err(error) if error.kind() == io::ErrorKind::InvalidData => None,
+    let request = match timeout(FRAME_WATCHDOG, read_frame(&mut reader, TEXT_FRAME)).await? {
+        Ok(raw) => serde_json::from_slice(&raw)
+            .map_err(|_| "invalid_request")
+            .and_then(|request| {
+                validate_request(&raw, &request)?;
+                Ok(request)
+            }),
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => Err("invalid_request"),
         Err(error) => return Err(error),
     };
     tokio::select! {
@@ -128,17 +188,21 @@ where
         // EOF cancels the in-flight dispatch; a second frame is not allowed either.
         _ = reader.read_u8() => Ok(()),
         result = async {
-            let reply = match request {
-                Some(request) => dispatch(request).await,
-                None => json!({"ok":false,"error":{"code":"invalid_request"}}),
+            let (reply, limit) = match request {
+                Ok(request) => {
+                    let limit = reply_limit(&request);
+                    (dispatch(request).await, limit)
+                }
+                Err(code) => (failure(code), FRAME),
             };
-            timeout(FRAME_WATCHDOG, writer.write_all(&encode_frame(&reply)?)).await?
+            timeout(FRAME_WATCHDOG, writer.write_all(&encode_frame(&reply, limit)?)).await?
         } => result,
     }
 }
 
 pub(super) async fn request(value: Value) -> Result<Value, &'static str> {
-    let frame = encode_frame(&value).map_err(|_| "invalid_request")?;
+    let frame = encode_frame(&value, request_limit(&value)).map_err(|_| "invalid_request")?;
+    validate_request(&frame, &value)?;
     let stream = async {
         let thread = std::env::var("SHELLBOY_THREAD_ID").map_err(io::Error::other)?;
         let (dir, _) = directory(false)?;
@@ -150,7 +214,7 @@ pub(super) async fn request(value: Value) -> Result<Value, &'static str> {
     }
     .await
     .map_err(|_: io::Error| "no_editor")?;
-    exchange(stream, &frame).await
+    exchange(stream, &frame, reply_limit(&value)).await
 }
 
 pub struct SessionSocket {
@@ -227,6 +291,7 @@ impl Drop for SessionSocket {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     const FIRST: &str = "00000000-0000-4000-8000-000000000001";
     const SECOND: &str = "00000000-0000-4000-8000-000000000002";
@@ -236,14 +301,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn write_text_allowance_cannot_pay_for_control_padding() {
+        let (server, client) = UnixStream::pair().unwrap();
+        let dispatch = |_| async { panic!("oversized control envelope was dispatched") };
+        let mut raw = br#"{"method":"write","params":{"path":"file","content":"x"}}"#.to_vec();
+        raw.extend(std::iter::repeat_n(b' ', FRAME));
+        raw.push(b'\n');
+        let (served, reply) = timeout(FRAME_WATCHDOG * 4, async {
+            tokio::join!(
+                serve_request(server, &dispatch),
+                exchange(client, &raw, FRAME)
+            )
+        })
+        .await
+        .unwrap();
+        served.unwrap();
+        assert_eq!(reply.unwrap(), failure("invalid_request"));
+    }
+
+    #[tokio::test]
     async fn newline_request_gets_a_newline_reply_without_eof() {
         let (mut peer, client) = UnixStream::pair().unwrap();
         let request = json!({"method":"ping"});
-        let raw = encode_frame(&request).unwrap();
-        let exchange = exchange(client, &raw);
+        let raw = encode_frame(&request, FRAME).unwrap();
+        let exchange = exchange(client, &raw, FRAME);
         let server = async {
             let mut reader = BufReader::new(&mut peer);
-            assert_eq!(read_frame(&mut reader).await.unwrap(), request);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&read_frame(&mut reader, FRAME).await.unwrap())
+                    .unwrap(),
+                request
+            );
             let mut byte = [0u8];
             assert_eq!(
                 peer.try_read(&mut byte).unwrap_err().kind(),
@@ -276,7 +364,7 @@ mod tests {
         let (served, reply, ()) = timeout(FRAME_WATCHDOG * 4, async {
             tokio::join!(
                 serve_request(server, &dispatch),
-                exchange(client, b"{}\n"),
+                exchange(client, b"{}\n", FRAME),
                 advance
             )
         })
@@ -291,7 +379,12 @@ mod tests {
         let (mut server, client) = UnixStream::pair().unwrap();
         let peer = async {
             assert_eq!(
-                read_frame(&mut BufReader::new(&mut server)).await.unwrap(),
+                serde_json::from_slice::<Value>(
+                    &read_frame(&mut BufReader::new(&mut server), FRAME)
+                        .await
+                        .unwrap()
+                )
+                .unwrap(),
                 json!({})
             );
             server.write_all(b"{").await.unwrap();
@@ -302,7 +395,7 @@ mod tests {
             );
         };
         let (reply, ()) = timeout(FRAME_WATCHDOG * 4, async {
-            tokio::join!(exchange(client, b"{}\n"), peer)
+            tokio::join!(exchange(client, b"{}\n", FRAME), peer)
         })
         .await
         .unwrap();

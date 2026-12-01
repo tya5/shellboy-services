@@ -6,6 +6,7 @@ import os
 import pathlib
 import queue
 import shlex
+
 import subprocess
 import sys
 import tempfile
@@ -319,7 +320,8 @@ os.execv(core, [core, *argv])
         def prompt(id, text):
             tx('session/prompt', dict(sessionId=session, prompt=[dict(type='text', text=text)]), id)
         tx('initialize', dict(protocolVersion=1, clientInfo=dict(name='Zed', version='1.30.2'),
-                              clientCapabilities={'_meta': {'terminal_output': True}, 'session': {'notices': {}}, 'elicitation': {'form': {}}}), 1)
+                              clientCapabilities={'_meta': {'terminal_output': True}, 'session': {'notices': {}},
+                                                  'elicitation': {'form': {}}, 'fs': {'readTextFile': True, 'writeTextFile': True}}), 1)
         init = rx()
         assert init['id'] == 1 and init['result']['protocolVersion'] == 1
         assert init['result']['agentCapabilities']['loadSession']
@@ -839,6 +841,52 @@ os.execv(core, [core, *argv])
             assert rx() == dict(jsonrpc='2.0', id=37, result={})
             check_no_editor(unrelated)
             assert ping(session) == (0, {'ok': True})
+            buffer = project / 'buffer.txt'
+            buffer.write_text('saved to disk')
+            def editor_env(thread):
+                return dict(env, SHELLBOY_THREAD_ID=thread)
+            def run_editor(*args, thread=session, **kwargs):
+                return subprocess.run([editor, *args], env=editor_env(thread), cwd=project,
+                                      capture_output=True, timeout=10, **kwargs)
+            def edit_exchange(args, method, params, result, content=None):
+                with subprocess.Popen([editor, *args], env=editor_env(session), cwd=project,
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE) as pending:
+                    try:
+                        if content is not None:
+                            pending.stdin.write(content)
+                        pending.stdin.close()
+                        pending.stdin = None
+                        call = rx()
+                        assert call['method'] == method, call
+                        assert call['params'] == dict(sessionId=session, **params), call
+                        acp.stdin.write((json.dumps(dict(jsonrpc='2.0', id=call['id'], result=result))+'\n').encode())
+                        acp.stdin.flush()
+                        stdout, _ = pending.communicate(timeout=10)
+                        return pending.returncode, json.loads(stdout)
+                    finally:
+                        if pending.poll() is None:
+                            pending.kill()
+            path = str(buffer.resolve())
+            unsaved = 'unsaved in editor\n' + ('\t\x01' * (256 * 1024))
+            assert edit_exchange(['read', 'buffer.txt', '--line', '2', '--limit', '400'],
+                                 'fs/read_text_file', dict(path=path, line=2, limit=400),
+                                 dict(content=unsaved)) == (0, dict(ok=True, content=unsaved))
+            new = 'new buffer text\n' * 400
+            assert edit_exchange(['write', 'buffer.txt'], 'fs/write_text_file',
+                                 dict(path=path, content=new), {}, new.encode()) == (0, dict(ok=True))
+            assert buffer.read_text() == 'saved to disk'
+            refused = run_editor('read', '../config.toml')
+            assert refused.returncode != 0 and json.loads(refused.stdout)['error']['code'] == 'path_outside_session'
+            alias = project / 'alias'
+            alias.symlink_to(config)
+            refused = run_editor('read', 'alias')
+            assert refused.returncode != 0 and json.loads(refused.stdout)['error']['code'] == 'path_outside_session'
+            limit = 1024 * 1024
+            refused = run_editor('write', 'buffer.txt', input=b'a' * (limit + 1))
+            assert refused.returncode != 0 and json.loads(refused.stdout)['error']['code'] == 'buffer_too_large'
+            code, reply = edit_exchange(['read', 'buffer.txt'], 'fs/read_text_file', dict(path=path),
+                                        dict(content=('a' * limit) + '\nsecond'))
+            assert code != 0 and reply['error'] == dict(code='buffer_too_large', line_count=2), reply
             second = subprocess.Popen([bridge, '--shellboy', str(adapter), '--data-dir', str(data)],
                                       env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
             try:
@@ -849,11 +897,18 @@ os.execv(core, [core, *argv])
                     second.stdin.flush()
                     reply = duplicate_output.get(timeout=10)
                     assert reply['id'] == id and 'result' in reply, reply
+                    return reply['result']
                 duplicate_request('initialize', dict(protocolVersion=1, clientCapabilities={
                     'session': {'notices': {}}, 'plan': {}}), 1)
                 duplicate_request('session/resume', attach, 2)
                 notice = duplicate_output.get(timeout=10)['params']
                 assert notice['sessionId'] == session and notice['update']['sessionUpdate'] == 'notice'
+                # A separate Thread on the client that did not advertise fs.
+                no_fs = duplicate_request('session/new', dict(cwd=str(project), mcpServers=[]), 4)['sessionId']
+                for args, kwargs in [(('read', 'buffer.txt'), {}), (('write', 'buffer.txt'), {'input': b'not sent'})]:
+                    refused = run_editor(*args, thread=no_fs, **kwargs)
+                    assert refused.returncode != 0 and json.loads(refused.stdout)['error']['code'] == 'unsupported_capability'
+                duplicate_request('session/close', dict(sessionId=no_fs), 5)
                 duplicate_request('session/close', dict(sessionId=session), 3)
                 tx('session/close', dict(sessionId=external_to_project), 62)
                 assert rx() == dict(jsonrpc='2.0', id=62, result={})
@@ -886,7 +941,62 @@ os.execv(core, [core, *argv])
             code, reply = publish_plan(session, first_plan)
             assert code != 0 and reply['error']['code'] == 'no_editor', (code, reply)
             print('ACP plan: 1 passed (complete replacement, clear, capability negotiation, and closed session)')
+            print('Editor buffers: 1 passed (unsaved text, delegated write, capabilities, root and size refusals)')
             print('Editor channel: 1 passed (real Thread shell ping, independent routing, duplicate refusal, and no_editor)')
+            tx('session/resume', attach, 38)
+            assert rx() == dict(jsonrpc='2.0', id=38, result={})
+            for operation, result in [
+                ('write', dict(padding='x' * (8 * 1024))),
+                ('read', dict(content='x', padding='x' * (8 * 1024))),
+            ]:
+                assert edit_exchange([operation, 'buffer.txt'], f'fs/{operation}_text_file',
+                                     dict(path=path, **({'content': ''} if operation == 'write' else {})),
+                                     result) == (1, dict(ok=False, error=dict(code='invalid_editor_response')))
+            # Once ping is served the disconnected caller is no longer holding the listener.
+            with subprocess.Popen([editor, 'read', 'buffer.txt'], env=editor_env(session),
+                                  cwd=project, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE) as pending:
+                try:
+                    late = rx()
+                    assert late['method'] == 'fs/read_text_file', late
+                    tx('session/list', {}, late['id'])
+                    request_reply = rx()
+                    assert request_reply['id'] == late['id'] and 'result' in request_reply, request_reply
+                finally:
+                    if pending.poll() is None:
+                        pending.kill()
+                    pending.wait(timeout=10)
+            assert ping(session) == (0, {'ok': True})
+            busy = run_editor('read', 'buffer.txt')
+            assert busy.returncode != 0 and json.loads(busy.stdout)['error']['code'] == 'editor_busy'
+            response = dict(jsonrpc='2.0', id=late['id'], result=dict(content=unsaved))
+            acp.stdin.write((json.dumps(response) + '\n').encode())
+            acp.stdin.flush()
+            tx('session/list', {}, 40)
+            assert rx()['id'] == 40
+            assert edit_exchange(['read', 'buffer.txt'], 'fs/read_text_file', dict(path=path),
+                                 dict(content='fresh read')) == (0, dict(ok=True, content='fresh read'))
+            with subprocess.Popen([editor, 'read', 'buffer.txt'], env=editor_env(session),
+                                  cwd=project, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE) as pending:
+                try:
+                    late = rx()
+                    assert late['method'] == 'fs/read_text_file', late
+                    tx('session/close', dict(sessionId=session), 39)
+                    assert rx() == dict(jsonrpc='2.0', id=39, result={})
+                    pending.communicate(timeout=10)
+                    assert pending.returncode != 0
+                finally:
+                    if pending.poll() is None:
+                        pending.kill()
+                    pending.wait(timeout=10)
+            response['id'] = late['id']
+            acp.stdin.write((json.dumps(response) + '\n').encode())
+            acp.stdin.flush()
+            tx('session/list', {}, 41)
+            after_close = rx()
+            assert after_close['id'] == 41 and 'result' in after_close, after_close
+            print('ACP buffer reply handling: passed (local refusals, shared request ID, busy until reply, late reply after Close)')
         acp.stdin.close()
         assert acp.wait(timeout=10) == 0
         targets = [json.loads(line) for line in interrupts.read_text().splitlines()]

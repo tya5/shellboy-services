@@ -53,8 +53,8 @@ Core v0.20.0 (IPC 71) のオーナーを先に起動してください。Zed の
 ```
 
 Open a local project, choose **Shellboy** as the external agent, and start a
-new conversation. Save editor buffers before asking; the owner works with the
-filesystem, not live editor buffers. If the owner is unavailable, start it
+new conversation. For unsaved text, use the editor buffer commands below.
+If the owner is unavailable, start it
 explicitly rather than switching data directories. The bridge does not start
 or stop the owner. It does not add a command approval layer or expose editor
 terminals to the owner. It does not forward MCP servers or accept attachments.
@@ -68,8 +68,8 @@ prompts. Closing the ACP session drops its watch without interrupting the Turn o
 stopping the Run. If the bridge received Stop before Close, it still sends one
 interrupt for that prompt's exact Turn. The Thread remains available.
 
-ローカルプロジェクトで外部エージェントの **Shellboy** を選びます。オーナーが
-扱うのはディスク上のファイルなので、先に保存してください。セッション一覧には、
+ローカルプロジェクトで外部エージェントの **Shellboy** を選びます。未保存のテキストは
+後述のエディターバッファコマンドで扱えます。セッション一覧には、
 保存済みの作業ディレクトリが一致する未アーカイブの Thread が表示されます。
 `session/load` は履歴の末尾 64 項目からテキストの抜粋を送信し、`session/resume`
 は履歴を再生せずに続きの依頼を処理します。古い履歴や全文は Shellboy で確認
@@ -135,7 +135,7 @@ Turn に対して受領済みのキャンセルは終了後も実行され、新
 Run `shellboy-editor ping` from a Thread's shell. While a local ACP session
 owns that Thread's editor channel, it returns `{"ok":true}`. If no channel
 is available, the command exits nonzero with `error.code: "no_editor"`; use
-ordinary files instead. Windows returns the same refusal. Buffer commands are not implemented here.
+ordinary files instead. Windows returns the same refusal.
 
 The bridge owns a Unix socket under `/tmp/shellboy-editor-UID` until the ACP
 session closes. The directory must be owned by the effective UID with mode
@@ -146,7 +146,8 @@ it over and receives one notice. Each Thread has its own claim lock. Close
 removes the socket and releases the lock; the empty lock file is reused.
 
 Each exchange uses one newline-terminated JSON request and one newline-terminated
-JSON reply, at most 4,096 bytes each including the newline. The client keeps its
+JSON reply. Each control frame is at most 4,096 bytes including its newline.
+The client keeps its
 write half open while waiting for the reply; EOF cancels a pending request.
 The two-second watchdog bounds request intake and frame writes, and bounds
 reply reads once the first byte arrives. It does not limit dispatch or the
@@ -155,7 +156,7 @@ wait for a reply to begin.
 Thread のシェルで `shellboy-editor ping` を実行します。ローカルの ACP セッションが
 その Thread のチャネルを所有していれば `{"ok":true}` を返します。利用できない場合は
 `error.code: "no_editor"` と非ゼロの終了コードを返すため、通常のファイル操作を
-使ってください。Windows も同じ結果を返します。バッファ用のコマンドはありません。
+使ってください。Windows も同じ結果を返します。
 
 Unix ソケットは `/tmp/shellboy-editor-UID` にあり、ACP セッションを閉じるまでブリッジが
 所有します。ディレクトリは実効 UID の所有で、モードは `0700` が必要です。Core が渡す
@@ -165,8 +166,9 @@ Unix ソケットは `/tmp/shellboy-editor-UID` にあり、ACP セッション�
 独立しています。セッションを閉じるとソケットを削除してロックを解放し、空のロック
 ファイルは次回再利用します。
 
-要求と応答はそれぞれ改行で終わる JSON 1 件です。改行を含めて各 4,096 バイトが
-上限です。クライアントは応答を待つ間は書き込み側を閉じません。EOF を受け取ると
+要求と応答はそれぞれ改行で終わる JSON 1 件です。制御フレームは改行を含めて
+各 4,096 バイトが上限です。本文には別の上限があります。クライアントは応答を待つ間は
+書き込み側を閉じません。EOF を受け取ると
 処理中の要求を中止します。要求の読み取りとフレームの書き込みには 2 秒の上限が
 あります。応答の読み取りは先頭のバイトを受け取ってから 2 秒が上限です。要求の処理や
 応答が始まるまでの待ち時間には、この上限は適用されません。
@@ -204,6 +206,49 @@ JSON の外枠も含めて、チャネルの上限である 4,096 バイト以�
 同じ更新を自動で再試行しないでください。
 優先度は `high`、`medium`、`low`、状態は `pending`、`in_progress`、`completed` です。
 計画は Core の履歴に保存されず、このコマンドでクライアントから編集することもできません。
+## Agent guide: editor buffers / エージェント向け: エディターバッファ
+
+From the Thread shell, prefer `shellboy-editor read PATH [--line N --limit M]`
+when the editor may contain unsaved changes. Successful reads put the exact
+text in the JSON `content` field. Use `shellboy-editor write PATH` with the
+complete UTF-8 replacement on stdin when changes should appear in the editor.
+The editor decides whether to ask for confirmation and whether to accept a write.
+A refusal is not permission to bypass that confirmation with a disk write.
+`reply_unknown` means the editor may have received the operation; do not
+automatically repeat a write.
+
+Relative paths start at the shell's current directory; the resolved file (or
+existing parent for a new file) must be inside the session project. The commands
+never fall back to disk. On `no_editor` or `unsupported_capability`, use ordinary
+filesystem tools for saved text; do not assume that unsaved edits are visible.
+Each text payload is limited to 1 MiB of UTF-8, before JSON escaping. On
+`buffer_too_large`, page reads with `--line` and `--limit`; writes are not chunked.
+Waiting for the editor has no deadline. While a write awaits confirmation,
+later buffer calls and `ping` for the same Thread wait until the operation
+settles or the caller disconnects. Stop can interrupt the shell's wait; it
+does not undo a write the editor already accepted. After a disconnect, new
+buffer calls for that session return `editor_busy` until the editor replies.
+Closing the session discards that outstanding reply registration.
+
+Thread のシェルから、未保存の変更がある可能性がある場合は `shellboy-editor read PATH`
+（必要に応じて `--line N --limit M`）を使います。成功時は JSON の `content` に正確な
+テキストが入ります。エディター上に変更を反映するには、`shellboy-editor write PATH` の
+標準入力に置換後の UTF-8 テキスト全体を渡します。確認と書き込みの許否はエディターが
+決めます。拒否された書き込みをディスク操作で迂回しないでください。
+`reply_unknown` は操作が届いている可能性を示すため、書き込みを自動再試行しないで
+ください。
+
+相対パスはシェルの現在のディレクトリを基準にします。実体のパス（新規ファイルは
+既存の親ディレクトリ）はセッションのプロジェクト内に限ります。自動でディスク操作に
+切り替わることはありません。`no_editor` や `unsupported_capability` の場合は通常の
+ファイル操作で保存済みの内容を扱い、未保存の変更は見えないものとして扱ってください。
+上限は JSON エスケープ前の UTF-8 で 1 MiB です。`buffer_too_large` の場合、読み込みは
+`--line` と `--limit` で分け、書き込みは分割しません。エディターの応答待ちに期限は
+ありません。書き込みの確認中は、同じ Thread の後続のバッファ操作と `ping` も、
+確認が済むか呼び出し元が切断するまで待ちます。停止はシェルの待機を中断しますが、
+エディターが受理済みの書き込みは取り消しません。切断後、エディターが応答するまで、
+同じセッションの新しいバッファ操作は `editor_busy` を返します。セッションを閉じると、
+その応答の待ち受けは解除されます。
 
 ## Verify / 検証
 
