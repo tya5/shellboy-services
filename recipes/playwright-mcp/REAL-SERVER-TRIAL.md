@@ -22,7 +22,7 @@ This records the required configuration/listing check separately from the per-se
 
 ## Compatibility finding
 
-Before the bridge fix, shellboy-mcp hard-coded `2024-11-05`: all three servers accepted it, but Chrome DevTools MCP could use `2025-11-25` when a conforming client requested it. Separate issue: shellboy-services #9. shellboy-mcp now requests `2025-11-25`, validates and reports the selected version, and accepts older supported server responses. After the fix, Chrome DevTools and Context7 selected `2025-11-25`; Playwright selected `2025-06-18` and continued to work. Focused `cargo test --test mcp` passed (2 tests), including a witness for requesting `2025-11-25` and accepting a `2024-11-05` fallback. `cargo fmt --check` could not run: rustfmt is not installed for the pinned stable toolchain.
+Before the bridge fix, shellboy-mcp hard-coded `2024-11-05`: all three servers accepted it, but Chrome DevTools MCP could use `2025-11-25` when a conforming client requested it. Separate issue: shellboy-services #9. shellboy-mcp now requests `2025-11-25`, validates and reports the selected version, and accepts the `2025-06-18`, `2025-03-26`, and `2024-11-05` fallback versions. After the fix, Chrome DevTools and Context7 selected `2025-11-25`; Playwright selected `2025-06-18` and continued to work. Focused `cargo test --test mcp` passed (2 tests), including a witness for requesting `2025-11-25` and accepting a `2024-11-05` fallback. `cargo fmt --check` could not run: rustfmt is not installed for the pinned stable toolchain.
 
 ## HTTP mode boundary
 
