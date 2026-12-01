@@ -360,7 +360,7 @@ sharing it; it may contain prompt text, shell output, and local paths.
 
 ### Editor-provided MCP servers
 
-On macOS, Linux, and Windows, a new ACP session can offer stdio and Streamable HTTP MCP servers for its
+On macOS and Linux, a new ACP session can offer stdio and Streamable HTTP MCP servers for its
 Thread. Put `shellboy-mcp` on the Thread shell's `PATH` to use the bare
 commands `shellboy-mcp list`, `shellboy-mcp list-tools SERVER`, and `shellboy-mcp call SERVER TOOL '{}'`. The model still uses its
 usual shell tool. Legacy HTTP+SSE offers are not supported and do not appear in the list. Load or resume does not restore offers from an earlier session.
@@ -401,7 +401,7 @@ response for that request.
 
 #### 日本語
 
-macOS、Linux、Windows では、新しい ACP セッションでエディターが指定した stdio または Streamable HTTP の MCP
+macOS と Linux では、新しい ACP セッションでエディターが指定した stdio または Streamable HTTP の MCP
 サーバーを、そのスレッドの `shellboy-mcp list` と `call` で利用できます。
 これらのコマンドを使うには、スレッドのシェルの `PATH` に `shellboy-mcp` を
 置いてください。旧方式の HTTP+SSE は未対応です。設定はセッションのメモリにのみ保持し、既存のエディターチャネルで渡します。
