@@ -150,6 +150,17 @@ owns that Thread's editor channel, it returns `{"ok":true}`. If no channel
 is available, the command exits nonzero with `error.code: "no_editor"`; use
 ordinary files instead. Windows returns the same refusal.
 
+For a model-facing quick start on when to use `ping`, `plan`, `read`, and
+`write`, see the [editor channel recipe](../recipes/editor/SKILL.md). It is
+opt-in; installing it does not inject instructions into prompts automatically.
+
+The practical flow is: check `ping` in the current Thread; use `plan` for work
+with several steps; use `read` when unsaved editor text matters; use `write`
+only when the person is working in that editor and accepts its confirmation.
+Without an editor (`no_editor`), use ordinary file tools for saved text. Each
+text payload is limited to 1 MiB of UTF-8. Windows refuses editor-channel
+commands; editor-mediated writes are subject to editor confirmation.
+
 The bridge owns a Unix socket under `/tmp/shellboy-editor-UID` until the ACP
 session closes. The directory must be owned by the effective UID with mode
 `0700`. The CLI routes by Core's `SHELLBOY_THREAD_ID`; that value identifies a
@@ -170,6 +181,18 @@ Thread のシェルで `shellboy-editor ping` を実行します。ローカル�
 その Thread のチャネルを所有していれば `{"ok":true}` を返します。利用できない場合は
 `error.code: "no_editor"` と非ゼロの終了コードを返すため、通常のファイル操作を
 使ってください。Windows も同じ結果を返します。
+
+`ping`、`plan`、`read`、`write` をいつ使うかは、モデル向けの
+[エディターチャネルレシピ](../recipes/editor/SKILL.md)を参照してください。
+このレシピは利用者が明示的に導入するもので、自動的にプロンプトへ指示を追加する
+ものではありません。
+
+基本の流れは、現在の Thread で `ping` を確認し、複数手順の作業では `plan` を使い、
+未保存のテキストが重要な場合に `read` を使うことです。`write` は利用者がその
+エディターで作業しており、エディターの確認を受け入れる場合に限ります。
+`no_editor` の場合は保存済みテキストに通常のファイル操作を使います。テキストの上限は
+UTF-8 で 1 MiB です。Windows のエディターチャネル操作は拒否され、書き込みには
+エディター側の確認が適用されます。
 
 Unix ソケットは `/tmp/shellboy-editor-UID` にあり、ACP セッションを閉じるまでブリッジが
 所有します。ディレクトリは実効 UID の所有で、モードは `0700` が必要です。Core が渡す

@@ -1,0 +1,70 @@
+---
+name: editor-channel
+description: Use an attached editor for plans and unsaved text in the current Shellboy Thread.
+metadata:
+  category: editor
+  platforms: macos,linux
+---
+
+# Use the attached editor
+
+## Purpose
+
+Use the editor channel attached to this Shellboy Thread to publish a plan and read or write its open text buffers. It is optional and Thread-local. It reads unsaved text on request and can request editor-mediated writes; the editor controls confirmation. It does not replace ordinary file tools when there is no editor, and it does not expose editor contents to other Threads.
+
+## Not built
+
+- No automatic prompt injection: install this recipe explicitly if you want the model to follow it.
+- No Windows editor channel; Windows commands refuse with `no_editor`.
+- No disk fallback, write bypass, automatic retry, or guarantee that a published plan was displayed.
+
+## Prerequisites
+
+- A Shellboy Thread with a locally attached editor channel (currently through the ACP bridge).
+- `shellboy-editor` available in that Thread's shell.
+- The target path must resolve inside the editor session's project. Relative paths start in the shell's current directory.
+
+## Questions to ask the person
+
+- Which editor file should be read or changed, and what exact change do you want?
+- Is the editor channel appropriate for this text? A read may expose unsaved content to the model.
+- For a write, confirm the proposed replacement and let the editor's own confirmation decide whether it is accepted. Never ask for secret values in chat.
+
+## Steps
+
+1. Check the current Thread with `shellboy-editor ping`. If it succeeds, the editor channel is attached. If it returns `no_editor` (including on Windows), use ordinary file tools for saved text; unsaved editor changes are not available. Do not assume a channel in another Thread is usable here.
+2. When working through several steps, publish the whole current plan at the start and whenever it changes. `plan` replaces the previous list; use `[]` to clear it. A successful command means the bridge sent the ACP update, not that the editor displayed it. Do not automatically retry an ambiguous result.
+
+   ```sh
+   shellboy-editor plan <<'JSON'
+   [{"content":"Inspect the relevant file","priority":"high","status":"in_progress"},
+    {"content":"Review the proposed edit","priority":"medium","status":"pending"}]
+   JSON
+   ```
+
+   Keep the JSON envelope within the channel's 4,096-byte frame limit. Plans are not saved in Core History.
+3. If unsaved text matters, read it through the editor instead of assuming a disk read is current:
+
+   ```sh
+   shellboy-editor read PATH
+   shellboy-editor read PATH --line 1 --limit 80
+   ```
+
+   Successful output contains exact text in JSON `content`. Each UTF-8 text payload is limited to 1 MiB before JSON escaping. On `buffer_too_large`, page reads with `--line` and `--limit`. On `no_editor` or `unsupported_capability`, ordinary file tools can read saved files only.
+4. Write only when the person is working in that editor and wants the change there. Show the full replacement for review, then send it on stdin:
+
+   ```sh
+   cat replacement.txt | shellboy-editor write PATH
+   ```
+
+   The editor controls whether to request confirmation and whether to accept the write. Never bypass a refusal with a disk write. The 1 MiB UTF-8 limit applies; writes are not chunked. On `reply_unknown`, the operation may have reached the editor: do not automatically retry. Stop may interrupt the shell wait but cannot undo an accepted write.
+
+## Verification
+
+- Confirm `ping` reports an attached editor before using editor operations.
+- After a write, inspect the command result and read the buffer again if the editor accepted it. A successful bridge send alone is not proof that the editor applied the change.
+- If no editor is attached, use ordinary file tools for saved text and clearly note that unsaved changes were unavailable.
+
+## Stop/remove/revoke
+
+This recipe creates no service, file, or credential. End the editor/ACP session through its normal UI when finished. Do not close a session to bypass a pending confirmation or to imply that an accepted write was undone.
