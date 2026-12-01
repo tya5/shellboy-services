@@ -148,23 +148,15 @@ fn rpc_error(id: Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
 
-enum ModelSelection {
-    Idle,
-    Validating { _detach: oneshot::Sender<()> },
-    Refreshing,
-}
-
 enum Session {
     Opening {
         generation: Arc<u64>,
-        settled_model: Option<String>,
         _detach: oneshot::Sender<()>,
     },
     Open {
         generation: Arc<u64>,
         cwd: PathBuf,
         prompt: Option<ActivePrompt>,
-        selecting_model: ModelSelection,
         #[cfg(any(unix, windows))]
         _editor: Option<shellboy_cgi::editor_channel::SessionSocket>,
         #[cfg(any(unix, windows))]
@@ -199,7 +191,6 @@ impl Session {
                 generation,
                 cwd,
                 prompt: None,
-                selecting_model: ModelSelection::Idle,
                 #[cfg(any(unix, windows))]
                 _editor: editor,
                 #[cfg(any(unix, windows))]
@@ -306,7 +297,8 @@ type ProjectRoot = Option<PathBuf>;
 
 struct SessionPaths {
     cwd: PathBuf,
-    config_options: Value,
+    saved_model: String,
+    catalogue: Option<Vec<String>>,
     root: ProjectRoot,
     #[cfg(unix)]
     mcp: Value,
@@ -335,8 +327,9 @@ enum Effect {
     Open(Value, Arc<u64>, Result<(String, SessionPaths)>),
     Attach(Value, String, u64, Result<SessionPaths>),
     Prompt(Value, String, u64, Result<Value>),
-    SelectModel(Value, String, u64, models::Selection),
-    RefreshModels(String, u64, Value),
+    ValidateModel(Value, String, u64, String, models::ModelResult<Vec<String>>),
+    SetModel(Value, String, Vec<String>, models::ModelResult<String>),
+    PublishModels(String, u64, Option<Vec<String>>),
 }
 
 async fn initialize(args: &Args, p: &Value) -> Result<Client> {
@@ -385,7 +378,8 @@ async fn open(args: &Args, p: &Value) -> Result<(String, SessionPaths)> {
         thread.into(),
         SessionPaths {
             cwd: cwd.into(),
-            config_options: models::options(args, thread, &result).await,
+            saved_model: string(&result, "model")?.into(),
+            catalogue: models::catalogue(args, thread).await.ok(),
             root: project_root(p).await,
             #[cfg(unix)]
             mcp,
@@ -393,10 +387,16 @@ async fn open(args: &Args, p: &Value) -> Result<(String, SessionPaths)> {
     ))
 }
 
+fn model_update(thread: &str, options: Value) -> Value {
+    json!({"jsonrpc":"2.0","method":"session/update","params":{
+        "sessionId":thread,"update":{"sessionUpdate":"config_option_update","configOptions":options}
+    }})
+}
+
 async fn serve(args: Args, out: Output) -> Result<()> {
     let mut input = BufReader::new(tokio::io::stdin());
     let mut sessions = HashMap::<String, Session>::new();
-    let mut model_mutations = HashMap::<String, String>::new();
+    let mut thread_models = HashMap::<String, models::ThreadModel>::new();
     let mut prompts = JoinSet::new();
     let mut client = None;
     let forms = questions::Responses::default();
@@ -413,7 +413,8 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                       client: &Client| {
         let SessionPaths {
             cwd,
-            config_options,
+            saved_model,
+            catalogue,
             root,
             #[cfg(unix)]
             mcp,
@@ -437,7 +438,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
         );
         sessions.insert(thread.into(), session);
         (
-            config_options,
+            (saved_model, catalogue),
             unavailable.then(|| (thread.to_owned(), out.scoped(generation))),
         )
     };
@@ -469,26 +470,27 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                             }))
                         }
                         Effect::Open(id, generation, result) => (id, result.map(|(thread, root)| {
-                            let (config_options, notice) = enter_open(&mut sessions, &generation, &thread, root, client.as_ref().expect("initialized"));
+                            let ((saved, catalogue), notice) = enter_open(&mut sessions, &generation, &thread, root, client.as_ref().expect("initialized"));
                             editor_notice = notice;
+                            let config_options = thread_models.entry(thread.clone()).or_insert(models::ThreadModel::Known(saved)).selector(catalogue.as_deref());
                             json!({"sessionId":thread,"configOptions":config_options})
                         })),
                         Effect::Attach(id, thread, g, result) => {
                             let result = match sessions.get(&thread) {
-                                Some(Session::Opening { generation, settled_model, .. }) if **generation == g => {
+                                Some(Session::Opening { generation, .. }) if **generation == g => {
                                     match result {
-                                        Ok(mut root) => {
-                                            let current = model_mutations.get(&thread).or(settled_model.as_ref());
-                                            if let Some(current) = current {
-                                                models::select_current(&mut root.config_options, current);
-                                            }
+                                        Ok(root) => {
                                             let generation = generation.clone();
-                                            let (config_options, notice) = enter_open(&mut sessions, &generation, &thread, root, client.as_ref().expect("initialized"));
+                                            let ((saved, catalogue), notice) = enter_open(&mut sessions, &generation, &thread, root, client.as_ref().expect("initialized"));
+                                            let config_options = thread_models.entry(thread.clone()).or_insert(models::ThreadModel::Known(saved)).selector(catalogue.as_deref());
                                             editor_notice = notice;
                                             Ok(json!({"configOptions":config_options}))
                                         }
                                         Err(error) => {
                                             sessions.remove(&thread);
+                                            if matches!(thread_models.get(&thread), Some(models::ThreadModel::Known(_))) {
+                                                thread_models.remove(&thread);
+                                            }
                                             Err(error)
                                         }
                                     }
@@ -497,41 +499,57 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                             };
                             (id, result)
                         }
-                        Effect::SelectModel(id, thread, g, result) => {
-                            model_mutations.remove(&thread);
-                            let saved = match &result {
-                                models::Selection::Changed { saved, .. } => Some(saved),
-                                _ => None,
-                            };
-                            match sessions.get_mut(&thread) {
-                                Some(Session::Opening { settled_model, .. }) => {
-                                    // The attach worker may have read the pre-write Thread.
-                                    *settled_model = saved.and_then(|value| string(value, "model").ok()).map(str::to_owned);
+                        Effect::ValidateModel(id, thread, g, target, validated) => {
+                            let admitted = (|| {
+                                let Some(Session::Open { generation, prompt, .. }) = sessions.get(&thread)
+                                    .filter(|session| matches!(session, Session::Open { generation, .. } if **generation == g))
+                                else { return Err(models::Failure::Bridge("ACP session closed".into())) };
+                                let catalogue = validated?;
+                                if prompt.as_ref().is_some_and(|active| !active.detach.is_closed()) {
+                                    return Err(models::Failure::Bridge("This session already has an open prompt".into()));
                                 }
-                                Some(Session::Open { generation, selecting_model, .. }) => {
-                                    if saved.is_some() || **generation != g {
-                                        *selecting_model = ModelSelection::Refreshing;
-                                        let (args, saved, generation) = (args.clone(), saved.cloned(), **generation);
-                                        effects.spawn(async move {
-                                            let config_options = models::settled_options(&args, &thread, saved).await;
-                                            Effect::RefreshModels(thread, generation, config_options)
-                                        });
-                                    } else {
-                                        *selecting_model = ModelSelection::Idle;
-                                    }
+                                let state = thread_models.get_mut(&thread).expect("open Thread model");
+                                let child = state.dispatch(&args, &thread, target)?;
+                                Ok((child, state.selector(Some(&catalogue)), catalogue, out.scoped(generation)))
+                            })();
+                            match admitted {
+                                Ok((child, config, catalogue, scoped)) => {
+                                    let update = model_update(&thread, config);
+                                    effects.spawn(async move {
+                                        Effect::SetModel(id, thread, catalogue, models::saved_model(child).await)
+                                    });
+                                    send(&scoped, update).await?;
                                 }
-                                None => {}
+                                Err(error) => send(&out, error.reply(id)).await?,
                             }
-                            send(&out, result.reply(id)).await?;
                             continue;
                         }
-                        Effect::RefreshModels(thread, g, config_options) => {
-                            if let Some(Session::Open { generation, selecting_model, .. }) = sessions.get_mut(&thread)
+                        Effect::SetModel(id, thread, catalogue, receipt) => {
+                            let state = thread_models.get_mut(&thread).expect("pending Thread model");
+                            let frame = match state.settle(receipt) {
+                                Ok(()) => response(id, Ok(json!({"configOptions":state.selector(Some(&catalogue))}))),
+                                Err(error) => error.reply(id),
+                            };
+                            match sessions.get(&thread) {
+                                Some(Session::Open { generation, .. }) => {
+                                    let (args, g) = (args.clone(), **generation);
+                                    effects.spawn(async move {
+                                        let catalogue = models::catalogue(&args, &thread).await.ok();
+                                        Effect::PublishModels(thread, g, catalogue)
+                                    });
+                                }
+                                Some(Session::Opening { .. }) => {}
+                                None => { thread_models.remove(&thread); }
+                            }
+                            send(&out, frame).await?;
+                            continue;
+                        }
+                        Effect::PublishModels(thread, g, catalogue) => {
+                            if let Some(Session::Open { generation, .. }) = sessions.get(&thread)
                                 && **generation == g
                             {
-                                *selecting_model = ModelSelection::Idle;
-                                send(&out.scoped(generation), json!({"jsonrpc":"2.0","method":"session/update",
-                                    "params":{"sessionId":thread,"update":{"sessionUpdate":"config_option_update","configOptions":config_options}}})).await?;
+                                let state = thread_models.get(&thread).expect("open Thread model");
+                                send(&out.scoped(generation), model_update(&thread, state.selector(catalogue.as_deref()))).await?;
                             }
                             continue;
                         }
@@ -646,17 +664,6 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                     Err("This session is already opening".into())
                 }
                 Ok(thread)
-                    if matches!(
-                        sessions.get(thread),
-                        Some(Session::Open {
-                            selecting_model: ModelSelection::Validating { .. },
-                            ..
-                        })
-                    ) =>
-                {
-                    Err("This session is changing its model".into())
-                }
-                Ok(thread)
                     if sessions
                         .get_mut(thread)
                         .and_then(Session::active_prompt)
@@ -671,11 +678,16 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                     let g = generation;
                     let next = Arc::new(g);
                     let out = out.scoped(&next);
+                    if matches!(
+                        thread_models.get(&thread),
+                        Some(models::ThreadModel::Known(_))
+                    ) {
+                        thread_models.remove(&thread);
+                    }
                     sessions.insert(
                         thread.clone(),
                         Session::Opening {
                             generation: next,
-                            settled_model: None,
                             _detach: watch,
                         },
                     );
@@ -689,8 +701,9 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                             result = async {
                                 let (cwd, saved) = lifecycle::existing(&args, &p, &thread).await?;
                                 if load { lifecycle::replay(&args, &out, &thread, notices).await?; }
-                                let config_options = models::options(&args, &thread, &saved).await;
-                                Ok(SessionPaths { cwd, config_options, root: project_root(&p).await, #[cfg(unix)] mcp: shellboy_cgi::session_mcp::empty_reply() })
+                                let saved_model = string(&saved, "model")?.to_owned();
+                                let catalogue = models::catalogue(&args, &thread).await.ok();
+                                Ok(SessionPaths { cwd, saved_model, catalogue, root: project_root(&p).await, #[cfg(unix)] mcp: shellboy_cgi::session_mcp::empty_reply() })
                             } => result,
                         };
                         Effect::Attach(id, thread, g, result)
@@ -702,6 +715,12 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                 async {
                     let thread = string(p, "sessionId")?;
                     let closed = sessions.remove(thread);
+                    if matches!(
+                        thread_models.get(thread),
+                        Some(models::ThreadModel::Known(_))
+                    ) {
+                        thread_models.remove(thread);
+                    }
                     #[cfg(any(unix, windows))]
                     if let Some(Session::Open {
                         _editor: Some(channel),
@@ -718,48 +737,35 @@ async fn serve(args: Args, out: Output) -> Result<()> {
             }
             "session/set_config_option" if client.is_some() => {
                 let (Ok(thread), Ok(model)) = (string(p, "sessionId"), string(p, "value")) else {
-                    send(&out, models::Selection::Invalid.reply(id)).await?;
+                    send(&out, models::Failure::Invalid.reply(id)).await?;
                     continue;
                 };
                 if p["configId"] != "model" {
-                    send(&out, models::Selection::Invalid.reply(id)).await?;
+                    send(&out, models::Failure::Invalid.reply(id)).await?;
                     continue;
                 }
-                match sessions.get_mut(thread) {
-                    Some(Session::Open {
-                        generation,
-                        selecting_model,
-                        prompt,
-                        ..
-                    }) => {
-                        if model_mutations.contains_key(thread)
-                            || !matches!(selecting_model, ModelSelection::Idle)
-                            || prompt
-                                .as_ref()
-                                .is_some_and(|active| !active.detach.is_closed())
-                        {
-                            send(&out, response(id, Err("This session is busy".into()))).await?;
-                            continue;
-                        }
-                        let (detach, detached) = oneshot::channel();
-                        model_mutations.insert(thread.to_owned(), model.to_owned());
-                        *selecting_model = ModelSelection::Validating { _detach: detach };
+                match sessions.get(thread) {
+                    Some(Session::Open { generation, .. }) => {
                         let g = **generation;
                         let (args, thread, model) =
                             (args.clone(), thread.to_owned(), model.to_owned());
                         effects.spawn(async move {
-                            let selected = models::select(&args, &thread, &model, detached).await;
-                            Effect::SelectModel(id, thread, g, selected)
+                            let validated = models::validate(&args, &thread, &model).await;
+                            Effect::ValidateModel(id, thread, g, model, validated)
                         });
                         continue;
                     }
                     _ => Err("Unknown or opening session".into()),
                 }
             }
+
             "session/prompt" if client.is_some() => {
                 let start = (|| {
                     let thread = string(p, "sessionId")?.to_owned();
-                    if model_mutations.contains_key(&thread) {
+                    if matches!(
+                        thread_models.get(&thread),
+                        Some(models::ThreadModel::Pending { .. })
+                    ) {
                         return Err("This Thread is changing its model".into());
                     }
                     let (generation, cwd, prompt) = match sessions.get_mut(&thread) {
