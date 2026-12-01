@@ -1,4 +1,4 @@
-use super::{FRAME, TEXT_FRAME, TEXT_LIMIT, encode_frame, failure, frame_fits};
+use super::{CONNECTION_LIMIT, FRAME, TEXT_FRAME, TEXT_LIMIT, encode_frame, failure, frame_fits};
 use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
 use std::{future::Future, io};
@@ -7,12 +7,73 @@ use tokio::{
         AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
         BufReader,
     },
+    sync::oneshot,
+    task::{JoinHandle, JoinSet},
     time::{Duration, timeout},
 };
 
-// A foreground terminal, an exact-ID Stop, a buffer operation, and an
-// independent short control request can all be in flight for one session.
-pub(super) const CONNECTION_LIMIT: usize = 4;
+pub(super) struct Connections {
+    closed: Option<oneshot::Sender<()>>,
+    task: JoinHandle<()>,
+}
+
+impl Connections {
+    pub(super) fn start<L, S, A, F, R, T>(
+        mut listener: L,
+        accept: impl Fn(L) -> A + Send + 'static,
+        dispatch: F,
+    ) -> Self
+    where
+        L: Send + 'static,
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        A: Future<Output = io::Result<(L, Option<S>)>> + Send,
+        F: Fn(Value) -> R + Send + Sync + 'static,
+        R: Future<Output = T> + Send,
+        T: Into<super::Reply>,
+    {
+        let (closed, mut close) = oneshot::channel();
+        let dispatch = std::sync::Arc::new(dispatch);
+        let task = tokio::spawn(async move {
+            let mut connections = JoinSet::new();
+            'listen: loop {
+                let accepted = accept(listener);
+                tokio::pin!(accepted);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = &mut close => break 'listen,
+                        _ = connections.join_next(), if !connections.is_empty() => {},
+                        result = &mut accepted => {
+                            let Ok((next, stream)) = result else { break 'listen };
+                            listener = next;
+                            if let Some(stream) = stream.filter(|_| connections.len() < CONNECTION_LIMIT) {
+                                let dispatch = dispatch.clone();
+                                connections.spawn(async move { let _ = serve_request(stream, &*dispatch).await; });
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            connections.shutdown().await;
+        });
+        Self {
+            closed: Some(closed),
+            task,
+        }
+    }
+
+    pub(super) async fn close(&mut self) {
+        self.closed.take();
+        let _ = (&mut self.task).await;
+    }
+}
+
+impl Drop for Connections {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
 
 pub(super) const FRAME_WATCHDOG: Duration = Duration::from_secs(2);
 
@@ -57,7 +118,7 @@ pub(super) fn validate_request(raw: &[u8], request: &Value) -> Result<(), &'stat
 pub(super) fn reply_limit(value: &Value) -> usize {
     match value["method"].as_str() {
         Some("read") => TEXT_FRAME,
-        Some("terminal") => super::TERMINAL_OUTPUT_LIMIT * 6 + FRAME,
+        Some("terminal") => super::TERMINAL_OUTPUT_FRAME,
         _ => FRAME,
     }
 }

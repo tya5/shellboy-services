@@ -40,10 +40,18 @@ impl Reply {
 }
 
 pub const FRAME: usize = 4096;
-pub const TERMINAL_OUTPUT_LIMIT: usize = 32 * 1024;
+pub const ACP_FRAME: usize = 1024 * 1024;
 pub const TEXT_LIMIT: usize = 1024 * 1024;
 // A JSON-escaped byte can occupy six wire bytes (e.g. \u0000).
-pub const TEXT_FRAME: usize = TEXT_LIMIT * 6 + FRAME;
+const JSON_ESCAPE: usize = 6;
+pub const TEXT_FRAME: usize = TEXT_LIMIT * JSON_ESCAPE + FRAME;
+
+// Budget one share of an ACP frame per admitted socket connection. Reserve
+// the control envelope and round decoded capture down to a power of two.
+pub const CONNECTION_LIMIT: usize = 4;
+pub const TERMINAL_OUTPUT_LIMIT: usize =
+    1 << ((ACP_FRAME / CONNECTION_LIMIT - FRAME) / JSON_ESCAPE).ilog2();
+pub const TERMINAL_OUTPUT_FRAME: usize = TERMINAL_OUTPUT_LIMIT * JSON_ESCAPE + FRAME;
 
 /// Only the original bytes inside the designated JSON string quotes count as text.
 /// `wire` includes the terminating newline.

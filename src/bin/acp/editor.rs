@@ -5,7 +5,10 @@ use super::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
-use shellboy_cgi::editor_channel::{Reply as SocketReply, TEXT_LIMIT, failure, frame_fits};
+use shellboy_cgi::editor_channel::{
+    Reply as SocketReply, TERMINAL_OUTPUT_FRAME, TERMINAL_OUTPUT_LIMIT, TEXT_LIMIT, failure,
+    frame_fits,
+};
 use std::{
     collections::HashMap,
     io::ErrorKind,
@@ -104,8 +107,12 @@ impl Operation {
                 #[serde(borrow)]
                 output: &'a RawValue,
             }
-            return serde_json::from_slice::<Frame<'_>>(raw)
-                .is_ok_and(|frame| frame_fits(raw, Some(frame.result.output)));
+            return raw.len() <= TERMINAL_OUTPUT_FRAME
+                && msg["result"]["output"]
+                    .as_str()
+                    .is_some_and(|text| text.len() <= TERMINAL_OUTPUT_LIMIT)
+                && serde_json::from_slice::<Frame<'_>>(raw)
+                    .is_ok_and(|frame| frame_fits(raw, Some(frame.result.output)));
         }
         if matches!(self, Self::Read)
             && msg.get("error").is_none()
@@ -358,5 +365,26 @@ impl Session {
             );
         }
         Ok(json!({"ok":true,"content":content}).into())
+    }
+}
+
+#[cfg(test)]
+mod terminal_output_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn terminal_output_accepts_worst_case_escaping_at_the_capture_limit() {
+        for (len, accepted) in [
+            (TERMINAL_OUTPUT_LIMIT, true),
+            (TERMINAL_OUTPUT_LIMIT + 1, false),
+        ] {
+            let msg = json!({"result":{"output":"\0".repeat(len),"truncated":false}});
+            let raw = serde_json::to_vec(&msg).unwrap();
+            assert_eq!(
+                Operation::TerminalOutput.response_fits(&raw, &msg),
+                accepted
+            );
+        }
     }
 }

@@ -529,9 +529,11 @@ os.execv(core, [core, *argv])
         filler = os.open(stdout_fifo, os.O_WRONLY | os.O_NONBLOCK)
         gate_fds.append(filler)
         os.set_blocking(reader, True)
-        with stdout_fifo.open('wb', buffering=0) as writer:
-            acp = subprocess.Popen([bridge, '--shellboy', str(adapter), '--data-dir', str(data)], env=dict(env, PATH=f'{git_bin}{os.pathsep}{env["PATH"]}'),
-                                   stdin=subprocess.PIPE, stdout=writer)
+        bridge_diagnostics = data.parent / 'bridge-diagnostics'
+        with bridge_diagnostics.open('wb') as bridge_stderr:
+            with stdout_fifo.open('wb', buffering=0) as writer:
+                acp = subprocess.Popen([bridge, '--shellboy', str(adapter), '--data-dir', str(data)], env=dict(env, PATH=f'{git_bin}{os.pathsep}{env["PATH"]}'),
+                                       stdin=subprocess.PIPE, stdout=writer, stderr=bridge_stderr)
         output_parked = threading.Event()
         def after_frame(frame):
             if (frame.get('method') == 'elicitation/create'
@@ -1690,12 +1692,12 @@ for line in sys.stdin:
             session = opened['result']['sessionId']
 
             def terminal_reply(frame, result, *, refused=False):
-                payload = dict(error=dict(code=-32000, message='fixture release refused')) if refused else dict(result=result)
+                payload = dict(error=dict(code=-32000, message='fixture cleanup refused')) if refused else dict(result=result)
                 acp.stdin.write((json.dumps(dict(jsonrpc='2.0', id=frame['id'], **payload)) + '\n').encode())
                 acp.stdin.flush()
 
             detached_id = None
-            for case in ['wait', 'late-create', 'late-wait', 'detach', 'stop-while-waiting', 'detach-for-resume']:
+            for case in ['wait', 'foreground-release-refused', 'late-create', 'late-wait', 'detach', 'stop-while-waiting', 'detach-for-resume']:
                 prompt(f'terminal-{case}', 'ACP native terminal fixture ' + case)
                 native_id = 'native-editor-terminal-' + case
                 card = None
@@ -1766,19 +1768,24 @@ for line in sys.stdin:
                             terminal_reply(frame, dict(output='native terminal captured stdout', truncated=False))
                         else:
                             assert method in {'terminal/kill', 'terminal/release'}, frame
-                            terminal_reply(frame, {})
+                            terminal_reply(frame, {}, refused=(case == 'foreground-release-refused' and method == 'terminal/release'))
                             if case == 'late-create' and method == 'terminal/release' and done:
                                 break
                 assert card, case
                 native_shell = cli('shell', 'get', '--execution', card)
                 assert native_shell['thread_id'] == session, native_shell
-                if case in {'wait', 'detach', 'stop-while-waiting', 'detach-for-resume'}:
+                if case in {'wait', 'foreground-release-refused', 'detach', 'stop-while-waiting', 'detach-for-resume'}:
                     row = cli('shell', 'read', '--execution', card, '--limit-bytes', '4096')
                     reply = json.loads(row['text'].strip())
-                    if case in {'wait', 'stop-while-waiting'}:
+                    if case in {'wait', 'foreground-release-refused', 'stop-while-waiting'}:
                         assert native_shell['exit_code'] == reply['exit_code'] == 7, (native_shell, reply)
                         assert reply['output'] == 'native terminal captured stdout' and embedded, reply
                         assert {'terminal/create', 'terminal/wait_for_exit', 'terminal/output', 'terminal/release'} <= observed, observed
+                        if case == 'foreground-release-refused':
+                            assert reply['ok'] is True and reply['cleanup_error']['operation'] == 'release', reply
+                            assert reply['cleanup_error']['code'] == 'editor_refused', reply
+                            assert 'terminal/kill' not in observed, observed
+                            retained = native_id
                     elif case in {'detach', 'detach-for-resume'}:
                         assert reply.get('terminal_id') == native_id and embedded, reply
                         assert observed == {'terminal/create'}, observed
@@ -1797,13 +1804,18 @@ for line in sys.stdin:
                 print(f'ACP native terminal ({case}): 1 passed')
 
             tx('session/resume', dict(sessionId=session, cwd=str(project), mcpServers=[]), 'terminal-resume')
-            for expected in ['terminal/kill', 'terminal/release']:
+            expected_by_id = {detached_id: ['terminal/kill', 'terminal/release'],
+                              retained: ['terminal/release']}
+            for _ in range(3):
                 frame = rx()
+                terminal_id = frame['params']['terminalId']
+                expected = expected_by_id[terminal_id].pop(0)
                 assert frame.get('method') == expected, frame
-                assert frame['params']['terminalId'] == detached_id, frame
-                terminal_reply(frame, {})
+                terminal_reply(frame, {}, refused=expected == 'terminal/kill')
             resumed = rx()
             assert resumed['id'] == 'terminal-resume' and 'result' in resumed, resumed
+            assert 'terminal_cleanup_unconfirmed: kill: editor_refused' in bridge_diagnostics.read_text()
+            print('ACP native terminal (retirement despite Kill refusal): 1 passed')
         acp.stdin.close()
         assert acp.wait(timeout=10) == 0
         if editor:

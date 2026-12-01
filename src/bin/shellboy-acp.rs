@@ -36,7 +36,7 @@ use tokio::{
     time::{Duration, timeout},
 };
 
-const FRAME: usize = 1024 * 1024;
+const FRAME: usize = shellboy_cgi::editor_channel::ACP_FRAME;
 // Core defaults to a 20 MiB attachment. Base64 needs 4 bytes per 3 input
 // bytes (rounded up); keep the existing 1 MiB for the JSON envelope.
 const REQUEST_FRAME: usize = (20 * FRAME).div_ceil(3) * 4 + FRAME;

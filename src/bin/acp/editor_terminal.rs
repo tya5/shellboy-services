@@ -154,9 +154,18 @@ enum Cleanup {
     Release,
 }
 
+impl Cleanup {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Kill => "kill",
+            Self::Release => "release",
+        }
+    }
+}
+
 enum Terminal {
     Owned(Cleanup),
-    Publishing(watch::Receiver<()>),
+    Publishing(watch::Receiver<bool>),
     Published(Cleanup),
 }
 
@@ -218,7 +227,7 @@ impl Transport {
         id: String,
         step: Cleanup,
         published: bool,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), (Cleanup, &'static str)> {
         let outcome = self.cleanup(&id, step).await;
         let mut terminals = terminals.lock().unwrap();
         match outcome {
@@ -235,7 +244,7 @@ impl Transport {
                         Terminal::Owned(step)
                     },
                 );
-                Err(code)
+                Err((step, code))
             }
         }
     }
@@ -254,7 +263,14 @@ impl Terminals {
                     unreachable!("Close joins terminal jobs before draining IDs")
                 }
             };
-            let _ = client.cleanup(&id, step).await;
+            if matches!(step, Cleanup::Kill)
+                && let Err(code) = client.rpc(Operation::TerminalKill, &id).await
+            {
+                report_cleanup(Cleanup::Kill, code);
+            }
+            if let Err(code) = client.rpc(Operation::TerminalRelease, &id).await {
+                report_cleanup(Cleanup::Release, code);
+            }
         }
     }
 
@@ -333,6 +349,7 @@ impl Terminals {
                             let result = client
                                 .settle(&terminals, id, step, true)
                                 .await
+                                .map_err(|(_, code)| code)
                                 .map(|()| json!({"ok":true}));
                             let _ = reply.send(result);
                         });
@@ -343,10 +360,17 @@ impl Terminals {
             };
             // The peer can read the final byte before this process runs the
             // write-completion callback. Wait only for that exact ID's verdict.
-            publishing.changed().await.map_err(|_| "no_terminal")?;
+            publishing
+                .wait_for(|published| *published)
+                .await
+                .map_err(|_| "no_terminal")?;
         }
         wait.await.map_err(|_| "no_editor")?
     }
+}
+
+fn report_cleanup(step: Cleanup, code: &'static str) {
+    eprintln!("terminal_cleanup_unconfirmed: {}: {code}", step.label());
 }
 
 async fn run(
@@ -403,33 +427,44 @@ async fn run(
     };
     match result {
         Some(Ok(value)) if start.detach => {
-            let (publish, published) = watch::channel(());
+            let (publish, mut published) = watch::channel(false);
             terminals
                 .lock()
                 .unwrap()
-                .insert(id.clone(), Terminal::Publishing(published));
+                .insert(id.clone(), Terminal::Publishing(published.clone()));
             let detached_id = id.clone();
             let state = terminals.clone();
-            let (settle, settled) = oneshot::channel();
             let response = Reply::on_published(value, move || {
                 state
                     .lock()
                     .unwrap()
                     .insert(detached_id, Terminal::Published(Cleanup::Kill));
-                publish.send_replace(());
-                let _ = settle.send(());
+                publish.send_replace(true);
             });
-            if reply.send(Ok(response)).is_err() || settled.await.is_err() {
-                let _ = client.settle(&terminals, id, Cleanup::Kill, false).await;
+            // When write fails, dropping the callback closes the same verdict
+            // without a true value. Drop an undelivered response here too.
+            drop(reply.send(Ok(response)));
+            if published.wait_for(|published| *published).await.is_err()
+                && let Err((step, code)) = client.settle(&terminals, id, Cleanup::Kill, false).await
+            {
+                report_cleanup(step, code);
             }
         }
         result => {
             let settled = client.settle(&terminals, id, cleanup, false).await;
-            let _ = reply.send(
-                result
-                    .unwrap_or(Err("no_active_prompt"))
-                    .and_then(|value| settled.map(|()| value.into())),
-            );
+            let receipt = match (result, settled) {
+                (Some(Ok(mut value)), Err((step, code))) => {
+                    value["cleanup_error"] = json!({"operation":step.label(), "code":code});
+                    Ok(value.into())
+                }
+                (result, settled) => {
+                    if let Err((step, code)) = settled {
+                        report_cleanup(step, code);
+                    }
+                    result.unwrap_or(Err("no_active_prompt")).map(Into::into)
+                }
+            };
+            let _ = reply.send(receipt);
         }
     }
 }

@@ -420,11 +420,11 @@ sharing it; it may contain prompt text, shell output, and local paths.
 
 During an active ACP-originated Turn, run `shellboy-editor terminal -- python hello.py` from that Thread's shell. Zed starts a fresh project terminal task using the project's directory environment and embeds it in the current tool card. It does not reuse an open terminal and does not accept stdin. Ordinary commands still run in the Thread shell.
 
-The blocking command prints JSON with captured `output`, `truncated`, and `exit_code` or `signal`, and exits with the command's status when representable. With `--detach` before `--`, it returns a `terminal_id` without waiting for process exit. Use `shellboy-editor terminal-stop ID` in the same editor session to stop it. Closing the session cleans up its terminals. `no_terminal` means the editor lacks the terminal capability (or the ID is not owned by this session for Stop). `no_active_prompt` means no matching active ACP Turn. There is no fallback or automatic replay.
+The blocking command prints JSON with captured `output`, `truncated`, and `exit_code` or `signal`, and exits with the command's status when representable. Capture is limited to 32 KiB. If Release is not confirmed, `cleanup_error` reports it separately without replacing the output or exit status. With `--detach` before `--`, it returns a `terminal_id` without waiting for process exit. Use `shellboy-editor terminal-stop ID` in the same editor session to stop it. When the session is retired, the bridge attempts Release even if Kill fails and reports unconfirmed cleanup on its stderr. `no_terminal` means the editor lacks the terminal capability (or the ID is not owned by this session for Stop). `no_active_prompt` means no matching active ACP Turn. There is no fallback or automatic replay.
 
 ACP から開始した Turn の実行中に、その Thread のシェルから `shellboy-editor terminal -- python hello.py` を実行します。Zed はプロジェクトのディレクトリ環境で新しいターミナルタスクを起動し、現在のツールカードに表示します。既存のターミナルは再利用せず、標準入力も受け付けません。通常のコマンドは引き続き Thread のシェルで実行します。
 
-通常は出力と終了状態を JSON で返します。`--` の前に `--detach` を指定すると、終了を待たずに `terminal_id` を返します。同じエディターセッションで `shellboy-editor terminal-stop ID` を実行すると停止できます。セッションを閉じるとターミナルも片付けます。`no_terminal` は機能または対象 ID が利用できない場合、`no_active_prompt` は対応する ACP Turn が実行中でない場合に返ります。自動再実行やフォールバックはありません。
+通常は出力と終了状態を JSON で返します。出力の上限は 32 KiB です。解放を確認できない場合は `cleanup_error` を別に返し、出力と終了状態は変わりません。`--` の前に `--detach` を指定すると、終了を待たずに `terminal_id` を返します。同じエディターセッションで `shellboy-editor terminal-stop ID` を実行すると停止できます。セッションを終了するときは停止に失敗しても解放を試み、確認できなかった操作をブリッジの標準エラー出力に記録します。`no_terminal` は機能または対象 ID が利用できない場合、`no_active_prompt` は対応する ACP Turn が実行中でない場合に返ります。自動再実行やフォールバックはありません。
 
 ### Editor-provided MCP servers
 
