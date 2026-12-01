@@ -1689,12 +1689,13 @@ for line in sys.stdin:
             assert opened['id'] == 'terminal-session', opened
             session = opened['result']['sessionId']
 
-            def terminal_reply(frame, result):
-                acp.stdin.write((json.dumps(dict(jsonrpc='2.0', id=frame['id'], result=result)) + '\n').encode())
+            def terminal_reply(frame, result, *, refused=False):
+                payload = dict(error=dict(code=-32000, message='fixture release refused')) if refused else dict(result=result)
+                acp.stdin.write((json.dumps(dict(jsonrpc='2.0', id=frame['id'], **payload)) + '\n').encode())
                 acp.stdin.flush()
 
             detached_id = None
-            for case in ['wait', 'late-create', 'late-wait', 'detach', 'stop-while-waiting']:
+            for case in ['wait', 'late-create', 'late-wait', 'detach', 'stop-while-waiting', 'detach-for-resume']:
                 prompt(f'terminal-{case}', 'ACP native terminal fixture ' + case)
                 native_id = 'native-editor-terminal-' + case
                 card = None
@@ -1746,21 +1747,20 @@ for line in sys.stdin:
                             else:
                                 if case == 'stop-while-waiting':
                                     assert detached_id
-                                    with subprocess.Popen([editor, 'terminal-stop', detached_id],
-                                                          env=editor_env(session), stdout=subprocess.PIPE) as stop:
-                                        stopped_methods = set()
-                                        while 'terminal/release' not in stopped_methods:
-                                            stop_frame = rx()
-                                            if stop_frame.get('method') == 'session/update':
-                                                continue
-                                            stop_method = stop_frame.get('method')
-                                            assert stop_method in {'terminal/kill', 'terminal/release'}, stop_frame
-                                            assert stop_frame['params']['terminalId'] == detached_id, stop_frame
-                                            stopped_methods.add(stop_method)
-                                            terminal_reply(stop_frame, {})
-                                        assert stop.wait(timeout=10) == 0
-                                        assert json.load(stop.stdout).get('ok') is True
-                                        assert 'terminal/kill' in stopped_methods
+                                    for refuse in [True, False]:
+                                        with subprocess.Popen([editor, 'terminal-stop', detached_id],
+                                                              env=editor_env(session), stdout=subprocess.PIPE) as stop:
+                                            expected = ['terminal/kill', 'terminal/release'] if refuse else ['terminal/release']
+                                            for expected_method in expected:
+                                                stop_frame = rx()
+                                                while stop_frame.get('method') == 'session/update':
+                                                    stop_frame = rx()
+                                                assert stop_frame.get('method') == expected_method, stop_frame
+                                                assert stop_frame['params']['terminalId'] == detached_id, stop_frame
+                                                terminal_reply(stop_frame, {}, refused=refuse and expected_method == 'terminal/release')
+                                            code = stop.wait(timeout=10)
+                                            assert (code == 0) != refuse, code
+                                            assert (json.load(stop.stdout).get('ok') is True) != refuse
                                 terminal_reply(frame, dict(exitCode=7))
                         elif method == 'terminal/output':
                             terminal_reply(frame, dict(output='native terminal captured stdout', truncated=False))
@@ -1772,14 +1772,14 @@ for line in sys.stdin:
                 assert card, case
                 native_shell = cli('shell', 'get', '--execution', card)
                 assert native_shell['thread_id'] == session, native_shell
-                if case in {'wait', 'detach', 'stop-while-waiting'}:
+                if case in {'wait', 'detach', 'stop-while-waiting', 'detach-for-resume'}:
                     row = cli('shell', 'read', '--execution', card, '--limit-bytes', '4096')
                     reply = json.loads(row['text'].strip())
                     if case in {'wait', 'stop-while-waiting'}:
                         assert native_shell['exit_code'] == reply['exit_code'] == 7, (native_shell, reply)
                         assert reply['output'] == 'native terminal captured stdout' and embedded, reply
                         assert {'terminal/create', 'terminal/wait_for_exit', 'terminal/output', 'terminal/release'} <= observed, observed
-                    elif case == 'detach':
+                    elif case in {'detach', 'detach-for-resume'}:
                         assert reply.get('terminal_id') == native_id and embedded, reply
                         assert observed == {'terminal/create'}, observed
                         detached_id = reply['terminal_id']
@@ -1796,6 +1796,14 @@ for line in sys.stdin:
                     terminal_interrupts.append(native_shell['turn_id'])
                 print(f'ACP native terminal ({case}): 1 passed')
 
+            tx('session/resume', dict(sessionId=session, cwd=str(project), mcpServers=[]), 'terminal-resume')
+            for expected in ['terminal/kill', 'terminal/release']:
+                frame = rx()
+                assert frame.get('method') == expected, frame
+                assert frame['params']['terminalId'] == detached_id, frame
+                terminal_reply(frame, {})
+            resumed = rx()
+            assert resumed['id'] == 'terminal-resume' and 'result' in resumed, resumed
         acp.stdin.close()
         assert acp.wait(timeout=10) == 0
         if editor:

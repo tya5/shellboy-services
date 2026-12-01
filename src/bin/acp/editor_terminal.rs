@@ -148,19 +148,26 @@ struct Start {
     detach: bool,
 }
 
-enum Detach {
-    Publishing(watch::Receiver<()>),
-    Published,
+#[derive(Clone, Copy)]
+enum Cleanup {
+    Kill,
+    Release,
 }
 
-type Detached = Arc<Mutex<HashMap<String, Detach>>>;
+enum Terminal {
+    Owned(Cleanup),
+    Publishing(watch::Receiver<()>),
+    Published(Cleanup),
+}
+
+type Registry = Arc<Mutex<HashMap<String, Terminal>>>;
 
 pub(super) struct Terminals {
     pub(super) cards: Cards,
     closed: watch::Sender<bool>,
     jobs: Mutex<JoinSet<()>>,
     starting: Arc<Semaphore>,
-    detached: Detached,
+    terminals: Registry,
 }
 
 impl Default for Terminals {
@@ -170,7 +177,7 @@ impl Default for Terminals {
             closed: watch::channel(false).0,
             jobs: Mutex::new(JoinSet::new()),
             starting: Arc::new(Semaphore::new(1)),
-            detached: Arc::default(),
+            terminals: Arc::default(),
         }
     }
 }
@@ -193,28 +200,61 @@ impl Transport {
             .await
     }
 
-    async fn release(&self, id: &str, kill: bool) {
-        if kill {
-            let _ = self.rpc(Operation::TerminalKill, id).await;
+    async fn cleanup(&self, id: &str, step: Cleanup) -> Result<(), (Cleanup, &'static str)> {
+        if matches!(step, Cleanup::Kill) {
+            self.rpc(Operation::TerminalKill, id)
+                .await
+                .map_err(|code| (Cleanup::Kill, code))?;
         }
-        let _ = self.rpc(Operation::TerminalRelease, id).await;
+        self.rpc(Operation::TerminalRelease, id)
+            .await
+            .map_err(|code| (Cleanup::Release, code))?;
+        Ok(())
+    }
+
+    async fn settle(
+        &self,
+        terminals: &Registry,
+        id: String,
+        step: Cleanup,
+        published: bool,
+    ) -> Result<(), &'static str> {
+        let outcome = self.cleanup(&id, step).await;
+        let mut terminals = terminals.lock().unwrap();
+        match outcome {
+            Ok(()) => {
+                terminals.remove(&id);
+                Ok(())
+            }
+            Err((step, code)) => {
+                terminals.insert(
+                    id,
+                    if published {
+                        Terminal::Published(step)
+                    } else {
+                        Terminal::Owned(step)
+                    },
+                );
+                Err(code)
+            }
+        }
     }
 }
 
 impl Terminals {
-    pub(super) fn busy(&self) -> bool {
-        let mut jobs = self.jobs.lock().unwrap();
-        while jobs.try_join_next().is_some() {}
-        !jobs.is_empty() || !self.detached.lock().unwrap().is_empty()
-    }
-
     pub(super) async fn close(&self, client: Transport) {
         self.closed.send_replace(true);
         let mut jobs = std::mem::take(&mut *self.jobs.lock().unwrap());
         while jobs.join_next().await.is_some() {}
-        let ids = std::mem::take(&mut *self.detached.lock().unwrap());
-        for id in ids.into_keys() {
-            client.release(&id, true).await;
+        let ids = std::mem::take(&mut *self.terminals.lock().unwrap());
+        for (id, terminal) in ids {
+            let step = match terminal {
+                Terminal::Owned(step) | Terminal::Published(step) => step,
+                Terminal::Publishing(_) => {
+                    unreachable!("Close joins terminal jobs before draining IDs")
+                }
+            };
+            let _ = client.cleanup(&id, step).await;
         }
     }
 
@@ -252,11 +292,11 @@ impl Terminals {
                 .clone()
                 .try_acquire_owned()
                 .map_err(|_| "editor_busy")?;
-            let detached = self.detached.clone();
+            let terminals = self.terminals.clone();
             let cwd = cwd.to_owned();
             jobs.spawn(async move {
                 let _permit = permit;
-                run(client, cwd, start, admission, closing, reply, detached).await
+                run(client, cwd, start, admission, closing, reply, terminals).await
             });
         }
         wait.await.map_err(|_| "no_editor")?
@@ -282,27 +322,23 @@ impl Terminals {
                 if *self.closed.borrow() {
                     return Err("no_editor");
                 }
-                let mut detached = self.detached.lock().unwrap();
+                let mut detached = self.terminals.lock().unwrap();
                 match detached.get(&id) {
-                    Some(Detach::Publishing(receipt)) => receipt.clone(),
-                    Some(Detach::Published) => {
-                        detached.remove(&id);
-                        let detached = self.detached.clone();
+                    Some(Terminal::Publishing(receipt)) => receipt.clone(),
+                    Some(Terminal::Published(step)) => {
+                        let step = *step;
+                        detached.insert(id.clone(), Terminal::Owned(step));
+                        let terminals = self.terminals.clone();
                         jobs.spawn(async move {
-                            let result = async {
-                                client.rpc(Operation::TerminalKill, &id).await?;
-                                client.rpc(Operation::TerminalRelease, &id).await?;
-                                Ok(json!({"ok":true}))
-                            }
-                            .await;
-                            if result.is_err() {
-                                detached.lock().unwrap().insert(id, Detach::Published);
-                            }
+                            let result = client
+                                .settle(&terminals, id, step, true)
+                                .await
+                                .map(|()| json!({"ok":true}));
                             let _ = reply.send(result);
                         });
                         break;
                     }
-                    None => return Err("no_terminal"),
+                    Some(Terminal::Owned(_)) | None => return Err("no_terminal"),
                 }
             };
             // The peer can read the final byte before this process runs the
@@ -320,7 +356,7 @@ async fn run(
     mut admission: Admission,
     mut closing: watch::Receiver<bool>,
     mut reply: oneshot::Sender<Result<Reply, &'static str>>,
-    detached: Detached,
+    terminals: Registry,
 ) {
     if !admission.active() {
         let _ = reply.send(Err("no_active_prompt"));
@@ -343,6 +379,7 @@ async fn run(
         }
     };
     let card = admission.card();
+    let mut cleanup = Cleanup::Kill;
     let result = tokio::select! {
         biased;
         _ = reply.closed() => None,
@@ -354,6 +391,7 @@ async fn run(
             }}})).await?;
             if start.detach { return Ok(json!({"ok":true,"terminal_id":id})); }
             let status = client.rpc(Operation::TerminalWait, &id).await?;
+            cleanup = Cleanup::Release;
             let result = client.rpc(Operation::TerminalOutput, &id).await?;
             let output = result["output"].as_str().filter(|text| text.len() <= OUTPUT_BYTES).ok_or("invalid_editor_response")?;
             let truncated = result["truncated"].as_bool().ok_or("invalid_editor_response")?;
@@ -366,26 +404,32 @@ async fn run(
     match result {
         Some(Ok(value)) if start.detach => {
             let (publish, published) = watch::channel(());
-            detached
+            terminals
                 .lock()
                 .unwrap()
-                .insert(id.clone(), Detach::Publishing(published));
+                .insert(id.clone(), Terminal::Publishing(published));
             let detached_id = id.clone();
-            let state = detached.clone();
+            let state = terminals.clone();
             let (settle, settled) = oneshot::channel();
             let response = Reply::on_published(value, move || {
-                state.lock().unwrap().insert(detached_id, Detach::Published);
+                state
+                    .lock()
+                    .unwrap()
+                    .insert(detached_id, Terminal::Published(Cleanup::Kill));
                 publish.send_replace(());
                 let _ = settle.send(());
             });
             if reply.send(Ok(response)).is_err() || settled.await.is_err() {
-                detached.lock().unwrap().remove(&id);
-                client.release(&id, true).await;
+                let _ = client.settle(&terminals, id, Cleanup::Kill, false).await;
             }
         }
         result => {
-            client.release(&id, !matches!(result, Some(Ok(_)))).await;
-            let _ = reply.send(result.unwrap_or(Err("no_active_prompt")).map(Into::into));
+            let settled = client.settle(&terminals, id, cleanup, false).await;
+            let _ = reply.send(
+                result
+                    .unwrap_or(Err("no_active_prompt"))
+                    .and_then(|value| settled.map(|()| value.into())),
+            );
         }
     }
 }
