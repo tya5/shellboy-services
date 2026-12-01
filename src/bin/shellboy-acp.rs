@@ -148,6 +148,12 @@ fn rpc_error(id: Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
 
+enum ModelSelection {
+    Idle,
+    Applying { _detach: oneshot::Sender<()> },
+    Refreshing,
+}
+
 enum Session {
     Opening {
         generation: Arc<u64>,
@@ -157,7 +163,7 @@ enum Session {
         generation: Arc<u64>,
         cwd: PathBuf,
         prompt: Option<ActivePrompt>,
-        selecting_model: Option<oneshot::Sender<()>>,
+        selecting_model: ModelSelection,
         #[cfg(any(unix, windows))]
         _editor: Option<shellboy_cgi::editor_channel::SessionSocket>,
         #[cfg(any(unix, windows))]
@@ -192,7 +198,7 @@ impl Session {
                 generation,
                 cwd,
                 prompt: None,
-                selecting_model: None,
+                selecting_model: ModelSelection::Idle,
                 #[cfg(any(unix, windows))]
                 _editor: editor,
                 #[cfg(any(unix, windows))]
@@ -329,6 +335,7 @@ enum Effect {
     Attach(Value, String, u64, Result<SessionPaths>),
     Prompt(Value, String, u64, Result<Value>),
     SelectModel(Value, String, u64, models::Selection),
+    RefreshModels(String, u64, Value),
 }
 
 async fn initialize(args: &Args, p: &Value) -> Result<Client> {
@@ -485,14 +492,30 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                             (id, result)
                         }
                         Effect::SelectModel(id, thread, g, result) => {
-                            let frame = match sessions.get_mut(&thread) {
-                                Some(Session::Open { generation, selecting_model, .. }) if **generation == g => {
-                                    *selecting_model = None;
-                                    result.reply(id)
+                            if let Some(Session::Open { generation, selecting_model, .. }) = sessions.get_mut(&thread)
+                                && **generation == g
+                            {
+                                *selecting_model = ModelSelection::Idle;
+                                if let models::Selection::Changed(saved) = &result {
+                                    *selecting_model = ModelSelection::Refreshing;
+                                    let (args, saved) = (args.clone(), saved.clone());
+                                    effects.spawn(async move {
+                                        let config_options = models::options(&args, &thread, &saved).await;
+                                        Effect::RefreshModels(thread, g, config_options)
+                                    });
                                 }
-                                _ => response(id, Err("ACP session closed".into())),
-                            };
-                            send(&out, frame).await?;
+                            }
+                            send(&out, result.reply(id)).await?;
+                            continue;
+                        }
+                        Effect::RefreshModels(thread, g, config_options) => {
+                            if let Some(Session::Open { generation, selecting_model, .. }) = sessions.get_mut(&thread)
+                                && **generation == g
+                            {
+                                *selecting_model = ModelSelection::Idle;
+                                send(&out.scoped(generation), json!({"jsonrpc":"2.0","method":"session/update",
+                                    "params":{"sessionId":thread,"update":{"sessionUpdate":"config_option_update","configOptions":config_options}}})).await?;
+                            }
                             continue;
                         }
                         Effect::Prompt(id, thread, g, result) => (
@@ -609,7 +632,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                     if matches!(
                         sessions.get(thread),
                         Some(Session::Open {
-                            selecting_model: Some(_),
+                            selecting_model: ModelSelection::Applying { .. },
                             ..
                         })
                     ) =>
@@ -691,7 +714,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                         prompt,
                         ..
                     }) => {
-                        if selecting_model.is_some()
+                        if !matches!(selecting_model, ModelSelection::Idle)
                             || prompt
                                 .as_ref()
                                 .is_some_and(|active| !active.detach.is_closed())
@@ -700,16 +723,12 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                             continue;
                         }
                         let (detach, detached) = oneshot::channel();
-                        *selecting_model = Some(detach);
+                        *selecting_model = ModelSelection::Applying { _detach: detach };
                         let g = **generation;
                         let (args, thread, model) =
                             (args.clone(), thread.to_owned(), model.to_owned());
                         effects.spawn(async move {
-                            let selected = tokio::select! {
-                                biased;
-                                _ = detached => models::Selection::Bridge("ACP session closed".into()),
-                                result = models::select(&args, &thread, &model) => result,
-                            };
+                            let selected = models::select(&args, &thread, &model, detached).await;
                             Effect::SelectModel(id, thread, g, selected)
                         });
                         continue;
@@ -722,7 +741,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                     let thread = string(p, "sessionId")?.to_owned();
                     let (generation, cwd, prompt) = match sessions.get_mut(&thread) {
                         Some(Session::Open {
-                            selecting_model: Some(_),
+                            selecting_model: ModelSelection::Applying { .. },
                             ..
                         }) => {
                             return Err("This session is changing its model".into());

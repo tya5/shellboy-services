@@ -385,11 +385,17 @@ if argv[2:4] == ['status', '--limit']:
     hold('validation', True)
     if hold('validation-failure', True):
         sys.exit(1)
+if argv[2:5] == ['model', 'list', '--thread']:
+    hold('model-refresh', argv[5])
 if argv[2:5] == ['thread', 'set', '--thread'] and any(arg.startswith('--model=') for arg in argv[6:]):
     hold('model-before-set', argv[5])
     result = subprocess.run([core, *argv], stdout=subprocess.PIPE)
     frame = json.loads(result.stdout)
-    hold('model-after-set' if frame['ok'] else 'model-after-set-receipt', frame)
+    if frame['ok']:
+        hold('model-after-set', frame)
+        hold('model-before-close', frame)
+    else:
+        hold('model-after-set-receipt', frame)
     sys.stdout.buffer.write(result.stdout)
     sys.exit(result.returncode)
 if argv[2:4] == ['message', 'cancel']:
@@ -523,18 +529,26 @@ os.execv(core, [core, *argv])
         assert created['id'] == 9
         external_to_project = created['result']['sessionId']
         model_session = dict(sessionId=external_to_project)
-        def check_selector(frame, current):
-            selector, = (option for option in frame['result']['configOptions'] if option['category'] == 'model')
+        def model_selectors(result):
+            return [option for option in result['configOptions'] if option.get('category') == 'model']
+        def check_selector(result, current):
+            selector, = model_selectors(result)
             assert selector['type'] == 'select', selector
             offered = cli('model', 'list', '--thread', external_to_project)['models']
             assert {option['value'] for option in selector['options']} == set(offered), selector
             assert selector['currentValue'] == current, selector
             return selector['id']
-        model_config = check_selector(created, cli('thread', 'get', '--thread', external_to_project)['model'])
+        def read_model_update():
+            frame = rx()
+            assert frame['method'] == 'session/update' and frame['params']['sessionId'] == external_to_project, frame
+            update = frame['params']['update']
+            assert update['sessionUpdate'] == 'config_option_update', update
+            return update
+        model_config = check_selector(created['result'], cli('thread', 'get', '--thread', external_to_project)['model'])
         tx('session/set_config_option', dict(model_session, configId=model_config, value='fixture-other'), 'model-change')
         changed = rx()
         assert changed['id'] == 'model-change', changed
-        check_selector(changed, 'fixture-other')
+        check_selector(read_model_update(), 'fixture-other')
         assert cli('thread', 'get', '--thread', external_to_project)['model'] == 'fixture-other'
         tx('session/set_config_option', dict(model_session, configId=model_config, value='outside-catalogue'), 'model-invalid')
         refused = output.get(timeout=35)
@@ -554,7 +568,8 @@ os.execv(core, [core, *argv])
         catalogue_unavailable.set()
         os.write(release_mutation, b'1')
         refreshed = rx()
-        assert refreshed['id'] == 'model-refresh' and not refreshed['result']['configOptions'], refreshed
+        assert refreshed['id'] == 'model-refresh' and 'result' in refreshed, refreshed
+        assert not model_selectors(read_model_update())
         assert cli('thread', 'get', '--thread', external_to_project)['model'] == 'fixture'
 
         def model_request(method, params, updates=None):
@@ -569,17 +584,32 @@ os.execv(core, [core, *argv])
         # Session lifecycle is still usable with no catalogue (including loading saved text).
         open_params = dict(cwd=tmp, mcpServers=[])
         offline = model_request('session/new', open_params)
-        assert not offline['configOptions'], offline
+        assert not model_selectors(offline), offline
         target = dict(sessionId=offline['sessionId'])
         model_request('session/close', model_session)
         updates = []
         loaded = model_request('session/load', dict(open_params, **model_session), updates)
-        assert not loaded['configOptions'], loaded
+        assert not model_selectors(loaded), loaded
         assert any('ACP selected model witness' in update.get('content', {}).get('text', '') for update in updates), updates
         model_request('session/close', target)
         resumed = model_request('session/resume', dict(open_params, **target))
-        assert not resumed['configOptions'], resumed
+        assert not model_selectors(resumed), resumed
         catalogue_unavailable.clear()
+
+        # The selected model settles before the gated refresh; Close can retire that
+        # publication while a new generation reads the already saved model.
+        mutation, release_mutation = arm('model-before-close')
+        tx('session/set_config_option', dict(model_session, configId=model_config, value='fixture-other'), 'model-close')
+        assert mutation.get(timeout=10)['ok'] is True
+        refresh, release_refresh = arm('model-refresh')
+        os.write(release_mutation, b'1')
+        assert refresh.get(timeout=10) == external_to_project
+        settled = rx()
+        assert settled['id'] == 'model-close' and 'result' in settled, settled
+        model_request('session/close', model_session)
+        reopened = model_request('session/resume', dict(open_params, **model_session))
+        check_selector(reopened, 'fixture-other')
+        os.write(release_refresh, b'1')
 
         # Delete only this disposable fixture Thread after validation, before the real Core write.
         selection, release_selection = arm('model-before-set')
@@ -596,7 +626,7 @@ os.execv(core, [core, *argv])
         assert refused['error']['data'] == rejected['error'], refused
         assert refused['error']['message'] == rejected['error']['message'], refused
         model_request('session/close', target)
-        print('ACP model select: 1 passed (Core catalogue, next prompt, both refusals, catalogue failure)')
+        print('ACP model select: 1 passed (Core catalogue, next prompt, both refusals, catalogue failure, Close during refresh)')
         if mcp:
             fixture = pathlib.Path(tmp) / 'acp-mcp-fixture.py'
             fixture.write_text("""import json, os, sys
