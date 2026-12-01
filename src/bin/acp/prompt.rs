@@ -158,6 +158,8 @@ struct Display<'a> {
     out: &'a Output,
     thread: &'a str,
     terminal: bool,
+    #[cfg(any(unix, windows))]
+    cards: super::editor_terminal::Cards,
     previews: BTreeMap<String, Preview>,
     retired: HashSet<String>,
     shells: BTreeMap<String, Shell>,
@@ -309,6 +311,8 @@ impl Display<'_> {
                 card["_meta"] = json!({"terminal_info":{"terminal_id":id,"cwd":fact["cwd"]}});
             }
             self.update(card).await?;
+            #[cfg(any(unix, windows))]
+            self.cards.published(id);
             self.shells.insert(
                 id.into(),
                 Shell {
@@ -447,6 +451,7 @@ struct Admission {
     event: Value,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn observe(
     args: &Args,
     out: &Output,
@@ -455,6 +460,7 @@ async fn observe(
     admission: Admission,
     progress: watch::Sender<u64>,
     snapshot: Option<super::diffs::Snapshot>,
+    #[cfg(any(unix, windows))] cards: super::editor_terminal::Cards,
 ) -> Result<Value> {
     let Admission {
         turn,
@@ -462,10 +468,14 @@ async fn observe(
         mut event,
     } = admission;
     let turn = &turn;
+    #[cfg(any(unix, windows))]
+    let _active_cards = cards.begin(turn);
     let mut display = Display {
         out,
         thread,
         terminal,
+        #[cfg(any(unix, windows))]
+        cards,
         previews: BTreeMap::new(),
         retired: HashSet::new(),
         shells: BTreeMap::new(),
@@ -592,6 +602,8 @@ pub struct Actor {
     forms: questions::Responses,
     prompt_id: u64,
     cancel: oneshot::Receiver<()>,
+    #[cfg(any(unix, windows))]
+    cards: super::editor_terminal::Cards,
 }
 
 #[derive(PartialEq)]
@@ -1262,6 +1274,7 @@ impl Actor {
         forms: questions::Responses,
         prompt_id: u64,
         cancel: oneshot::Receiver<()>,
+        #[cfg(any(unix, windows))] cards: super::editor_terminal::Cards,
     ) -> Self {
         Self {
             args,
@@ -1272,6 +1285,8 @@ impl Actor {
             forms,
             prompt_id,
             cancel,
+            #[cfg(any(unix, windows))]
+            cards,
         }
     }
 
@@ -1398,10 +1413,20 @@ impl Actor {
                         );
                         let progress = display_progress.clone();
                         let snapshot = snapshot.take();
+                        #[cfg(any(unix, windows))]
+                        let cards = self.cards.clone();
                         effects.spawn(async move {
                             Ok(Fact::DisplayDone(
                                 observe(
-                                    &args, &out, &thread, terminal, admission, progress, snapshot,
+                                    &args,
+                                    &out,
+                                    &thread,
+                                    terminal,
+                                    admission,
+                                    progress,
+                                    snapshot,
+                                    #[cfg(any(unix, windows))]
+                                    cards,
                                 )
                                 .await,
                             ))

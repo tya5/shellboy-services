@@ -41,8 +41,8 @@ jobs:
             awk -v name="$archive" '$2 == name {print; n++} END {if (n != 1) exit 1}' SHA256SUMS | sha256sum --strict -c -
             tar -xzf "$archive"
           )
-          cargo +"$RUST_TOOLCHAIN" build --locked --bin shellboy-acp --bin shellboy-mcp
-          python3 -B tests/acp-client.py "$core_dir/${archive%.tar.gz}/shellboy" target/debug/shellboy-acp - target/debug/shellboy-mcp
+          cargo +"$RUST_TOOLCHAIN" build --locked --bin shellboy-acp target/debug/shellboy-editor-bin shellboy-mcp --bin shellboy-editor
+          python3 -B tests/acp-client.py "$core_dir/${archive%.tar.gz}/shellboy" target/debug/shellboy-acp target/debug/shellboy-editor target/debug/shellboy-mcp
       - name: Run Windows scripted editor channel against pinned Core release
         if: runner.os == 'Windows'
         env:
