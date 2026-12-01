@@ -612,7 +612,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                             result = async {
                                 let cwd = lifecycle::existing(&args, &p, &thread).await?;
                                 if load { lifecycle::replay(&args, &out, &thread, notices).await?; }
-                                Ok(SessionPaths { cwd, root: project_root(&p).await, #[cfg(unix)] mcp: shellboy_cgi::session_mcp::reply(None)? })
+                                Ok(SessionPaths { cwd, root: project_root(&p).await, #[cfg(unix)] mcp: shellboy_cgi::session_mcp::empty_reply() })
                             } => result,
                         };
                         Effect::Attach(id, thread, g, result)

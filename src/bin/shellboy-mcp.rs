@@ -39,26 +39,96 @@ enum Action {
     Status,
 }
 
-#[derive(Deserialize)]
 struct Config {
     servers: Vec<ServerConfig>,
 }
 
 #[derive(Deserialize)]
-struct ServerConfig {
+struct UserConfig {
+    servers: Vec<UserServer>,
+}
+
+#[derive(Deserialize)]
+struct UserServer {
     name: String,
     version: String,
     command: Vec<String>,
     #[serde(default)]
     env_allow: Vec<String>,
-    #[serde(skip)]
-    editor_env: Option<std::collections::BTreeMap<String, String>>,
+}
+
+struct ServerConfig {
+    name: String,
+    version: String,
+    command: Vec<String>,
+    source: Source,
+}
+
+enum Source {
+    User(Vec<String>),
+    #[cfg(unix)]
+    Editor(std::collections::BTreeMap<String, String>),
+}
+
+#[derive(Clone, Copy)]
+enum Diagnostics {
+    Detailed,
+    #[cfg(unix)]
+    Quiet,
+}
+
+impl Diagnostics {
+    fn detailed(self) -> bool {
+        matches!(self, Self::Detailed)
+    }
+
+    fn report<T>(self, result: io::Result<T>) -> io::Result<T> {
+        if self.detailed() {
+            result
+        } else {
+            result.map_err(|_| io::Error::other("ACP MCP request failed"))
+        }
+    }
+}
+
+impl Source {
+    fn allow_list(&self) -> &[String] {
+        match self {
+            Self::User(keys) => keys,
+            #[cfg(unix)]
+            Self::Editor(_) => &[],
+        }
+    }
+
+    fn configure(&self, child: &mut Command, argv: &[String]) -> io::Result<Diagnostics> {
+        match self {
+            Self::User(keys) => {
+                for key in keys {
+                    let value = std::env::var_os(key).ok_or_else(|| {
+                        io::Error::other(format!(
+                            "required allow-listed environment variable is unset: {key}"
+                        ))
+                    })?;
+                    child.env(key, value);
+                }
+                let text = serde_json::to_string(argv).expect("string array serializes");
+                eprintln!("Command: {text}");
+                child.stderr(Stdio::inherit());
+                Ok(Diagnostics::Detailed)
+            }
+            #[cfg(unix)]
+            Self::Editor(env) => {
+                child.envs(env).stderr(Stdio::null());
+                Ok(Diagnostics::Quiet)
+            }
+        }
+    }
 }
 
 impl Config {
     fn load(path: &PathBuf) -> io::Result<Self> {
         let bytes = fs::read(path)?;
-        let config: Self = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+        let config: UserConfig = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
         let mut names = std::collections::BTreeSet::new();
         for server in &config.servers {
             if server.name.is_empty() || !names.insert(&server.name) {
@@ -90,7 +160,18 @@ impl Config {
                 )));
             }
         }
-        Ok(config)
+        Ok(Self {
+            servers: config
+                .servers
+                .into_iter()
+                .map(|server| ServerConfig {
+                    name: server.name,
+                    version: server.version,
+                    command: server.command,
+                    source: Source::User(server.env_allow),
+                })
+                .collect(),
+        })
     }
 
     #[cfg(unix)]
@@ -115,14 +196,11 @@ impl Config {
                     "MCP server name is present in both user and ACP session config",
                 ));
             }
-            let env = session_mcp::environment(&offer)
-                .ok_or_else(|| io::Error::other("Invalid ACP MCP environment"))?;
             self.servers.push(ServerConfig {
                 name: offer.name,
                 version: "editor-session".into(),
-                command: std::iter::once(offer.command).chain(offer.args).collect(),
-                env_allow: Vec::new(),
-                editor_env: Some(env),
+                command: offer.command,
+                source: Source::Editor(offer.env),
             });
         }
         Ok(())
@@ -145,50 +223,31 @@ struct Session {
 }
 
 impl Session {
-    fn start(server: &ServerConfig) -> io::Result<Self> {
-        let env_values: Vec<_> = server
-            .env_allow
-            .iter()
-            .map(|key| {
-                std::env::var_os(key)
-                    .map(|value| (key, value))
-                    .ok_or_else(|| {
-                        io::Error::other(format!(
-                            "required allow-listed environment variable is unset: {key}"
-                        ))
-                    })
-            })
-            .collect::<io::Result<_>>()?;
-        if server.editor_env.is_none() {
-            let command_text =
-                serde_json::to_string(&server.command).expect("string array serializes");
-            eprintln!("Command: {command_text}");
-        }
-        let mut child_command = Command::new(&server.command[0]);
+    fn start(server: &ServerConfig) -> io::Result<(Self, Diagnostics)> {
+        let (program, args) = server
+            .command
+            .split_first()
+            .ok_or_else(|| io::Error::other("Missing MCP executable"))?;
+        let mut child_command = Command::new(program);
         child_command
-            .args(&server.command[1..])
+            .args(args)
             .env_clear()
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(if server.editor_env.is_some() {
-                Stdio::null()
-            } else {
-                Stdio::inherit()
-            });
-        if let Some(env) = &server.editor_env {
-            child_command.envs(env);
-        }
-        for (key, value) in env_values {
-            child_command.env(key, value);
-        }
-        let mut child = child_command.spawn()?;
+            .stdout(Stdio::piped());
+        let diagnostics = server
+            .source
+            .configure(&mut child_command, &server.command)?;
+        let mut child = diagnostics.report(child_command.spawn())?;
         let input = BufWriter::new(child.stdin.take().expect("piped MCP stdin"));
         let output = BufReader::new(child.stdout.take().expect("piped MCP stdout"));
-        Ok(Self {
-            child,
-            input,
-            output,
-        })
+        Ok((
+            Self {
+                child,
+                input,
+                output,
+            },
+            diagnostics,
+        ))
     }
 
     fn send(&mut self, value: &Value) -> io::Result<()> {
@@ -294,7 +353,8 @@ async fn run(cli: Cli) -> io::Result<()> {
         Action::Status => {
             for server in config.servers {
                 let missing: Vec<_> = server
-                    .env_allow
+                    .source
+                    .allow_list()
                     .iter()
                     .filter(|key| std::env::var_os(key).is_none())
                     .collect();
@@ -366,21 +426,12 @@ fn invoke<T>(
     server: &ServerConfig,
     action: impl FnOnce(&mut Session) -> io::Result<T>,
 ) -> io::Result<T> {
-    let mut session = Session::start(server)?;
+    let (mut session, diagnostics) = Session::start(server)?;
     let result = session
-        .initialize(server.editor_env.is_none())
+        .initialize(diagnostics.detailed())
         .and_then(|()| action(&mut session));
-    let result = if server.editor_env.is_some() {
-        result.map_err(|_| io::Error::other("ACP MCP request failed"))
-    } else {
-        result
-    };
     let finish = session.finish();
-    match (result, finish) {
-        (Ok(value), Ok(())) => Ok(value),
-        (Err(error), _) => Err(error),
-        (Ok(_), Err(error)) => Err(error),
-    }
+    diagnostics.report(result.and_then(|value| finish.map(|()| value)))
 }
 
 fn one_line(text: &str) -> String {

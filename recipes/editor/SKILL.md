@@ -71,8 +71,8 @@ This recipe creates no service, file, or credential. End the editor/ACP session 
 
 ## Use an editor-provided MCP server
 
-In a Thread opened by a new ACP session on macOS or Linux, use
-`shellboy-mcp list` to see the editor's stdio offers. Inspect tools with
+On macOS or Linux, put `shellboy-mcp` on the Thread shell's `PATH`.
+In a Thread opened by a new ACP session, use `shellboy-mcp list` to see the editor's stdio offers. Inspect tools with
 `shellboy-mcp list-tools SERVER`; call one with
 `shellboy-mcp call SERVER TOOL '{}'`. Use the normal shell tool, not a new
 model tool. HTTP and SSE offers are not supported. An optional `--config FILE`

@@ -1,4 +1,4 @@
-use super::{FRAME, TEXT_FRAME, TEXT_LIMIT, failure, frame_fits};
+use super::{FRAME, TEXT_FRAME, TEXT_LIMIT, encode_frame, failure, frame_fits};
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::value::RawValue;
@@ -63,15 +63,6 @@ fn same_uid(stream: &UnixStream) -> bool {
     stream
         .peer_cred()
         .is_ok_and(|peer| peer.uid() == effective_uid())
-}
-
-fn encode_frame(value: &Value, limit: usize) -> io::Result<Vec<u8>> {
-    let mut bytes = serde_json::to_vec(value)?;
-    bytes.push(b'\n');
-    if bytes.len() > limit {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    Ok(bytes)
 }
 
 fn request_limit(value: &Value) -> usize {
