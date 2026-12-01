@@ -40,11 +40,19 @@ fn config_options(models: Vec<String>, saved: &Value) -> Result<Value> {
     )
 }
 
-pub async fn options(args: &Args, thread: &str, saved: &Value) -> Result<Value> {
+async fn discover(args: &Args, thread: &str, saved: &Value) -> Result<Value> {
     let result = args
         .cli(&["model", "list", "--thread", thread], None)
         .await?;
     config_options(catalogue(result)?, saved)
+}
+
+// An unavailable catalogue has no options to advertise. It cannot invalidate
+// the saved Thread or a successful mutation receipt.
+pub async fn options(args: &Args, thread: &str, saved: &Value) -> Value {
+    discover(args, thread, saved)
+        .await
+        .unwrap_or_else(|_| json!([]))
 }
 
 async fn call(args: &Args, argv: &[&str]) -> std::result::Result<Value, Selection> {
@@ -66,8 +74,7 @@ async fn change(args: &Args, thread: &str, model: &str) -> std::result::Result<V
     }
     let option = format!("--model={model}");
     let saved = call(args, &["thread", "set", "--thread", thread, &option]).await?;
-    let refreshed = catalogue(call(args, &list).await?).map_err(Selection::Bridge)?;
-    config_options(refreshed, &saved).map_err(Selection::Bridge)
+    Ok(options(args, thread, &saved).await)
 }
 
 pub async fn select(args: &Args, thread: &str, model: &str) -> Selection {

@@ -377,7 +377,7 @@ async fn open(args: &Args, p: &Value) -> Result<(String, SessionPaths)> {
         thread.into(),
         SessionPaths {
             cwd: cwd.into(),
-            config_options: models::options(args, thread, &result).await?,
+            config_options: models::options(args, thread, &result).await,
             root: project_root(p).await,
             #[cfg(unix)]
             mcp,
@@ -647,8 +647,8 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                             _ = detached => Err("ACP session closed".into()),
                             result = async {
                                 let (cwd, saved) = lifecycle::existing(&args, &p, &thread).await?;
-                                let config_options = models::options(&args, &thread, &saved).await?;
                                 if load { lifecycle::replay(&args, &out, &thread, notices).await?; }
+                                let config_options = models::options(&args, &thread, &saved).await;
                                 Ok(SessionPaths { cwd, config_options, root: project_root(&p).await, #[cfg(unix)] mcp: shellboy_cgi::session_mcp::empty_reply() })
                             } => result,
                         };

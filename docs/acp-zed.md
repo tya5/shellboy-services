@@ -96,11 +96,14 @@ Zed's model selector shows the models Core lists for that Thread's connection
 and the model currently saved in the Thread. Choosing a listed model saves it
 in Core for the next prompt. The selector rejects values outside the current
 list; this does not restrict model IDs you set directly through Core's CLI.
+If the catalogue is unavailable, the selector is omitted without blocking the
+session or undoing a saved selection. Reopen the session to read the list again.
 
 Zed のモデル選択欄には、その Thread の接続先について Core が返したモデル一覧と、
 Thread に保存されている現在のモデルが表示されます。一覧から選ぶと Core に保存され、
 次のプロンプトから使われます。一覧にない値は選択欄では指定できませんが、Core の CLI
-から直接指定できるモデル ID は制限されません。
+から直接指定できるモデル ID は制限されません。一覧を取得できない場合は選択欄を表示しませんが、
+セッションは利用でき、保存済みの選択は取り消されません。一覧を再取得するにはセッションを開き直します。
 
 ## Answering questions / 質問への回答
 
