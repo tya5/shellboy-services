@@ -92,6 +92,9 @@ class Model(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         assert self.path == '/v1/models', self.path
+        if catalogue_unavailable.is_set():
+            self.send_error(403)
+            return
         self.send_response(200)
         self.send_header('Content-Type', 'application/json')
         self.end_headers()
@@ -200,6 +203,7 @@ with (tempfile.TemporaryDirectory() as tmp,
     root = pathlib.Path(tmp)
     gate = root / 'shell-gate'
     os.mkfifo(gate)
+    catalogue_unavailable = threading.Event()
     selected_models = queue.Queue()
     allow_answer = threading.Event()
     allow_queue = threading.Event()
@@ -381,6 +385,13 @@ if argv[2:4] == ['status', '--limit']:
     hold('validation', True)
     if hold('validation-failure', True):
         sys.exit(1)
+if argv[2:5] == ['thread', 'set', '--thread'] and any(arg.startswith('--model=') for arg in argv[6:]):
+    hold('model-before-set', argv[5])
+    result = subprocess.run([core, *argv], stdout=subprocess.PIPE)
+    frame = json.loads(result.stdout)
+    hold('model-after-set' if frame['ok'] else 'model-after-set-receipt', frame)
+    sys.stdout.buffer.write(result.stdout)
+    sys.exit(result.returncode)
 if argv[2:4] == ['message', 'cancel']:
     result = subprocess.run([core, *argv], stdout=subprocess.PIPE)
     log('withdraw', json.loads(result.stdout))
@@ -513,8 +524,8 @@ os.execv(core, [core, *argv])
         external_to_project = created['result']['sessionId']
         model_session = dict(sessionId=external_to_project)
         def check_selector(frame, current):
-            selector, = frame['result']['configOptions']
-            assert selector['category'] == 'model' and selector['type'] == 'select', selector
+            selector, = (option for option in frame['result']['configOptions'] if option['category'] == 'model')
+            assert selector['type'] == 'select', selector
             offered = cli('model', 'list', '--thread', external_to_project)['models']
             assert {option['value'] for option in selector['options']} == set(offered), selector
             assert selector['currentValue'] == current, selector
@@ -536,7 +547,56 @@ os.execv(core, [core, *argv])
                 assert frame['result']['stopReason'] == 'end_turn', frame
                 break
         assert selected_models.get_nowait() == 'fixture-other'
-        print('ACP model select: 1 passed (Core options, saved selection, next prompt, invalid params)')
+        # Gate the completed mutation, then fail the provider catalogue before ACP refreshes.
+        mutation, release_mutation = arm('model-after-set')
+        tx('session/set_config_option', dict(model_session, configId=model_config, value='fixture'), 'model-refresh')
+        assert mutation.get(timeout=10)['ok'] is True
+        catalogue_unavailable.set()
+        os.write(release_mutation, b'1')
+        refreshed = rx()
+        assert refreshed['id'] == 'model-refresh' and not refreshed['result']['configOptions'], refreshed
+        assert cli('thread', 'get', '--thread', external_to_project)['model'] == 'fixture'
+
+        def model_request(method, params, updates=None):
+            tx(method, params, method)
+            while True:
+                frame = rx()
+                if frame.get('id') == method:
+                    return frame['result']
+                assert updates is not None and frame['method'] == 'session/update', frame
+                updates.append(frame['params']['update'])
+
+        # Session lifecycle is still usable with no catalogue (including loading saved text).
+        open_params = dict(cwd=tmp, mcpServers=[])
+        offline = model_request('session/new', open_params)
+        assert not offline['configOptions'], offline
+        target = dict(sessionId=offline['sessionId'])
+        model_request('session/close', model_session)
+        updates = []
+        loaded = model_request('session/load', dict(open_params, **model_session), updates)
+        assert not loaded['configOptions'], loaded
+        assert any('ACP selected model witness' in update.get('content', {}).get('text', '') for update in updates), updates
+        model_request('session/close', target)
+        resumed = model_request('session/resume', dict(open_params, **target))
+        assert not resumed['configOptions'], resumed
+        catalogue_unavailable.clear()
+
+        # Delete only this disposable fixture Thread after validation, before the real Core write.
+        selection, release_selection = arm('model-before-set')
+        receipt, release_receipt = arm('model-after-set-receipt')
+        tx('session/set_config_option', dict(target, configId=model_config, value='fixture-other'), 'model-core-refusal')
+        assert selection.get(timeout=10) == target['sessionId']
+        cli('thread', 'delete', '--thread', target['sessionId'])
+        os.write(release_selection, b'1')
+        rejected = receipt.get(timeout=10)
+        assert not rejected['ok'], rejected
+        os.write(release_receipt, b'1')
+        refused = output.get(timeout=35)
+        assert refused['id'] == 'model-core-refusal', refused
+        assert refused['error']['data'] == rejected['error'], refused
+        assert refused['error']['message'] == rejected['error']['message'], refused
+        model_request('session/close', target)
+        print('ACP model select: 1 passed (Core catalogue, next prompt, both refusals, catalogue failure)')
         if mcp:
             fixture = pathlib.Path(tmp) / 'acp-mcp-fixture.py'
             fixture.write_text("""import json, os, sys
@@ -682,7 +742,7 @@ for line in sys.stdin:
         while True:
             frame = rx()
             if frame.get('id') == 11:
-                assert 'configOptions' in frame['result']
+                assert 'result' in frame
                 break
             assert frame['params']['sessionId'] == existing
             replay.append(frame['params']['update'])
@@ -697,7 +757,7 @@ for line in sys.stdin:
         assert rx() == dict(jsonrpc='2.0', id=14, result={})
         tx('session/resume', attach, 13)
         resumed = rx()
-        assert resumed['id'] == 13 and 'configOptions' in resumed['result'], resumed
+        assert resumed['id'] == 13 and 'result' in resumed, resumed
         assert cli('thread', 'get', '--thread', existing)['title'] == 'Outside editor'
         # Retire a held attachment, then resume the same Thread without waiting for
         # the retired effect, its request error, or any Core completion.
@@ -716,7 +776,7 @@ for line in sys.stdin:
             assert frame.get('id') in (30, 31, 32), frame
             replies[frame['id']] = frame
         assert 'error' in replies[30], replies[30]
-        assert 'result' in replies[31] and 'configOptions' in replies[32]['result'], replies
+        assert 'result' in replies[31] and 'result' in replies[32], replies
         session = existing
         selected = project / 'selected file.rs'
         linked = project / 'linked.rs'
@@ -852,7 +912,7 @@ for line in sys.stdin:
         assert cli('turn', 'get', '--turn', running)['state'] == 'completed'
         tx('session/resume', attach, 22)
         resumed = rx()
-        assert resumed['id'] == 22 and 'configOptions' in resumed['result'], resumed
+        assert resumed['id'] == 22 and 'result' in resumed, resumed
         prompt(23, 'ACP stop then close fixture')
         receipt = admitted_frames.get(timeout=15)
         assert receipt['ok'] and receipt['result']['thread_id'] == session, receipt
@@ -876,7 +936,7 @@ for line in sys.stdin:
         assert cli('turn', 'get', '--turn', stopped)['state'] == 'stopped'
         tx('session/resume', attach, 25)
         resumed = rx()
-        assert resumed['id'] == 25 and 'configOptions' in resumed['result'], resumed
+        assert resumed['id'] == 25 and 'result' in resumed, resumed
         prompt(26, 'ACP slow interrupt fixture')
         while True:
             frame = rx()
@@ -1217,7 +1277,7 @@ for line in sys.stdin:
             check_no_editor(session)
             tx('session/resume', attach, 33)
             resumed = rx()
-            assert resumed['id'] == 33 and 'configOptions' in resumed['result'], resumed
+            assert resumed['id'] == 33 and 'result' in resumed, resumed
             tx('session/new', dict(cwd=str(project), mcpServers=[]), 36)
             opened = rx()
             assert opened['id'] == 36, opened
@@ -1333,7 +1393,7 @@ for line in sys.stdin:
             print('Editor channel: 1 passed (real Thread shell ping, independent routing, duplicate refusal, and no_editor)')
             tx('session/resume', attach, 38)
             resumed = rx()
-            assert resumed['id'] == 38 and 'configOptions' in resumed['result'], resumed
+            assert resumed['id'] == 38 and 'result' in resumed, resumed
             for operation, result in [
                 ('write', dict(padding='x' * (8 * 1024))),
                 ('read', dict(content='x', padding='x' * (8 * 1024))),
