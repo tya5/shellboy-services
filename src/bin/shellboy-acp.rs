@@ -26,7 +26,7 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     process::Command,
-    sync::{mpsc, oneshot, watch},
+    sync::{mpsc, oneshot},
     task::JoinSet,
     time::{Duration, timeout},
 };
@@ -39,6 +39,7 @@ type Publication = std::result::Result<(), &'static str>;
 struct Outbound {
     generation: Option<Weak<u64>>,
     offer: Option<Weak<questions::Publication>>,
+    selector: Option<Weak<()>>,
     message: Value,
     published: Option<oneshot::Sender<Publication>>,
 }
@@ -157,7 +158,7 @@ enum Session {
         generation: Arc<u64>,
         cwd: PathBuf,
         prompt: Option<ActivePrompt>,
-        models: watch::Sender<()>,
+        models: models::Publisher,
         #[cfg(any(unix, windows))]
         _editor: Option<shellboy_cgi::editor_channel::SessionSocket>,
         #[cfg(any(unix, windows))]
@@ -169,7 +170,7 @@ impl Session {
     fn open(
         generation: Arc<u64>,
         cwd: PathBuf,
-        models: watch::Sender<()>,
+        models: models::Publisher,
         #[cfg(any(unix, windows))] context: editor::Session,
     ) -> (Self, bool) {
         #[cfg(any(unix, windows))]
@@ -220,15 +221,12 @@ async fn send(out: &Output, message: Value) -> Result<()> {
     send_frame(out, message, None).await
 }
 
-async fn send_frame(
-    out: &Output,
-    message: Value,
-    offer: Option<Weak<questions::Publication>>,
-) -> Result<()> {
+async fn send_frame(out: &Output, message: Value, selector: Option<Weak<()>>) -> Result<()> {
     out.tx
         .send(Outbound {
             generation: out.generation.clone(),
-            offer,
+            offer: None,
+            selector,
             message,
             published: None,
         })
@@ -243,6 +241,7 @@ async fn publish(out: &Output, msg: Value) -> Publication {
         .send(Outbound {
             generation: out.generation.clone(),
             offer: None,
+            selector: None,
             message: msg,
             published: Some(published),
         })
@@ -258,11 +257,14 @@ async fn write_output(
     while let Some(Outbound {
         generation,
         offer,
+        selector,
         message,
         published,
     }) = rx.recv().await
     {
-        if generation.is_some_and(|g| g.upgrade().is_none()) {
+        if generation.is_some_and(|g| g.upgrade().is_none())
+            || selector.is_some_and(|lifetime| lifetime.upgrade().is_none())
+        {
             if let Some(published) = published {
                 let _ = published.send(Err("not_published"));
             }
@@ -411,8 +413,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                       generation: &Arc<u64>,
                       thread: &str,
                       paths: SessionPaths,
-                      client: &Client,
-                      (id, new): (Value, bool)| {
+                      client: &Client| {
         let SessionPaths {
             cwd,
             root,
@@ -421,7 +422,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
         } = paths;
         #[cfg(not(any(unix, windows)))]
         let _ = (thread, root, client);
-        let (publisher, triggers) = watch::channel(());
+        let publisher = models::Publisher::new(args.clone(), thread.into(), out.scoped(generation));
         let (session, unavailable) = Session::open(
             generation.clone(),
             cwd,
@@ -439,18 +440,12 @@ async fn serve(args: Args, out: Output) -> Result<()> {
             },
         );
         sessions.insert(thread.into(), session);
-        models::publisher(
-            args.clone(),
-            thread.into(),
-            out.clone(),
-            out.scoped(generation),
-            models::InitialPublication {
-                id,
-                new,
-                notice: unavailable.then(|| editor_notice(thread, client.notices)),
-            },
-            triggers,
-        );
+        unavailable.then(|| {
+            (
+                out.scoped(generation),
+                editor_notice(thread, client.notices),
+            )
+        })
     };
     loop {
         #[cfg(any(unix, windows))]
@@ -470,6 +465,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
             tokio::select! {
                 read = &mut read => break read.map_err(|_| "ACP input failed")?,
                 done = effects.join_next(), if !effects.is_empty() => {
+                    let mut initial_selector = None;
                     let (id, result) = match done.expect("nonempty").map_err(|_| "ACP effect task failed")? {
                         Effect::Initialize(id, result) => {
                             initializing = false;
@@ -480,8 +476,9 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                         }
                         Effect::Open(id, generation, result) => match result {
                             Ok((thread, paths)) => {
-                                enter_open(&mut sessions, &generation, &thread, paths, client.as_ref().expect("initialized"), (id, true));
-                                continue;
+                                let notice = enter_open(&mut sessions, &generation, &thread, paths, client.as_ref().expect("initialized"));
+                                initial_selector = Some((thread.clone(), notice));
+                                (id, Ok(json!({"sessionId":thread})))
                             }
                             Err(error) => (id, Err(error)),
                         },
@@ -493,8 +490,9 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                             match result {
                                 Ok(paths) => {
                                     let generation = generation.clone();
-                                    enter_open(&mut sessions, &generation, &thread, paths, client.as_ref().expect("initialized"), (id, false));
-                                    continue;
+                                    let notice = enter_open(&mut sessions, &generation, &thread, paths, client.as_ref().expect("initialized"));
+                                    initial_selector = Some((thread, notice));
+                                    (id, Ok(json!({})))
                                 }
                                 Err(error) => {
                                     sessions.remove(&thread);
@@ -529,7 +527,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                             };
                             send(&out, frame).await?;
                             if let Some(Session::Open { models, .. }) = sessions.get(&thread) {
-                                models.send_replace(());
+                                models.refresh();
                             }
                             continue;
                         }
@@ -543,7 +541,14 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                         ),
                     };
                     send(&out, response(id, result)).await?;
-
+                    if let Some((thread, notice)) = initial_selector {
+                        if let Some((scoped, notice)) = notice {
+                            send(&scoped, notice).await?;
+                        }
+                        if let Some(Session::Open { models, .. }) = sessions.get(&thread) {
+                            models.refresh();
+                        }
+                    }
                 }
                 ended = prompts.join_next(), if !prompts.is_empty() => {
                     ended.expect("nonempty").map_err(|_| "ACP prompt task failed")?;

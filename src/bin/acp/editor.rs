@@ -149,6 +149,7 @@ impl Calls {
         permit.send(super::Outbound {
             generation: out.generation.clone(),
             offer: None,
+            selector: None,
             message: json!({"jsonrpc":"2.0","id":id,"method":operation.method(),"params":params}),
             published: None,
         });
