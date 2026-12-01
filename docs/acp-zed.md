@@ -148,6 +148,9 @@ removes the socket and releases the lock; the empty lock file is reused.
 Each exchange uses one newline-terminated JSON request and one newline-terminated
 JSON reply, at most 4,096 bytes each including the newline. The client keeps its
 write half open while waiting for the reply; EOF cancels a pending request.
+The two-second watchdog bounds request intake and frame writes, and bounds
+reply reads once the first byte arrives. It does not limit dispatch or the
+wait for a reply to begin.
 
 Thread のシェルで `shellboy-editor ping` を実行します。ローカルの ACP セッションが
 その Thread のチャネルを所有していれば `{"ok":true}` を返します。利用できない場合は
@@ -164,7 +167,9 @@ Unix ソケットは `/tmp/shellboy-editor-UID` にあり、ACP セッション�
 
 要求と応答はそれぞれ改行で終わる JSON 1 件です。改行を含めて各 4,096 バイトが
 上限です。クライアントは応答を待つ間は書き込み側を閉じません。EOF を受け取ると
-処理中の要求を中止します。
+処理中の要求を中止します。要求の読み取りとフレームの書き込みには 2 秒の上限が
+あります。応答の読み取りは先頭のバイトを受け取ってから 2 秒が上限です。要求の処理や
+応答が始まるまでの待ち時間には、この上限は適用されません。
 
 ### Publish plans from a Thread / Thread から計画を表示する
 
