@@ -522,7 +522,8 @@ pub struct Actor {
 
 #[derive(PartialEq)]
 enum Phase {
-    Baseline,
+    Preparing,
+    Baseline(String),
     Sending,
     Queued(String),
     Withdrawing(String),
@@ -531,7 +532,7 @@ enum Phase {
 }
 
 enum Input {
-    Start,
+    Start(Prompt),
     Cancel,
     Detached,
     Form(Option<Value>),
@@ -542,9 +543,10 @@ enum Input {
 }
 
 enum Call {
+    Prepare(Prompt),
     AdmissionWatch(Option<String>),
     QuestionWatch(String),
-    Send,
+    Send(String),
     Resolve(String),
     Withdraw(String),
     Interrupt(String),
@@ -556,6 +558,7 @@ enum Call {
 }
 
 enum Fact {
+    Prepared(Result<String>),
     Watch(Value),
     QuestionHint(Result<Value>, u64),
     Sent(Value),
@@ -637,7 +640,7 @@ struct State {
 impl State {
     fn new() -> Self {
         Self {
-            phase: Phase::Baseline,
+            phase: Phase::Preparing,
             cancel: false,
             interrupted: false,
             interrupting: false,
@@ -741,7 +744,13 @@ impl State {
     ) -> Result<Vec<Cmd>> {
         let mut cmds = Vec::new();
         match input {
-            Input::Start => (),
+            Input::Start(prompt) => {
+                if prompt.references.is_some() {
+                    cmds.push(Cmd::Core(Call::Prepare(prompt)));
+                } else {
+                    self.phase = Phase::Baseline(prompt.full);
+                }
+            }
             Input::ObserverEvent(seq) => {
                 self.observer_event = seq;
                 if self
@@ -753,7 +762,7 @@ impl State {
             }
             Input::Detached | Input::Cancel if self.phase == Phase::Done => (),
             Input::Detached => return Err("ACP session closed".into()),
-            Input::Cancel if self.phase == Phase::Baseline => {
+            Input::Cancel if matches!(self.phase, Phase::Preparing | Phase::Baseline(_)) => {
                 self.phase = Phase::Done;
                 self.completion = Some(Ok(cancelled()));
             }
@@ -808,14 +817,20 @@ impl State {
                 }
             }
             Input::Effect(fact) => match fact {
+                Fact::Prepared(result) => {
+                    if self.phase == Phase::Preparing {
+                        self.phase = Phase::Baseline(result?);
+                    }
+                }
                 Fact::Watch(event) => {
                     self.watch = false;
                     let cursor = string(&event, "change_cursor")?.to_owned();
                     self.cursor = Some(cursor);
-                    match self.phase {
-                        Phase::Baseline => {
+                    match &mut self.phase {
+                        Phase::Baseline(text) => {
+                            let text = std::mem::take(text);
                             self.phase = Phase::Sending;
-                            cmds.push(Cmd::Core(Call::Send));
+                            cmds.push(Cmd::Core(Call::Send(text)));
                         }
                         Phase::Queued(_) | Phase::Withdrawing(_) => {
                             self.admission_event = event;
@@ -1014,7 +1029,7 @@ impl State {
         }
 
         match &self.phase {
-            Phase::Baseline => {
+            Phase::Baseline(_) => {
                 if !self.watch {
                     self.watch = true;
                     cmds.push(Cmd::Core(Call::AdmissionWatch(None)));
@@ -1196,7 +1211,6 @@ impl Actor {
         writes: &tokio::sync::mpsc::Sender<Result<Fact>>,
         call: Call,
         label: &str,
-        text: &str,
         progress: &watch::Receiver<u64>,
     ) -> Result<Option<Fact>> {
         // Hand off mutations here, in the same mailbox turn that admitted them.
@@ -1204,7 +1218,7 @@ impl Actor {
         let args = self.args.clone();
         let thread = self.thread.clone();
         match call {
-            Call::Send => {
+            Call::Send(text) => {
                 let child = args.dispatch(&[
                     "message",
                     "send",
@@ -1214,7 +1228,6 @@ impl Actor {
                     label,
                     "--text-stdin",
                 ])?;
-                let text = text.to_owned();
                 effects.spawn(async move {
                     let value = Args::receipt(child, Some(&text)).await?;
                     if value["ok"] != true {
@@ -1273,14 +1286,13 @@ impl Actor {
     }
 
     pub async fn run(mut self, label: &str, prompt: Prompt) -> Result<Value> {
-        let text = prompt.for_owner(&self.args).await?;
         let mut state = State::new();
         let mut effects = JoinSet::new();
         let (display_progress, mut progress) = watch::channel(0);
         let (writes, mut receipts) = tokio::sync::mpsc::channel(2);
         let mut form: Option<questions::Form> = None;
         let mut cancel_open = true;
-        let mut input = Input::Start;
+        let mut input = Input::Start(prompt);
         let tx = self.out.tx.clone();
         let mut permit: Option<tokio::sync::mpsc::Permit<Outbound>> = None;
         loop {
@@ -1290,7 +1302,7 @@ impl Actor {
                 match cmd {
                     Cmd::Core(call) => {
                         if let Some(fact) =
-                            self.dispatch(&mut effects, &writes, call, label, &text, &progress)?
+                            self.dispatch(&mut effects, &writes, call, label, &progress)?
                         {
                             followup = Some(Input::Effect(fact));
                         }
@@ -1380,6 +1392,7 @@ async fn receive_form(form: &mut Option<questions::Form>) -> Option<Value> {
 impl Call {
     async fn run(self, args: Args, thread: String, progress: watch::Receiver<u64>) -> Result<Fact> {
         Ok(match self {
+            Self::Prepare(prompt) => Fact::Prepared(prompt.for_owner(&args).await),
             Self::AdmissionWatch(cursor) => {
                 Fact::Watch(events(&args, &thread, cursor.as_deref()).await?)
             }

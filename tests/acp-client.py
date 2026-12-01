@@ -213,6 +213,8 @@ if argv[2:4] == ['history', 'read'] and (gates / 'candidate-body').exists():
         hold('candidate-body', argv[5])
     sys.stdout.buffer.write(result.stdout)
     sys.exit(result.returncode)
+if argv[2:4] == ['config', 'get']:
+    hold('embedded-config', True)
 if argv[2:4] == ['status', '--limit']:
     hold('validation', True)
     if hold('validation-failure', True):
@@ -397,6 +399,19 @@ os.execv(core, [core, *argv])
         linked = project / 'linked.rs'
         selection = dict(type='resource', resource=dict(uri=selected.as_uri() + '#L4-L6', text='fn selected() {}\n```'))
         link = dict(type='resource_link', uri=linked.as_uri(), name=linked.name)
+        config_waiting, _ = arm('embedded-config')
+        cancelled_context = 'ACP cancelled while reading the message limit'
+        before = cli('history', 'window', '--thread', session, '--before', '32', '--after', '0')
+        tx('session/prompt', dict(sessionId=session, prompt=[
+            dict(type='text', text=cancelled_context), selection,
+        ]), 60)
+        assert config_waiting.get(timeout=10)
+        tx('session/cancel', dict(sessionId=session))
+        cancelled = output.get(timeout=10)
+        assert cancelled['id'] == 60 and cancelled['result']['stopReason'] == 'cancelled', cancelled
+        after = cli('history', 'window', '--thread', session, '--before', '32', '--after', '0')
+        assert [row['node_id'] for row in before['items']] == [row['node_id'] for row in after['items']], after
+        # Keep the gate closed: the next prompt must be admitted independently.
         tx('session/prompt', dict(sessionId=session, prompt=[
             dict(type='text', text='ACP text fixture'), selection, link,
         ]), 3)
