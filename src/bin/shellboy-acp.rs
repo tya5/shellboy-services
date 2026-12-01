@@ -178,6 +178,30 @@ enum Session {
 }
 
 impl Session {
+    async fn close(self) {
+        #[cfg(any(unix, windows))]
+        if let Self::Open {
+            generation,
+            prompt,
+            models,
+            _editor,
+            _replies,
+            terminal_context,
+            ..
+        } = self
+        {
+            drop((prompt, models));
+            if let Some(channel) = _editor {
+                channel.close().await;
+            }
+            terminal_context
+                .terminals
+                .close(terminal_context.transport())
+                .await;
+            drop((_replies, generation));
+        }
+    }
+
     fn open(
         generation: Arc<u64>,
         cwd: PathBuf,
@@ -357,7 +381,6 @@ enum Effect {
     Initialize(Value, Result<Client>),
     Open(Value, Arc<u64>, Result<(String, SessionPaths)>),
     Attach(Value, String, u64, Result<SessionPaths>),
-    #[cfg(any(unix, windows))]
     Close(Value, String),
     Prompt(Value, String, u64, prompt::Outcome<Value>),
     ValidateModel(Value, String, u64, String, models::ModelResult<Vec<String>>),
@@ -493,110 +516,109 @@ async fn serve(args: Args, out: Output) -> Result<()> {
         tokio::pin!(read);
         let n = loop {
             tokio::select! {
-                        read = &mut read => break read.map_err(|_| "ACP input failed")?,
-                        done = effects.join_next(), if !effects.is_empty() => {
-                            let mut initial_selector = None;
-                            let (id, result) = match done.expect("nonempty").map_err(|_| "ACP effect task failed")? {
-                                Effect::Initialize(id, result) => {
-                                    initializing = false;
-                                    (id, result.map(|ready| {
-                                        client = Some(ready);
-                                        json!({"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"embeddedContext":true,"image":true},"loadSession":true,"sessionCapabilities":{"list":{},"resume":{},"close":{}}},"authMethods":[],"agentInfo":{"name":"shellboy-acp","version":env!("CARGO_PKG_VERSION")}})
-                                    }))
-                                }
-                                Effect::Open(id, generation, result) => match result {
-                                    Ok((thread, paths)) => {
-                                        let notice = enter_open(&mut sessions, &generation, &thread, paths, client.as_ref().expect("initialized"));
-                                        initial_selector = Some((thread.clone(), notice));
-                                        (id, Ok(json!({"sessionId":thread})))
-                                    }
-                                    Err(error) => (id, Err(error)),
-                                },
-                                Effect::Attach(id, thread, g, result) => {
-                                    let Some(Session::Opening { generation, .. }) = sessions.get(&thread).filter(|session| matches!(session, Session::Opening { generation, .. } if **generation == g)) else {
-                                        send(&out, response(id, Err("ACP session closed".into()))).await?;
-                                        continue;
-                                    };
-                                    match result {
-                                        Ok(paths) => {
-                                            let generation = generation.clone();
-                                            let notice = enter_open(&mut sessions, &generation, &thread, paths, client.as_ref().expect("initialized"));
-                                            initial_selector = Some((thread, notice));
-                                            (id, Ok(json!({})))
-                                        }
-                                        Err(error) => {
-                                            sessions.remove(&thread);
-                                            (id, Err(error))
-                                        }
-                                    }
-                                }
-                                Effect::ValidateModel(id, thread, g, target, validated) => {
-                                    let admitted = (|| {
-                                        if !matches!(sessions.get(&thread), Some(Session::Open { generation, .. }) if **generation == g) {
-                                            return Err(models::Failure::Bridge("ACP session closed".into()));
-                                        }
-                                        let catalogue = validated?;
-                                        let child = models::dispatch(&args, &thread, &target)?;
-                                        Ok((child, catalogue))
-                                    })();
-                                    match admitted {
-                                        Ok((child, catalogue)) => effects.spawn(async move {
-                                            Effect::SetModel(id, thread, models::write_reply(child, catalogue).await)
-                                        }),
-                                        Err(error) => {
-                                            send(&out, error.reply(id)).await?;
-                                            continue;
-                                        }
-                                    };
-                                    continue;
-                                }
-                                Effect::SetModel(id, thread, receipt) => {
-                                    let frame = match receipt {
-                                        Ok(result) => response(id, Ok(result)),
-                                        Err(error) => error.reply(id),
-                                    };
-                                    send(&out, frame).await?;
-                                    if let Some(Session::Open { models, .. }) = sessions.get(&thread) {
-                                        models.refresh();
-                                    }
-                                    continue;
-                                }
-            #[cfg(any(unix, windows))]
-                                Effect::Close(id, thread) => {
-                                    sessions.remove(&thread);
+                read = &mut read => break read.map_err(|_| "ACP input failed")?,
+                done = effects.join_next(), if !effects.is_empty() => {
+                    let mut initial_selector = None;
+                    let (id, result) = match done.expect("nonempty").map_err(|_| "ACP effect task failed")? {
+                        Effect::Initialize(id, result) => {
+                            initializing = false;
+                            (id, result.map(|ready| {
+                                client = Some(ready);
+                                json!({"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"embeddedContext":true,"image":true},"loadSession":true,"sessionCapabilities":{"list":{},"resume":{},"close":{}}},"authMethods":[],"agentInfo":{"name":"shellboy-acp","version":env!("CARGO_PKG_VERSION")}})
+                            }))
+                        }
+                        Effect::Open(id, generation, result) => match result {
+                            Ok((thread, paths)) => {
+                                let notice = enter_open(&mut sessions, &generation, &thread, paths, client.as_ref().expect("initialized"));
+                                initial_selector = Some((thread.clone(), notice));
+                                (id, Ok(json!({"sessionId":thread})))
+                            }
+                            Err(error) => (id, Err(error)),
+                        },
+                        Effect::Attach(id, thread, g, result) => {
+                            let Some(Session::Opening { generation, .. }) = sessions.get(&thread).filter(|session| matches!(session, Session::Opening { generation, .. } if **generation == g)) else {
+                                send(&out, response(id, Err("ACP session closed".into()))).await?;
+                                continue;
+                            };
+                            match result {
+                                Ok(paths) => {
+                                    let generation = generation.clone();
+                                    let notice = enter_open(&mut sessions, &generation, &thread, paths, client.as_ref().expect("initialized"));
+                                    initial_selector = Some((thread, notice));
                                     (id, Ok(json!({})))
                                 }
-                                Effect::Prompt(id, thread, g, result) => {
-                                    let reply = if !matches!(sessions.get(&thread), Some(Session::Open { generation, .. }) if **generation == g) {
-                                        rpc_error(id, -32000, "ACP session closed")
-                                    } else {
-                                        match result {
-                                            Ok(value) => response(id, Ok(value)),
-                                            Err(prompt::Failure::Bridge(error)) => rpc_error(id, -32000, &error),
-                                            Err(prompt::Failure::Attachment(error)) => json!({
-                                                "jsonrpc":"2.0", "id":id,
-                                                "error":{"code":-32000,"message":error["message"],"data":error}
-                                            }),
-                                        }
-                                    };
-                                    send(&out, reply).await?;
-                                    continue;
-                                }
-                            };
-                            send(&out, response(id, result)).await?;
-                            if let Some((thread, notice)) = initial_selector {
-                                if let Some((scoped, notice)) = notice {
-                                    send(&scoped, notice).await?;
-                                }
-                                if let Some(Session::Open { models, .. }) = sessions.get(&thread) {
-                                    models.refresh();
+                                Err(error) => {
+                                    sessions.remove(&thread);
+                                    (id, Err(error))
                                 }
                             }
                         }
-                        ended = prompts.join_next(), if !prompts.is_empty() => {
-                            ended.expect("nonempty").map_err(|_| "ACP prompt task failed")?;
+                        Effect::ValidateModel(id, thread, g, target, validated) => {
+                            let admitted = (|| {
+                                if !matches!(sessions.get(&thread), Some(Session::Open { generation, .. }) if **generation == g) {
+                                    return Err(models::Failure::Bridge("ACP session closed".into()));
+                                }
+                                let catalogue = validated?;
+                                let child = models::dispatch(&args, &thread, &target)?;
+                                Ok((child, catalogue))
+                            })();
+                            match admitted {
+                                Ok((child, catalogue)) => effects.spawn(async move {
+                                    Effect::SetModel(id, thread, models::write_reply(child, catalogue).await)
+                                }),
+                                Err(error) => {
+                                    send(&out, error.reply(id)).await?;
+                                    continue;
+                                }
+                            };
+                            continue;
+                        }
+                        Effect::SetModel(id, thread, receipt) => {
+                            let frame = match receipt {
+                                Ok(result) => response(id, Ok(result)),
+                                Err(error) => error.reply(id),
+                            };
+                            send(&out, frame).await?;
+                            if let Some(Session::Open { models, .. }) = sessions.get(&thread) {
+                                models.refresh();
+                            }
+                            continue;
+                        }
+                        Effect::Close(id, thread) => {
+                            sessions.remove(&thread);
+                            (id, Ok(json!({})))
+                        }
+                        Effect::Prompt(id, thread, g, result) => {
+                            let reply = if !matches!(sessions.get(&thread), Some(Session::Open { generation, .. }) if **generation == g) {
+                                rpc_error(id, -32000, "ACP session closed")
+                            } else {
+                                match result {
+                                    Ok(value) => response(id, Ok(value)),
+                                    Err(prompt::Failure::Bridge(error)) => rpc_error(id, -32000, &error),
+                                    Err(prompt::Failure::Attachment(error)) => json!({
+                                        "jsonrpc":"2.0", "id":id,
+                                        "error":{"code":-32000,"message":error["message"],"data":error}
+                                    }),
+                                }
+                            };
+                            send(&out, reply).await?;
+                            continue;
+                        }
+                    };
+                    send(&out, response(id, result)).await?;
+                    if let Some((thread, notice)) = initial_selector {
+                        if let Some((scoped, notice)) = notice {
+                            send(&scoped, notice).await?;
+                        }
+                        if let Some(Session::Open { models, .. }) = sessions.get(&thread) {
+                            models.refresh();
                         }
                     }
+                }
+                ended = prompts.join_next(), if !prompts.is_empty() => {
+                    ended.expect("nonempty").map_err(|_| "ACP prompt task failed")?;
+                }
+            }
         };
         if n == 0 {
             return Ok(());
@@ -700,10 +722,6 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                 {
                     Err("This session already has an open prompt".into())
                 }
-                #[cfg(any(unix, windows))]
-                Ok(thread) if matches!(sessions.get(thread), Some(Session::Open { terminal_context, .. }) if terminal_context.terminals.busy()) => {
-                    Err("Close the session before reopening it with active editor terminals".into())
-                }
                 Ok(thread) => {
                     let thread = thread.to_owned();
                     let (watch, detached) = oneshot::channel();
@@ -711,7 +729,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                     let g = generation;
                     let next = Arc::new(g);
                     let out = out.scoped(&next);
-                    sessions.insert(
+                    let previous = sessions.insert(
                         thread.clone(),
                         Session::Opening {
                             generation: next,
@@ -723,6 +741,9 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                     let load = method == "session/load";
                     let notices = client.as_ref().expect("initialized").notices;
                     effects.spawn(async move {
+                        if let Some(previous) = previous {
+                            previous.close().await;
+                        }
                         let result = tokio::select! {
                             _ = detached => Err("ACP session closed".into()),
                             result = async {
@@ -748,37 +769,15 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                     send(&out, response(id, Err("Session is closing".into()))).await?;
                     continue;
                 }
-                let closed = sessions.remove(thread);
-                #[cfg(any(unix, windows))]
-                if let Some(Session::Open {
-                    generation,
-                    prompt,
-                    models,
-                    _editor,
-                    _replies,
-                    terminal_context,
-                    ..
-                }) = closed
-                {
-                    drop(prompt);
-                    drop(models);
+                if let Some(closed @ Session::Open { .. }) = sessions.remove(thread) {
                     sessions.insert(thread.into(), Session::Closing);
                     let thread = thread.to_owned();
                     effects.spawn(async move {
-                        if let Some(channel) = _editor {
-                            channel.close().await;
-                        }
-                        terminal_context
-                            .terminals
-                            .close(terminal_context.transport())
-                            .await;
-                        drop((_replies, generation));
+                        closed.close().await;
                         Effect::Close(id, thread)
                     });
                     continue;
                 }
-                #[cfg(not(any(unix, windows)))]
-                drop(closed);
                 Ok(json!({}))
             }
             "session/set_config_option" if client.is_some() => {
