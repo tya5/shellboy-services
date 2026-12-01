@@ -1,6 +1,7 @@
 //! Stable ACP v1 model select over the Core CLI.
 use super::{Args, Result, response, rpc_error, string};
 use serde_json::{Value, json};
+use tokio::sync::oneshot;
 
 pub enum Selection {
     Changed(Value),
@@ -12,9 +13,7 @@ pub enum Selection {
 impl Selection {
     pub fn reply(self, id: Value) -> Value {
         match self {
-            Self::Changed(config_options) => {
-                response(id, Ok(json!({"configOptions":config_options})))
-            }
+            Self::Changed(_) => response(id, Ok(json!({"configOptions":[]}))),
             Self::Invalid => rpc_error(id, -32602, "Invalid model selection"),
             Self::Core(error) => json!({"jsonrpc":"2.0","id":id,"error":{
                 "code":-32000,"message":error["message"],"data":error
@@ -66,20 +65,35 @@ async fn call(args: &Args, argv: &[&str]) -> std::result::Result<Value, Selectio
     Ok(envelope["result"].clone())
 }
 
-async fn change(args: &Args, thread: &str, model: &str) -> std::result::Result<Value, Selection> {
+async fn change(
+    args: &Args,
+    thread: &str,
+    model: &str,
+    detached: oneshot::Receiver<()>,
+) -> std::result::Result<Value, Selection> {
     let list = ["model", "list", "--thread", thread];
-    let models = catalogue(call(args, &list).await?).map_err(Selection::Bridge)?;
+    let catalogue_result = tokio::select! {
+        biased;
+        _ = detached => return Err(Selection::Bridge("ACP session closed".into())),
+        result = call(args, &list) => result?,
+    };
+    let models = catalogue(catalogue_result).map_err(Selection::Bridge)?;
     if !models.iter().any(|offered| offered == model) {
         return Err(Selection::Invalid);
     }
     let option = format!("--model={model}");
-    let saved = call(args, &["thread", "set", "--thread", thread, &option]).await?;
-    Ok(options(args, thread, &saved).await)
+    // Once dispatched, the Core receipt settles this request even after Close.
+    call(args, &["thread", "set", "--thread", thread, &option]).await
 }
 
-pub async fn select(args: &Args, thread: &str, model: &str) -> Selection {
-    match change(args, thread, model).await {
-        Ok(options) => Selection::Changed(options),
+pub async fn select(
+    args: &Args,
+    thread: &str,
+    model: &str,
+    detached: oneshot::Receiver<()>,
+) -> Selection {
+    match change(args, thread, model, detached).await {
+        Ok(saved) => Selection::Changed(saved),
         Err(error) => error,
     }
 }
