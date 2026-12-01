@@ -60,7 +60,7 @@ pub async fn list(args: &Args, p: &Value) -> Result<Value> {
     Ok(response)
 }
 
-pub async fn existing(args: &Args, p: &Value, thread: &str) -> Result<(PathBuf, Value)> {
+pub async fn existing(args: &Args, p: &Value, thread: &str) -> Result<PathBuf> {
     let dir = cwd(p)?;
     let saved = args
         .cli(&["thread", "get", "--thread", thread], None)
@@ -71,7 +71,7 @@ pub async fn existing(args: &Args, p: &Value, thread: &str) -> Result<(PathBuf, 
     {
         return Err("Thread is not available in this project".into());
     }
-    Ok((PathBuf::from(cwd(&saved)?), saved))
+    Ok(PathBuf::from(cwd(&saved)?))
 }
 
 async fn update(out: &Output, thread: &str, update: Value) -> Result<()> {

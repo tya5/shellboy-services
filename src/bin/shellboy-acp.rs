@@ -26,7 +26,7 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     process::Command,
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     task::JoinSet,
     time::{Duration, timeout},
 };
@@ -157,6 +157,7 @@ enum Session {
         generation: Arc<u64>,
         cwd: PathBuf,
         prompt: Option<ActivePrompt>,
+        models: watch::Sender<()>,
         #[cfg(any(unix, windows))]
         _editor: Option<shellboy_cgi::editor_channel::SessionSocket>,
         #[cfg(any(unix, windows))]
@@ -168,6 +169,7 @@ impl Session {
     fn open(
         generation: Arc<u64>,
         cwd: PathBuf,
+        models: watch::Sender<()>,
         #[cfg(any(unix, windows))] context: editor::Session,
     ) -> (Self, bool) {
         #[cfg(any(unix, windows))]
@@ -191,6 +193,7 @@ impl Session {
                 generation,
                 cwd,
                 prompt: None,
+                models,
                 #[cfg(any(unix, windows))]
                 _editor: editor,
                 #[cfg(any(unix, windows))]
@@ -297,8 +300,6 @@ type ProjectRoot = Option<PathBuf>;
 
 struct SessionPaths {
     cwd: PathBuf,
-    saved_model: String,
-    catalogue: Option<Vec<String>>,
     root: ProjectRoot,
     #[cfg(unix)]
     mcp: Value,
@@ -328,8 +329,7 @@ enum Effect {
     Attach(Value, String, u64, Result<SessionPaths>),
     Prompt(Value, String, u64, Result<Value>),
     ValidateModel(Value, String, u64, String, models::ModelResult<Vec<String>>),
-    SetModel(Value, String, Vec<String>, models::ModelResult<String>),
-    PublishModels(String, u64, Option<Vec<String>>),
+    SetModel(Value, String, models::ModelResult<Value>),
 }
 
 async fn initialize(args: &Args, p: &Value) -> Result<Client> {
@@ -378,8 +378,6 @@ async fn open(args: &Args, p: &Value) -> Result<(String, SessionPaths)> {
         thread.into(),
         SessionPaths {
             cwd: cwd.into(),
-            saved_model: string(&result, "model")?.into(),
-            catalogue: models::catalogue(args, thread).await.ok(),
             root: project_root(p).await,
             #[cfg(unix)]
             mcp,
@@ -387,16 +385,19 @@ async fn open(args: &Args, p: &Value) -> Result<(String, SessionPaths)> {
     ))
 }
 
-fn model_update(thread: &str, options: Value) -> Value {
-    json!({"jsonrpc":"2.0","method":"session/update","params":{
-        "sessionId":thread,"update":{"sessionUpdate":"config_option_update","configOptions":options}
-    }})
+fn editor_notice(thread: &str, notices: bool) -> Value {
+    let title = "Shellboy editor channel unavailable for this session";
+    let update = if notices {
+        json!({"sessionUpdate":"notice","severity":"warning","title":title})
+    } else {
+        json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":format!("[{title}.]")}})
+    };
+    json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":thread,"update":update}})
 }
 
 async fn serve(args: Args, out: Output) -> Result<()> {
     let mut input = BufReader::new(tokio::io::stdin());
     let mut sessions = HashMap::<String, Session>::new();
-    let mut thread_models = HashMap::<String, models::ThreadModel>::new();
     let mut prompts = JoinSet::new();
     let mut client = None;
     let forms = questions::Responses::default();
@@ -410,20 +411,21 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                       generation: &Arc<u64>,
                       thread: &str,
                       paths: SessionPaths,
-                      client: &Client| {
+                      client: &Client,
+                      (id, new): (Value, bool)| {
         let SessionPaths {
             cwd,
-            saved_model,
-            catalogue,
             root,
             #[cfg(unix)]
             mcp,
         } = paths;
         #[cfg(not(any(unix, windows)))]
         let _ = (thread, root, client);
+        let (publisher, triggers) = watch::channel(());
         let (session, unavailable) = Session::open(
             generation.clone(),
             cwd,
+            publisher,
             #[cfg(any(unix, windows))]
             editor::Session {
                 thread: thread.into(),
@@ -437,10 +439,18 @@ async fn serve(args: Args, out: Output) -> Result<()> {
             },
         );
         sessions.insert(thread.into(), session);
-        (
-            (saved_model, catalogue),
-            unavailable.then(|| (thread.to_owned(), out.scoped(generation))),
-        )
+        models::publisher(
+            args.clone(),
+            thread.into(),
+            out.clone(),
+            out.scoped(generation),
+            models::InitialPublication {
+                id,
+                new,
+                notice: unavailable.then(|| editor_notice(thread, client.notices)),
+            },
+            triggers,
+        );
     };
     loop {
         #[cfg(any(unix, windows))]
@@ -460,7 +470,6 @@ async fn serve(args: Args, out: Output) -> Result<()> {
             tokio::select! {
                 read = &mut read => break read.map_err(|_| "ACP input failed")?,
                 done = effects.join_next(), if !effects.is_empty() => {
-                    let mut editor_notice = None;
                     let (id, result) = match done.expect("nonempty").map_err(|_| "ACP effect task failed")? {
                         Effect::Initialize(id, result) => {
                             initializing = false;
@@ -469,87 +478,58 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                                 json!({"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"embeddedContext":true},"loadSession":true,"sessionCapabilities":{"list":{},"resume":{},"close":{}}},"authMethods":[],"agentInfo":{"name":"shellboy-acp","version":env!("CARGO_PKG_VERSION")}})
                             }))
                         }
-                        Effect::Open(id, generation, result) => (id, result.map(|(thread, root)| {
-                            let ((saved, catalogue), notice) = enter_open(&mut sessions, &generation, &thread, root, client.as_ref().expect("initialized"));
-                            editor_notice = notice;
-                            let config_options = thread_models.entry(thread.clone()).or_insert(models::ThreadModel::Known(saved)).selector(catalogue.as_deref());
-                            json!({"sessionId":thread,"configOptions":config_options})
-                        })),
+                        Effect::Open(id, generation, result) => match result {
+                            Ok((thread, paths)) => {
+                                enter_open(&mut sessions, &generation, &thread, paths, client.as_ref().expect("initialized"), (id, true));
+                                continue;
+                            }
+                            Err(error) => (id, Err(error)),
+                        },
                         Effect::Attach(id, thread, g, result) => {
-                            let result = match sessions.get(&thread) {
-                                Some(Session::Opening { generation, .. }) if **generation == g => {
-                                    match result {
-                                        Ok(root) => {
-                                            let generation = generation.clone();
-                                            let ((saved, catalogue), notice) = enter_open(&mut sessions, &generation, &thread, root, client.as_ref().expect("initialized"));
-                                            let config_options = thread_models.entry(thread.clone()).or_insert(models::ThreadModel::Known(saved)).selector(catalogue.as_deref());
-                                            editor_notice = notice;
-                                            Ok(json!({"configOptions":config_options}))
-                                        }
-                                        Err(error) => {
-                                            sessions.remove(&thread);
-                                            if matches!(thread_models.get(&thread), Some(models::ThreadModel::Known(_))) {
-                                                thread_models.remove(&thread);
-                                            }
-                                            Err(error)
-                                        }
-                                    }
-                                }
-                                _ => Err("ACP session closed".into()),
+                            let Some(Session::Opening { generation, .. }) = sessions.get(&thread).filter(|session| matches!(session, Session::Opening { generation, .. } if **generation == g)) else {
+                                send(&out, response(id, Err("ACP session closed".into()))).await?;
+                                continue;
                             };
-                            (id, result)
+                            match result {
+                                Ok(paths) => {
+                                    let generation = generation.clone();
+                                    enter_open(&mut sessions, &generation, &thread, paths, client.as_ref().expect("initialized"), (id, false));
+                                    continue;
+                                }
+                                Err(error) => {
+                                    sessions.remove(&thread);
+                                    (id, Err(error))
+                                }
+                            }
                         }
                         Effect::ValidateModel(id, thread, g, target, validated) => {
                             let admitted = (|| {
-                                let Some(Session::Open { generation, prompt, .. }) = sessions.get(&thread)
-                                    .filter(|session| matches!(session, Session::Open { generation, .. } if **generation == g))
-                                else { return Err(models::Failure::Bridge("ACP session closed".into())) };
-                                let catalogue = validated?;
-                                if prompt.as_ref().is_some_and(|active| !active.detach.is_closed()) {
-                                    return Err(models::Failure::Bridge("This session already has an open prompt".into()));
+                                if !matches!(sessions.get(&thread), Some(Session::Open { generation, .. }) if **generation == g) {
+                                    return Err(models::Failure::Bridge("ACP session closed".into()));
                                 }
-                                let state = thread_models.get_mut(&thread).expect("open Thread model");
-                                let child = state.dispatch(&args, &thread, target)?;
-                                Ok((child, state.selector(Some(&catalogue)), catalogue, out.scoped(generation)))
+                                let catalogue = validated?;
+                                let child = models::dispatch(&args, &thread, &target)?;
+                                Ok((child, catalogue))
                             })();
                             match admitted {
-                                Ok((child, config, catalogue, scoped)) => {
-                                    let update = model_update(&thread, config);
-                                    effects.spawn(async move {
-                                        Effect::SetModel(id, thread, catalogue, models::saved_model(child).await)
-                                    });
-                                    send(&scoped, update).await?;
+                                Ok((child, catalogue)) => effects.spawn(async move {
+                                    Effect::SetModel(id, thread, models::write_reply(child, catalogue).await)
+                                }),
+                                Err(error) => {
+                                    send(&out, error.reply(id)).await?;
+                                    continue;
                                 }
-                                Err(error) => send(&out, error.reply(id)).await?,
-                            }
+                            };
                             continue;
                         }
-                        Effect::SetModel(id, thread, catalogue, receipt) => {
-                            let state = thread_models.get_mut(&thread).expect("pending Thread model");
-                            let frame = match state.settle(receipt) {
-                                Ok(()) => response(id, Ok(json!({"configOptions":state.selector(Some(&catalogue))}))),
+                        Effect::SetModel(id, thread, receipt) => {
+                            let frame = match receipt {
+                                Ok(result) => response(id, Ok(result)),
                                 Err(error) => error.reply(id),
                             };
-                            match sessions.get(&thread) {
-                                Some(Session::Open { generation, .. }) => {
-                                    let (args, g) = (args.clone(), **generation);
-                                    effects.spawn(async move {
-                                        let catalogue = models::catalogue(&args, &thread).await.ok();
-                                        Effect::PublishModels(thread, g, catalogue)
-                                    });
-                                }
-                                Some(Session::Opening { .. }) => {}
-                                None => { thread_models.remove(&thread); }
-                            }
                             send(&out, frame).await?;
-                            continue;
-                        }
-                        Effect::PublishModels(thread, g, catalogue) => {
-                            if let Some(Session::Open { generation, .. }) = sessions.get(&thread)
-                                && **generation == g
-                            {
-                                let state = thread_models.get(&thread).expect("open Thread model");
-                                send(&out.scoped(generation), model_update(&thread, state.selector(catalogue.as_deref()))).await?;
+                            if let Some(Session::Open { models, .. }) = sessions.get(&thread) {
+                                models.send_replace(());
                             }
                             continue;
                         }
@@ -563,15 +543,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                         ),
                     };
                     send(&out, response(id, result)).await?;
-                    if let Some((thread, scoped)) = editor_notice {
-                        let title = "Shellboy editor channel unavailable for this session";
-                        let update = if client.as_ref().is_some_and(|ready| ready.notices) {
-                            json!({"sessionUpdate":"notice","severity":"warning","title":title})
-                        } else {
-                            json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":format!("[{title}.]")}})
-                        };
-                        send(&scoped, json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":thread,"update":update}})).await?;
-                    }
+
                 }
                 ended = prompts.join_next(), if !prompts.is_empty() => {
                     ended.expect("nonempty").map_err(|_| "ACP prompt task failed")?;
@@ -678,12 +650,6 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                     let g = generation;
                     let next = Arc::new(g);
                     let out = out.scoped(&next);
-                    if matches!(
-                        thread_models.get(&thread),
-                        Some(models::ThreadModel::Known(_))
-                    ) {
-                        thread_models.remove(&thread);
-                    }
                     sessions.insert(
                         thread.clone(),
                         Session::Opening {
@@ -699,11 +665,9 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                         let result = tokio::select! {
                             _ = detached => Err("ACP session closed".into()),
                             result = async {
-                                let (cwd, saved) = lifecycle::existing(&args, &p, &thread).await?;
+                                let cwd = lifecycle::existing(&args, &p, &thread).await?;
                                 if load { lifecycle::replay(&args, &out, &thread, notices).await?; }
-                                let saved_model = string(&saved, "model")?.to_owned();
-                                let catalogue = models::catalogue(&args, &thread).await.ok();
-                                Ok(SessionPaths { cwd, saved_model, catalogue, root: project_root(&p).await, #[cfg(unix)] mcp: shellboy_cgi::session_mcp::empty_reply() })
+                                Ok(SessionPaths { cwd, root: project_root(&p).await, #[cfg(unix)] mcp: shellboy_cgi::session_mcp::empty_reply() })
                             } => result,
                         };
                         Effect::Attach(id, thread, g, result)
@@ -715,12 +679,6 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                 async {
                     let thread = string(p, "sessionId")?;
                     let closed = sessions.remove(thread);
-                    if matches!(
-                        thread_models.get(thread),
-                        Some(models::ThreadModel::Known(_))
-                    ) {
-                        thread_models.remove(thread);
-                    }
                     #[cfg(any(unix, windows))]
                     if let Some(Session::Open {
                         _editor: Some(channel),
@@ -762,12 +720,6 @@ async fn serve(args: Args, out: Output) -> Result<()> {
             "session/prompt" if client.is_some() => {
                 let start = (|| {
                     let thread = string(p, "sessionId")?.to_owned();
-                    if matches!(
-                        thread_models.get(&thread),
-                        Some(models::ThreadModel::Pending { .. })
-                    ) {
-                        return Err("This Thread is changing its model".into());
-                    }
                     let (generation, cwd, prompt) = match sessions.get_mut(&thread) {
                         Some(Session::Open {
                             generation,
