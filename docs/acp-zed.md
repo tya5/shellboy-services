@@ -358,11 +358,10 @@ sharing it; it may contain prompt text, shell output, and local paths.
 
 ### Editor-provided MCP servers
 
-On macOS and Linux, a new ACP session can offer stdio MCP servers for its
+On macOS and Linux, a new ACP session can offer stdio and Streamable HTTP MCP servers for its
 Thread. Put `shellboy-mcp` on the Thread shell's `PATH` to use the bare
 commands `shellboy-mcp list`, `shellboy-mcp list-tools SERVER`, and `shellboy-mcp call SERVER TOOL '{}'`. The model still uses its
-usual shell tool. HTTP and SSE offers are not supported and do not appear in
-the list. Load or resume does not restore offers from an earlier session.
+usual shell tool. Legacy HTTP+SSE offers are not supported and do not appear in the list. Load or resume does not restore offers from an earlier session.
 
 Use `--config FILE` to include an existing user config; the file is not
 changed. A name in both sources is refused rather than silently redirected.
@@ -375,17 +374,39 @@ accepts ordinary prompts. When there is no editor channel, only the user
 config is used. Close removes access to the offers; it does not
 revoke an already started MCP call. Only use servers you trust: the offered
 process receives its configured environment. The bridge does not log offers,
-and the CLI does not log offered argv or forward server stderr.
+and the CLI does not log offered argv, forward stdio server stderr, or print
+HTTP URLs, headers, session IDs, or error bodies as diagnostics. Successful
+MCP results are returned as supplied by the server.
+
+An explicit user config can also name an HTTP endpoint:
+
+```json
+{"servers":[{"name":"local-mcp","type":"http","url":"http://127.0.0.1:8765/mcp","headers":{}}]}
+```
+
+Use `shellboy-mcp --config FILE tools local-mcp` and
+`shellboy-mcp --config FILE call local-mcp TOOL '{}'`. `tools` and `list-tools`
+are equivalent. A stdio entry can specify `"type":"stdio"` or omit `type` as
+before. Use HTTPS for remote credentials and keep header values out of shared
+configs and logs. HTTP authentication uses configured headers only; there is
+no OAuth flow or environment interpolation for HTTP headers. HTTP 401 reports
+`mcp_http_unauthorized` and the configured server name. Each tool request starts
+a new MCP session and attempts DELETE if the server issued a session ID. The
+CLI does not follow redirects, open a standalone SSE stream, or reuse sessions
+across invocations. A Streamable HTTP POST can return JSON or an event-stream
+response for that request.
 
 #### 日本語
 
-macOS と Linux では、新しい ACP セッションでエディターが指定した stdio MCP
+macOS と Linux では、新しい ACP セッションでエディターが指定した stdio または Streamable HTTP の MCP
 サーバーを、そのスレッドの `shellboy-mcp list` と `call` で利用できます。
 これらのコマンドを使うには、スレッドのシェルの `PATH` に `shellboy-mcp` を
-置いてください。HTTP と
-SSE は未対応です。設定はセッションのメモリにのみ保持し、既存のエディターチャネルで渡します。
+置いてください。旧方式の HTTP+SSE は未対応です。設定はセッションのメモリにのみ保持し、既存のエディターチャネルで渡します。
 応答が改行を含めて 4,096 バイトに収まらない場合、`shellboy-mcp` はエラーを
 表示します。ACP セッションは開き、通常のプロンプトを受け付けます。
 セッションを閉じると利用できなくなり、再開時に復元しません。
 `--config FILE` で指定したユーザー設定は変更しません。同名のサーバーが両方にある
 場合はエラーになります。すでに開始した呼び出しは Close では停止しません。
+HTTP の認証には設定したヘッダーだけを使います。OAuth の操作や環境変数の展開は
+行いません。HTTP 401 の場合は `mcp_http_unauthorized` とサーバー名を表示します。
+CLI は操作ごとに MCP セッションを開き、ID が発行されていれば DELETE を試みます。

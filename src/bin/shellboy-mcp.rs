@@ -1,6 +1,10 @@
+#[path = "mcp/http.rs"]
+mod http;
+
 use clap::{Parser, Subcommand};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use shellboy_cgi::mcp_endpoint::Endpoint;
 use std::{
     fs,
     io::{self, BufRead, BufReader, BufWriter, Write},
@@ -9,10 +13,7 @@ use std::{
 };
 
 #[derive(Parser)]
-#[command(
-    version,
-    about = "Use configured stdio MCP servers as one-shot CLI commands"
-)]
+#[command(version, about = "Use configured MCP servers as one-shot CLI commands")]
 struct Cli {
     #[arg(long)]
     config: Option<PathBuf>,
@@ -24,6 +25,7 @@ struct Cli {
 enum Action {
     #[command(visible_alias = "list")]
     ListServers,
+    #[command(visible_alias = "tools")]
     ListTools {
         server: String,
     },
@@ -51,17 +53,38 @@ struct UserConfig {
 #[derive(Deserialize)]
 struct UserServer {
     name: String,
+    #[serde(default)]
     version: String,
+    #[serde(default, rename = "type")]
+    transport: UserTransport,
+    #[serde(default)]
     command: Vec<String>,
     #[serde(default)]
     env_allow: Vec<String>,
+    url: Option<url::Url>,
+    headers: Option<std::collections::BTreeMap<String, String>>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum UserTransport {
+    #[default]
+    Stdio,
+    Http,
 }
 
 struct ServerConfig {
     name: String,
     version: String,
-    command: Vec<String>,
-    source: Source,
+    transport: Transport,
+}
+
+enum Transport {
+    Stdio {
+        command: Vec<String>,
+        source: Source,
+    },
+    Http(Endpoint),
 }
 
 enum Source {
@@ -130,9 +153,39 @@ impl Config {
         let bytes = fs::read(path)?;
         let config: UserConfig = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
         let mut names = std::collections::BTreeSet::new();
-        for server in &config.servers {
-            if server.name.is_empty() || !names.insert(&server.name) {
+        let mut servers = Vec::new();
+        for server in config.servers {
+            if server.name.is_empty() || !names.insert(server.name.clone()) {
                 return Err(io::Error::other("server names must be nonempty and unique"));
+            }
+            if matches!(server.transport, UserTransport::Http) {
+                if !server.command.is_empty() || !server.env_allow.is_empty() {
+                    return Err(io::Error::other(
+                        "MCP HTTP config does not accept stdio fields",
+                    ));
+                }
+                let endpoint = Endpoint::new(
+                    server
+                        .url
+                        .ok_or_else(|| io::Error::other("MCP HTTP config requires a URL"))?,
+                    server.headers.unwrap_or_default().into_iter().collect(),
+                )
+                .map_err(io::Error::other)?;
+                servers.push(ServerConfig {
+                    name: server.name,
+                    version: if server.version.is_empty() {
+                        "http".into()
+                    } else {
+                        server.version
+                    },
+                    transport: Transport::Http(endpoint),
+                });
+                continue;
+            }
+            if server.url.is_some() || server.headers.is_some() {
+                return Err(io::Error::other(
+                    "MCP stdio config does not accept HTTP fields",
+                ));
             }
             if server.version.is_empty() || server.version.to_ascii_lowercase().contains("latest") {
                 return Err(io::Error::other(format!(
@@ -159,19 +212,16 @@ impl Config {
                     server.name
                 )));
             }
-        }
-        Ok(Self {
-            servers: config
-                .servers
-                .into_iter()
-                .map(|server| ServerConfig {
-                    name: server.name,
-                    version: server.version,
+            servers.push(ServerConfig {
+                name: server.name,
+                version: server.version,
+                transport: Transport::Stdio {
                     command: server.command,
                     source: Source::User(server.env_allow),
-                })
-                .collect(),
-        })
+                },
+            });
+        }
+        Ok(Self { servers })
     }
 
     #[cfg(unix)]
@@ -199,8 +249,13 @@ impl Config {
             self.servers.push(ServerConfig {
                 name: offer.name,
                 version: "editor-session".into(),
-                command: offer.command,
-                source: Source::Editor(offer.env),
+                transport: match offer.transport {
+                    session_mcp::Transport::Stdio { command, env } => Transport::Stdio {
+                        command,
+                        source: Source::Editor(env),
+                    },
+                    session_mcp::Transport::Http { endpoint } => Transport::Http(endpoint),
+                },
             });
         }
         Ok(())
@@ -216,6 +271,35 @@ impl Config {
 
 const MCP_PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
+fn initialize_request() -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": MCP_PROTOCOL_VERSIONS[0],
+            "capabilities": {},
+            "clientInfo": {
+                "name": "shellboy-mcp",
+                "version": env!("CARGO_PKG_VERSION")
+            }
+        }
+    })
+}
+
+fn negotiated_version(response: &Value) -> io::Result<&str> {
+    let server_version = response
+        .get("protocolVersion")
+        .and_then(Value::as_str)
+        .ok_or_else(|| io::Error::other("MCP initialize response omitted protocolVersion"))?;
+    if !MCP_PROTOCOL_VERSIONS.contains(&server_version) {
+        return Err(io::Error::other(format!(
+            "MCP server selected unsupported protocol version: {server_version}"
+        )));
+    }
+    Ok(server_version)
+}
+
 struct Session {
     child: Child,
     input: BufWriter<ChildStdin>,
@@ -223,9 +307,8 @@ struct Session {
 }
 
 impl Session {
-    fn start(server: &ServerConfig) -> io::Result<(Self, Diagnostics)> {
-        let (program, args) = server
-            .command
+    fn start(command: &[String], source: &Source) -> io::Result<(Self, Diagnostics)> {
+        let (program, args) = command
             .split_first()
             .ok_or_else(|| io::Error::other("Missing MCP executable"))?;
         let mut child_command = Command::new(program);
@@ -234,9 +317,7 @@ impl Session {
             .env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
-        let diagnostics = server
-            .source
-            .configure(&mut child_command, &server.command)?;
+        let diagnostics = source.configure(&mut child_command, command)?;
         let mut child = diagnostics.report(child_command.spawn())?;
         let input = BufWriter::new(child.stdin.take().expect("piped MCP stdin"));
         let output = BufReader::new(child.stdout.take().expect("piped MCP stdout"));
@@ -275,31 +356,9 @@ impl Session {
     }
 
     fn initialize(&mut self, report_version: bool) -> io::Result<()> {
-        let client_version = MCP_PROTOCOL_VERSIONS[0];
-        let initialize = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": client_version,
-                "capabilities": {},
-                "clientInfo": {
-                    "name": "shellboy-mcp",
-                    "version": env!("CARGO_PKG_VERSION")
-                }
-            }
-        });
-        self.send(&initialize)?;
+        self.send(&initialize_request())?;
         let response = self.receive_id(1)?;
-        let server_version = response
-            .get("protocolVersion")
-            .and_then(Value::as_str)
-            .ok_or_else(|| io::Error::other("MCP initialize response omitted protocolVersion"))?;
-        if !MCP_PROTOCOL_VERSIONS.contains(&server_version) {
-            return Err(io::Error::other(format!(
-                "MCP server selected unsupported protocol version: {server_version}"
-            )));
-        }
+        let server_version = negotiated_version(&response)?;
         if report_version {
             eprintln!("Negotiated MCP protocol: {server_version}");
         }
@@ -352,9 +411,11 @@ async fn run(cli: Cli) -> io::Result<()> {
         }
         Action::Status => {
             for server in config.servers {
-                let missing: Vec<_> = server
-                    .source
-                    .allow_list()
+                let keys = match &server.transport {
+                    Transport::Stdio { source, .. } => source.allow_list(),
+                    Transport::Http(_) => &[],
+                };
+                let missing: Vec<_> = keys
                     .iter()
                     .filter(|key| std::env::var_os(key).is_none())
                     .collect();
@@ -379,9 +440,7 @@ async fn run(cli: Cli) -> io::Result<()> {
         }
         Action::ListTools { server } => {
             let server = config.server(&server)?;
-            let result = invoke(server, |session| {
-                session.request(2, "tools/list", json!({}))
-            })?;
+            let result = invoke(server, 2, "tools/list", json!({})).await?;
             for tool in result["tools"].as_array().into_iter().flatten() {
                 println!(
                     "{}\t{}",
@@ -392,9 +451,7 @@ async fn run(cli: Cli) -> io::Result<()> {
         }
         Action::Schema { server, tool } => {
             let server = config.server(&server)?;
-            let result = invoke(server, |session| {
-                session.request(2, "tools/list", json!({}))
-            })?;
+            let result = invoke(server, 2, "tools/list", json!({})).await?;
             let schema = result["tools"]
                 .as_array()
                 .into_iter()
@@ -410,9 +467,13 @@ async fn run(cli: Cli) -> io::Result<()> {
         Action::Call { server, tool, args } => {
             let arguments: Value = serde_json::from_str(&args).map_err(io::Error::other)?;
             let server = config.server(&server)?;
-            let result = invoke(server, |session| {
-                session.request(3, "tools/call", json!({"name":tool,"arguments":arguments}))
-            })?;
+            let result = invoke(
+                server,
+                3,
+                "tools/call",
+                json!({"name":tool,"arguments":arguments}),
+            )
+            .await?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&result).map_err(io::Error::other)?
@@ -422,14 +483,17 @@ async fn run(cli: Cli) -> io::Result<()> {
     Ok(())
 }
 
-fn invoke<T>(
-    server: &ServerConfig,
-    action: impl FnOnce(&mut Session) -> io::Result<T>,
-) -> io::Result<T> {
-    let (mut session, diagnostics) = Session::start(server)?;
+async fn invoke(server: &ServerConfig, id: u64, method: &str, params: Value) -> io::Result<Value> {
+    let (command, source) = match &server.transport {
+        Transport::Http(endpoint) => {
+            return http::invoke(&server.name, endpoint, method, params).await;
+        }
+        Transport::Stdio { command, source } => (command, source),
+    };
+    let (mut session, diagnostics) = Session::start(command, source)?;
     let result = session
         .initialize(diagnostics.detailed())
-        .and_then(|()| action(&mut session));
+        .and_then(|()| session.request(id, method, params));
     let finish = session.finish();
     diagnostics.report(result.and_then(|value| finish.map(|()| value)))
 }

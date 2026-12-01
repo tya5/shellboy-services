@@ -13,7 +13,7 @@ Use the pinned Playwright MCP package in either of two explicit modes. The `shel
 ## Not built
 
 - No OAuth, remote MCP, daemon/broker, server registry, or credential store.
-- `shellboy-mcp` is a stdio client only; it does not connect to a running HTTP MCP server. Use an external MCP client with Streamable HTTP support for the Thread-service mode.
+- `shellboy-mcp` supports one-shot Streamable HTTP calls, but opens a new MCP session per invocation. For the stateful Thread-service workflow, use a client that keeps a session across calls.
 - The Playwright HTTP server does not publish or validate Shellboy's named-service endpoint token. Do not register it as a named service or expose it through `shellboy.call`; use its loopback URL only with a local MCP client. Every local process that can reach the port can use the server.
 - No automatic browser profile selection, account login, permission grants, or approvals for consequential actions.
 - No `@latest` package selector. This recipe pins `@playwright/mcp@0.0.40`; review and deliberately update the pin if a newer version is needed.
