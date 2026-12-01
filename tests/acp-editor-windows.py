@@ -21,13 +21,6 @@ class Model(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
-    def do_GET(self):
-        assert self.path == '/v1/models', self.path
-        self.send_response(200)
-        self.send_header('Content-Type', 'application/json')
-        self.end_headers()
-        self.wfile.write(json.dumps(dict(data=[dict(id='fixture'), dict(id='fixture-other')])).encode())
-
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         latest = next(item for item in reversed(request['input'])
@@ -64,7 +57,11 @@ def start(stack, command, stdin=None, env=None):
     def receive():
         try:
             for line in process.stdout:
-                output.put(json.loads(line))
+                frame = json.loads(line)
+                if (frame.get('method') == 'session/update'
+                        and frame['params']['update']['sessionUpdate'] == 'config_option_update'):
+                    continue
+                output.put(frame)
         finally:
             output.put(None)
 

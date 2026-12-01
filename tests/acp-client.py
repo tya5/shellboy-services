@@ -180,15 +180,24 @@ class Model(http.server.BaseHTTPRequestHandler):
         emit(dict(type='response.completed', response=dict(id='fixture', output=[item], status='completed')))
 
 
-def lines(stream, after_frame=lambda _: None):
+def is_selector(frame):
+    return (frame.get('method') == 'session/update'
+            and frame['params']['update']['sessionUpdate'] == 'config_option_update')
+
+
+def lines(stream, after_frame=lambda _: None, selectors=None):
     result = queue.Queue()
     def read():
         try:
             for line in stream:
                 if line.strip():
                     frame = json.loads(line)
-                    result.put(frame)
-                    after_frame(frame)
+                    if is_selector(frame):
+                        if selectors is not None:
+                            selectors.put(frame)
+                    else:
+                        result.put(frame)
+                        after_frame(frame)
         finally:
             result.put(None)
     threading.Thread(target=read, daemon=True).start()
@@ -385,6 +394,9 @@ if argv[2:4] == ['status', '--limit']:
     hold('validation', True)
     if hold('validation-failure', True):
         sys.exit(1)
+if argv[2:5] == ['model', 'list', '--thread']:
+    for gate in ('model-new-discovery', 'model-load-discovery', 'model-resume-discovery'):
+        hold(gate, argv[5])
 if argv[2:5] == ['thread', 'set', '--thread'] and any(arg.startswith('--model=') for arg in argv[6:]):
     hold('model-before-refused-set', argv[5])
     result = subprocess.run([core, *argv], stdout=subprocess.PIPE)
@@ -505,7 +517,8 @@ os.execv(core, [core, *argv])
                 output_parked.set()
                 resume_output.wait()
         stdout = os.fdopen(reader, 'rb')
-        output = lines(stdout, after_frame)
+        selector_output = queue.Queue()
+        output = lines(stdout, after_frame, selector_output)
         def tx(method, params, id=None):
             frame = dict(jsonrpc='2.0', method=method, params=params)
             if id is not None:
@@ -544,12 +557,12 @@ os.execv(core, [core, *argv])
             assert selector['currentValue'] == current, selector
             return selector['id']
         def read_model_update(thread=external_to_project):
-            frame = rx()
+            frame = selector_output.get(timeout=35)
             assert frame['method'] == 'session/update' and frame['params']['sessionId'] == thread, frame
             update = frame['params']['update']
             assert update['sessionUpdate'] == 'config_option_update', update
             return update
-        model_config = check_selector(created['result'], cli('thread', 'get', '--thread', external_to_project)['model'])
+        model_config = check_selector(read_model_update(), cli('thread', 'get', '--thread', external_to_project)['model'])
         tx('session/set_config_option', dict(model_session, configId=model_config, value='fixture-other'), 'model-change')
         changed = rx()
         assert changed['id'] == 'model-change', changed
@@ -589,24 +602,35 @@ os.execv(core, [core, *argv])
                 assert updates is not None and frame['method'] == 'session/update', frame
                 updates.append(frame['params']['update'])
 
-        # Session lifecycle is still usable with no catalogue (including loading saved text).
+        # Lifecycle replies and replay are not blocked by held discovery.
         open_params = dict(cwd=tmp, mcpServers=[])
+        discovery, release_discovery = arm('model-new-discovery')
         offline = model_request('session/new', open_params)
-        assert not model_selectors(offline), offline
         target = dict(sessionId=offline['sessionId'])
+        assert discovery.get(timeout=10) == target['sessionId']
+        os.write(release_discovery, b'1')
+        assert not model_selectors(read_model_update(target['sessionId']))
+
         model_request('session/close', model_session)
+        discovery, release_discovery = arm('model-load-discovery')
         updates = []
-        loaded = model_request('session/load', dict(open_params, **model_session), updates)
-        assert not model_selectors(loaded), loaded
+        model_request('session/load', dict(open_params, **model_session), updates)
         assert any('ACP selected model witness' in update.get('content', {}).get('text', '') for update in updates), updates
+        assert discovery.get(timeout=10) == external_to_project
+        os.write(release_discovery, b'1')
+        assert not model_selectors(read_model_update())
+
         model_request('session/close', target)
-        resumed = model_request('session/resume', dict(open_params, **target))
-        assert not model_selectors(resumed), resumed
+        discovery, release_discovery = arm('model-resume-discovery')
+        model_request('session/resume', dict(open_params, **target))
+        assert discovery.get(timeout=10) == target['sessionId']
+        os.write(release_discovery, b'1')
+        assert not model_selectors(read_model_update(target['sessionId']))
         catalogue_unavailable.clear()
 
         model_request('session/close', model_session)
-        reopened = model_request('session/resume', dict(open_params, **model_session))
-        check_selector(reopened, 'fixture')
+        model_request('session/resume', dict(open_params, **model_session))
+        check_selector(read_model_update(), 'fixture')
 
         # Core commits, but the adapter drops its write receipt.
         lost, release_lost = arm('model-lost-receipt')

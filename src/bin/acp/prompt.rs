@@ -1382,6 +1382,7 @@ impl Actor {
                             .send(Outbound {
                                 generation: self.out.generation.clone(),
                                 offer,
+                                selector: None,
                                 message,
                                 published: None,
                             });
