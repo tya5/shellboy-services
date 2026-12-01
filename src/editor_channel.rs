@@ -50,7 +50,7 @@ fn encode_frame(value: &Value, limit: usize) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(unix)]
 pub(crate) fn bounded_control_reply(reply: Value, too_large: &str) -> Value {
     match encode_frame(&reply, FRAME) {
         Ok(_) => reply,

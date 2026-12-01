@@ -1,4 +1,4 @@
 pub mod editor_channel;
 pub mod mcp_endpoint;
-#[cfg(any(unix, windows))]
+#[cfg(unix)]
 pub mod session_mcp;

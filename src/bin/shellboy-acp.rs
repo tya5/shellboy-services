@@ -296,7 +296,7 @@ type ProjectRoot = Option<PathBuf>;
 struct SessionPaths {
     cwd: PathBuf,
     root: ProjectRoot,
-    #[cfg(any(unix, windows))]
+    #[cfg(unix)]
     mcp: Value,
 }
 
@@ -363,7 +363,7 @@ async fn open(args: &Args, p: &Value) -> Result<(String, SessionPaths)> {
     if !std::path::Path::new(cwd).is_absolute() {
         return Err("Session cwd must be absolute".into());
     }
-    #[cfg(any(unix, windows))]
+    #[cfg(unix)]
     let mcp = shellboy_cgi::session_mcp::reply(p.get("mcpServers"))?;
     let result = args.cli(&["thread", "create", "--cwd", cwd], None).await?;
     let thread = string(&result, "thread_id")?;
@@ -372,7 +372,7 @@ async fn open(args: &Args, p: &Value) -> Result<(String, SessionPaths)> {
         SessionPaths {
             cwd: cwd.into(),
             root: project_root(p).await,
-            #[cfg(any(unix, windows))]
+            #[cfg(unix)]
             mcp,
         },
     ))
@@ -398,7 +398,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
         let SessionPaths {
             cwd,
             root,
-            #[cfg(any(unix, windows))]
+            #[cfg(unix)]
             mcp,
         } = paths;
         #[cfg(not(any(unix, windows)))]
@@ -414,6 +414,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                 calls: calls.clone(),
                 caps: client.fs,
                 identified_plan: client.identified_plan,
+                #[cfg(unix)]
                 mcp,
             },
         );
@@ -612,7 +613,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                             result = async {
                                 let cwd = lifecycle::existing(&args, &p, &thread).await?;
                                 if load { lifecycle::replay(&args, &out, &thread, notices).await?; }
-                                Ok(SessionPaths { cwd, root: project_root(&p).await, #[cfg(any(unix, windows))] mcp: shellboy_cgi::session_mcp::empty_reply() })
+                                Ok(SessionPaths { cwd, root: project_root(&p).await, #[cfg(unix)] mcp: shellboy_cgi::session_mcp::empty_reply() })
                             } => result,
                         };
                         Effect::Attach(id, thread, g, result)
