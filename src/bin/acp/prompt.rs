@@ -818,12 +818,8 @@ impl State {
     ) -> Outcome<Vec<Cmd>> {
         let mut cmds = Vec::new();
         match input {
-            Input::Start(prompt) => {
-                if prompt.references.is_some() || !prompt.images.is_empty() {
-                    cmds.push(Cmd::Core(Call::Prepare(prompt)));
-                } else {
-                    self.phase = Phase::Baseline(prompt.full);
-                }
+            Input::Start(blocks) => {
+                cmds.push(Cmd::Core(Call::Prepare(blocks)));
             }
             Input::ObserverEvent(seq) => {
                 self.observer_event = seq;
