@@ -822,7 +822,9 @@ os.execv(core, [core, *argv])
             def check_no_editor(thread):
                 code, reply = ping(thread)
                 assert code != 0 and reply['error']['code'] == 'no_editor', (code, reply)
-            check_no_editor(session)  # Previous step closed this session.
+            tx('session/close', dict(sessionId=session), 61)
+            assert rx() == dict(jsonrpc='2.0', id=61, result={})
+            check_no_editor(session)
             tx('session/resume', attach, 33)
             assert rx() == dict(jsonrpc='2.0', id=33, result={})
             tx('session/new', dict(cwd=str(project), mcpServers=[]), 36)
@@ -852,8 +854,8 @@ os.execv(core, [core, *argv])
                 notice = duplicate_output.get(timeout=10)['params']
                 assert notice['sessionId'] == session and notice['update']['sessionUpdate'] == 'notice'
                 duplicate_request('session/close', dict(sessionId=session), 3)
-                tx('session/close', dict(sessionId=external_to_project), 36)
-                assert rx() == dict(jsonrpc='2.0', id=36, result={})
+                tx('session/close', dict(sessionId=external_to_project), 62)
+                assert rx() == dict(jsonrpc='2.0', id=62, result={})
                 other = dict(attach, sessionId=external_to_project, cwd=tmp)
                 duplicate_request('session/resume', other, 4)
                 verify_plans(lambda: duplicate_output.get(timeout=10), external_to_project, True)
