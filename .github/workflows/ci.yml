@@ -4,6 +4,7 @@ permissions:
   contents: read
 env:
   RUST_TOOLCHAIN: 1.99.1
+  ACP_CORE_TAG: v0.21.0
 jobs:
   check:
     strategy:
@@ -26,15 +27,15 @@ jobs:
       - name: Run locked tests
         if: ${{ !cancelled() }}
         run: cargo +"$RUST_TOOLCHAIN" test --locked
-      - name: Run scripted ACP suite against released Core v0.20.0
+      - name: Run scripted ACP suite against pinned Core release
         if: runner.os == 'Linux'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           core_dir=$(mktemp -d)
           trap 'rm -rf "$core_dir"' EXIT
-          archive=shellboy-v0.20.0-x86_64-unknown-linux-gnu.tar.gz
-          gh release download v0.20.0 -R tya5/shellboy -p "$archive" -p SHA256SUMS -D "$core_dir"
+          archive=shellboy-${ACP_CORE_TAG}-x86_64-unknown-linux-gnu.tar.gz
+          gh release download "$ACP_CORE_TAG" -R tya5/shellboy -p "$archive" -p SHA256SUMS -D "$core_dir"
           (
             cd "$core_dir"
             awk -v name="$archive" '$2 == name {print; n++} END {if (n != 1) exit 1}' SHA256SUMS | sha256sum --strict -c -
@@ -42,15 +43,15 @@ jobs:
           )
           cargo +"$RUST_TOOLCHAIN" build --locked --bin shellboy-acp --bin shellboy-mcp
           python3 -B tests/acp-client.py "$core_dir/${archive%.tar.gz}/shellboy" target/debug/shellboy-acp - target/debug/shellboy-mcp
-      - name: Run Windows scripted editor channel against released Core v0.20.0
+      - name: Run Windows scripted editor channel against pinned Core release
         if: runner.os == 'Windows'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           core_dir=$(mktemp -d)
           trap 'rm -rf "$core_dir"' EXIT
-          archive=shellboy-v0.20.0-x86_64-pc-windows-msvc.zip
-          gh release download v0.20.0 -R tya5/shellboy -p "$archive" -p SHA256SUMS -D "$core_dir"
+          archive=shellboy-${ACP_CORE_TAG}-x86_64-pc-windows-msvc.zip
+          gh release download "$ACP_CORE_TAG" -R tya5/shellboy -p "$archive" -p SHA256SUMS -D "$core_dir"
           (
             cd "$core_dir"
             awk -v name="$archive" '$2 == name {print; n++} END {if (n != 1) exit 1}' SHA256SUMS | sha256sum --strict -c -
