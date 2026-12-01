@@ -100,6 +100,11 @@ impl Config {
             match editor_channel::request(json!({"method": "mcp_servers", "params": {}})).await {
                 Err("no_editor") => return Ok(()),
                 Ok(reply) if reply["ok"] == true => reply,
+                Ok(reply) if reply["error"]["code"] == session_mcp::OFFERS_TOO_LARGE => {
+                    return Err(io::Error::other(
+                        "ACP MCP offers exceed the editor channel control frame limit",
+                    ));
+                }
                 _ => return Err(io::Error::other("Cannot read ACP MCP offers")),
             };
         let offers: Vec<session_mcp::Offer> = serde_json::from_value(reply["servers"].take())

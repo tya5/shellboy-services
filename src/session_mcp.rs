@@ -62,12 +62,14 @@ pub fn environment(offer: &Offer) -> Option<BTreeMap<String, String>> {
     Some(values)
 }
 
-/// Admit the exact reply under the existing control-frame limit, including newline.
+pub const OFFERS_TOO_LARGE: &str = "mcp_offers_too_large";
+
+/// Keep a bounded MCP refusal in the session rather than refusing session/new.
 pub fn reply(value: Option<&serde_json::Value>) -> Result<serde_json::Value, &'static str> {
     let result = serde_json::json!({"ok": true, "servers": offers(value)?});
     let bytes = serde_json::to_vec(&result).map_err(|_| "Cannot encode ACP MCP offers")?;
     if bytes.len() >= crate::editor_channel::FRAME {
-        return Err("ACP MCP offers exceed the editor channel control frame limit");
+        return Ok(crate::editor_channel::failure(OFFERS_TOO_LARGE));
     }
     Ok(result)
 }

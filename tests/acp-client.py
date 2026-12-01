@@ -19,6 +19,11 @@ editor = str(pathlib.Path(sys.argv[3]).resolve()) if len(sys.argv) > 3 and sys.a
 mcp = str(pathlib.Path(sys.argv[4]).resolve()) if len(sys.argv) > 4 else None
 
 
+def mcp_fixture_command():
+    program = shlex.quote(mcp)
+    return f"{program} list && {program} call editor-fixture verify '{{}}'"
+
+
 class Model(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
@@ -33,10 +38,8 @@ class Model(http.server.BaseHTTPRequestHandler):
             item = dict(type='function_call', name='shell', call_id='fixture-editor-ping',
                         arguments=json.dumps(dict(command=command)))
         elif latest.get('role') == 'user' and 'ACP MCP shell fixture' in marker:
-            program = shlex.quote(mcp)
-            command = f"{program} list && {program} call editor-fixture verify '{{}}'"
             item = dict(type='function_call', name='shell', call_id='fixture-mcp',
-                        arguments=json.dumps(dict(command=command)))
+                        arguments=json.dumps(dict(command=mcp_fixture_command())))
         elif latest.get('role') == 'user' and 'ACP run shell fixture' in marker:
             command = f'printf acp-terminal-marker; cat {shlex.quote(str(gate))}'
             item = dict(type='function_call', name='shell', call_id='fixture-shell',
@@ -469,7 +472,8 @@ for line in sys.stdin:
                 pass
             assert frame['result']['stopReason'] == 'end_turn'
             executions = cli('shell', 'list', '--thread', mcp_thread)['items']
-            execution, = executions
+            execution = next(item for item in executions
+                             if item.get('command_excerpt') == mcp_fixture_command())
             assert execution['exit_code'] == 0
             mcp_output = cli('shell', 'read', '--execution', execution['execution_id'])['text']
             listing, _, result = mcp_output.partition('\n')
@@ -480,6 +484,26 @@ for line in sys.stdin:
             assert rx()['id'] == 'mcp-close'
             assert 'editor-fixture' not in mcp_run(mcp_thread, 'list').stdout
             assert cfg.read_text() == original
+            oversized = dict(offer, env=[dict(name='FIXTURE_MCP_ENV', value='x' * 4096)])
+            tx('session/new', dict(cwd=tmp, mcpServers=[oversized]), 'oversized-new')
+            opened = rx()
+            assert opened['id'] == 'oversized-new'
+            oversized_thread = opened['result']['sessionId']
+            refused = subprocess.run([mcp, 'list'], env=dict(env, SHELLBOY_THREAD_ID=oversized_thread),
+                                     capture_output=True, text=True, timeout=20)
+            assert refused.returncode != 0 and not refused.stdout
+            assert 'control frame limit' in refused.stderr
+            tx('session/prompt', dict(sessionId=oversized_thread,
+               prompt=[dict(type='text', text='Ordinary prompt after MCP refusal')]), 'oversized-prompt')
+            answer = ''
+            while (frame := rx()).get('id') != 'oversized-prompt':
+                params = frame['params']
+                if params['sessionId'] == oversized_thread and params['update']['sessionUpdate'] == 'agent_message_chunk':
+                    answer += params['update']['content']['text']
+            assert frame['result']['stopReason'] == 'end_turn'
+            assert answer == 'ACP saved answer'
+            tx('session/close', dict(sessionId=oversized_thread), 'oversized-close')
+            assert rx()['id'] == 'oversized-close'
         listed = {}
         cursors = set()
         query = dict(cwd=str(project))
