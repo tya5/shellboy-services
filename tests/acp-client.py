@@ -90,11 +90,20 @@ class Model(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
+    def do_GET(self):
+        assert self.path == '/v1/models', self.path
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.end_headers()
+        self.wfile.write(json.dumps(dict(data=[dict(id='fixture'), dict(id='fixture-other')])).encode())
+
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         latest = next((item for item in reversed(request['input'])
                        if item.get('role') == 'user' or item.get('type') == 'function_call_output'), {})
         marker = json.dumps(latest)
+        if latest.get('role') == 'user' and 'ACP selected model witness' in marker:
+            selected_models.put(request['model'])
         if latest.get('role') == 'user' and 'ACP editor ping fixture' in marker:
             command = f'{shlex.quote(editor)} ping'
             item = dict(type='function_call', name='shell', call_id='fixture-editor-ping',
@@ -191,6 +200,7 @@ with (tempfile.TemporaryDirectory() as tmp,
     root = pathlib.Path(tmp)
     gate = root / 'shell-gate'
     os.mkfifo(gate)
+    selected_models = queue.Queue()
     allow_answer = threading.Event()
     allow_queue = threading.Event()
     allow_dequeued = threading.Event()
@@ -501,6 +511,32 @@ os.execv(core, [core, *argv])
         created = rx()
         assert created['id'] == 9
         external_to_project = created['result']['sessionId']
+        model_session = dict(sessionId=external_to_project)
+        def check_selector(frame, current):
+            selector, = frame['result']['configOptions']
+            assert selector['category'] == 'model' and selector['type'] == 'select', selector
+            offered = cli('model', 'list', '--thread', external_to_project)['models']
+            assert {option['value'] for option in selector['options']} == set(offered), selector
+            assert selector['currentValue'] == current, selector
+            return selector['id']
+        model_config = check_selector(created, cli('thread', 'get', '--thread', external_to_project)['model'])
+        tx('session/set_config_option', dict(model_session, configId=model_config, value='fixture-other'), 'model-change')
+        changed = rx()
+        assert changed['id'] == 'model-change', changed
+        check_selector(changed, 'fixture-other')
+        assert cli('thread', 'get', '--thread', external_to_project)['model'] == 'fixture-other'
+        tx('session/set_config_option', dict(model_session, configId=model_config, value='outside-catalogue'), 'model-invalid')
+        refused = output.get(timeout=35)
+        assert refused['id'] == 'model-invalid' and refused['error']['code'] == -32602, refused
+        assert cli('thread', 'get', '--thread', external_to_project)['model'] == 'fixture-other'
+        tx('session/prompt', dict(model_session, prompt=[dict(type='text', text='ACP selected model witness')]), 'model-prompt')
+        while True:
+            frame = rx()
+            if frame.get('id') == 'model-prompt':
+                assert frame['result']['stopReason'] == 'end_turn', frame
+                break
+        assert selected_models.get_nowait() == 'fixture-other'
+        print('ACP model select: 1 passed (Core options, saved selection, next prompt, invalid params)')
         if mcp:
             fixture = pathlib.Path(tmp) / 'acp-mcp-fixture.py'
             fixture.write_text("""import json, os, sys
@@ -646,7 +682,7 @@ for line in sys.stdin:
         while True:
             frame = rx()
             if frame.get('id') == 11:
-                assert frame['result'] == {}
+                assert 'configOptions' in frame['result']
                 break
             assert frame['params']['sessionId'] == existing
             replay.append(frame['params']['update'])
@@ -660,7 +696,8 @@ for line in sys.stdin:
         tx('session/close', dict(sessionId=existing), 14)
         assert rx() == dict(jsonrpc='2.0', id=14, result={})
         tx('session/resume', attach, 13)
-        assert rx() == dict(jsonrpc='2.0', id=13, result={})
+        resumed = rx()
+        assert resumed['id'] == 13 and 'configOptions' in resumed['result'], resumed
         assert cli('thread', 'get', '--thread', existing)['title'] == 'Outside editor'
         # Retire a held attachment, then resume the same Thread without waiting for
         # the retired effect, its request error, or any Core completion.
@@ -679,7 +716,7 @@ for line in sys.stdin:
             assert frame.get('id') in (30, 31, 32), frame
             replies[frame['id']] = frame
         assert 'error' in replies[30], replies[30]
-        assert replies[31]['result'] == replies[32]['result'] == {}, replies
+        assert 'result' in replies[31] and 'configOptions' in replies[32]['result'], replies
         session = existing
         selected = project / 'selected file.rs'
         linked = project / 'linked.rs'
@@ -814,7 +851,8 @@ for line in sys.stdin:
         assert result['status'] == 'satisfied', result
         assert cli('turn', 'get', '--turn', running)['state'] == 'completed'
         tx('session/resume', attach, 22)
-        assert rx() == dict(jsonrpc='2.0', id=22, result={})
+        resumed = rx()
+        assert resumed['id'] == 22 and 'configOptions' in resumed['result'], resumed
         prompt(23, 'ACP stop then close fixture')
         receipt = admitted_frames.get(timeout=15)
         assert receipt['ok'] and receipt['result']['thread_id'] == session, receipt
@@ -837,7 +875,8 @@ for line in sys.stdin:
         assert result['status'] == 'satisfied', result
         assert cli('turn', 'get', '--turn', stopped)['state'] == 'stopped'
         tx('session/resume', attach, 25)
-        assert rx() == dict(jsonrpc='2.0', id=25, result={})
+        resumed = rx()
+        assert resumed['id'] == 25 and 'configOptions' in resumed['result'], resumed
         prompt(26, 'ACP slow interrupt fixture')
         while True:
             frame = rx()
@@ -1177,7 +1216,8 @@ for line in sys.stdin:
             session = existing
             check_no_editor(session)
             tx('session/resume', attach, 33)
-            assert rx() == dict(jsonrpc='2.0', id=33, result={})
+            resumed = rx()
+            assert resumed['id'] == 33 and 'configOptions' in resumed['result'], resumed
             tx('session/new', dict(cwd=str(project), mcpServers=[]), 36)
             opened = rx()
             assert opened['id'] == 36, opened
@@ -1292,7 +1332,8 @@ for line in sys.stdin:
             print('Editor buffers: 1 passed (unsaved text, delegated write, capabilities, root and size refusals)')
             print('Editor channel: 1 passed (real Thread shell ping, independent routing, duplicate refusal, and no_editor)')
             tx('session/resume', attach, 38)
-            assert rx() == dict(jsonrpc='2.0', id=38, result={})
+            resumed = rx()
+            assert resumed['id'] == 38 and 'configOptions' in resumed['result'], resumed
             for operation, result in [
                 ('write', dict(padding='x' * (8 * 1024))),
                 ('read', dict(content='x', padding='x' * (8 * 1024))),
