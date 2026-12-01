@@ -10,7 +10,7 @@ use tokio::{
     task::JoinSet,
 };
 
-pub struct Prompt {
+struct Prompt {
     full: String,
     references: Option<String>,
     images: Vec<String>,
@@ -54,16 +54,13 @@ fn reference_path(uri: &str) -> String {
         .replace('\n', "\\n")
 }
 
-pub fn compose(params: &Value) -> Result<Prompt> {
+fn compose(blocks: &Value) -> Result<Prompt> {
     use std::fmt::Write as _;
     let mut full = String::new();
     let mut references = String::new();
     let mut embedded = false;
     let mut images = Vec::new();
-    for item in params["prompt"]
-        .as_array()
-        .ok_or("Expected prompt blocks")?
-    {
+    for item in blocks.as_array().ok_or("Expected prompt blocks")? {
         match item["type"].as_str() {
             Some("image") => images.push(super::images::persist(item)?),
             Some("text") => {
@@ -116,17 +113,12 @@ impl Prompt {
             images,
         } = self;
         let text = Self::text_for_owner(args, full, references).await?;
-        for path in images {
-            let child = args.dispatch(&[
-                "attachment",
-                "add",
-                "--thread",
-                thread,
-                "--path",
-                &path,
-                "--kind",
-                "image",
-            ])?;
+        if !images.is_empty() {
+            let mut argv = vec!["attachment", "add", "--thread", thread, "--kind", "image"];
+            for path in &images {
+                argv.extend(["--path", path.as_str()]);
+            }
+            let child = args.dispatch(&argv)?;
             let mut receipt = Args::receipt(child, None).await?;
             if receipt["ok"] != true {
                 let error = receipt["error"].take();
@@ -614,7 +606,7 @@ enum Phase {
 }
 
 enum Input {
-    Start(Prompt),
+    Start(Value),
     Cancel,
     Detached,
     Form(Option<Value>),
@@ -625,7 +617,7 @@ enum Input {
 }
 
 enum Call {
-    Prepare(Prompt),
+    Prepare(Value),
     AdmissionWatch(Option<String>),
     QuestionWatch(String),
     Send(String),
@@ -1370,7 +1362,7 @@ impl Actor {
     pub async fn run(
         mut self,
         label: &str,
-        prompt: Prompt,
+        prompt: Value,
         cwd: &std::path::Path,
     ) -> Outcome<Value> {
         let mut snapshot = tokio::select! {
@@ -1491,7 +1483,16 @@ async fn receive_form(form: &mut Option<questions::Form>) -> Option<Value> {
 impl Call {
     async fn run(self, args: Args, thread: String, progress: watch::Receiver<u64>) -> Result<Fact> {
         Ok(match self {
-            Self::Prepare(prompt) => Fact::Prepared(prompt.for_owner(&args, &thread).await),
+            Self::Prepare(blocks) => {
+                // The blocking worker only writes local files. The live prompt owns all Core effects.
+                let prompt = tokio::task::spawn_blocking(move || compose(&blocks))
+                    .await
+                    .map_err(|_| "ACP prompt preparation failed")?;
+                Fact::Prepared(match prompt {
+                    Ok(prompt) => prompt.for_owner(&args, &thread).await,
+                    Err(error) => Err(error.into()),
+                })
+            }
             Self::AdmissionWatch(cursor) => {
                 Fact::Watch(events(&args, &thread, cursor.as_deref()).await?)
             }
