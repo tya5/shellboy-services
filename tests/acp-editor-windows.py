@@ -100,7 +100,8 @@ with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             process.stdin = None
             frame = rx()
             assert frame['method'] == method and frame['params']['sessionId'] == thread, frame
-            assert Path(frame['params']['path']).resolve() == saved.resolve(), frame
+            # Windows may spell the same file with or without a verbatim path prefix.
+            assert saved.samefile(frame['params']['path']), frame
             for key, value in params.items():
                 assert frame['params'][key] == value, frame
             send(first, dict(id=frame['id'], result=result))
