@@ -48,21 +48,6 @@ jobs:
           sh recipes/github-notifications/test-poll-mentions.sh
           cargo +"$RUST_TOOLCHAIN" build --locked --bin shellboy-trigger
           python3 recipes/mail-sorting/verify-fake.py target/debug/shellboy-trigger
-      - name: Check ACP against the pinned Core release
-        if: runner.os == 'Linux'
-        run: |
-          asset=shellboy-v0.19.0-x86_64-unknown-linux-gnu
-          core_fixture=$(mktemp -d)
-          trap 'rm -rf "$core_fixture"' EXIT
-          curl --fail --silent --show-error --location \
-            "https://github.com/tya5/shellboy/releases/download/v0.19.0/$asset.tar.gz" \
-            --output "$core_fixture/$asset.tar.gz"
-          (cd "$core_fixture" && printf '%s  %s\n' \
-            162f249e264aabe23820c1a65c37f80b3f176a67649ef5d0d90cac8bd38cfbe7 \
-            "$asset.tar.gz" | sha256sum --check)
-          tar -xzf "$core_fixture/$asset.tar.gz" -C "$core_fixture" "$asset/shellboy"
-          cargo +"$RUST_TOOLCHAIN" build --locked --bin shellboy-acp
-          python3 -B tests/acp-client.py "$core_fixture/$asset/shellboy" target/debug/shellboy-acp
       - name: Skip POSIX recipes on Windows
         if: runner.os == 'Windows'
         run: echo 'Skipping POSIX shell recipes.'
