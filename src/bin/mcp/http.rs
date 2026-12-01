@@ -93,12 +93,7 @@ impl Session<'_> {
                 id
             });
         let init = read_reply(reply, 1).await?;
-        let version = super::negotiated_version(&init)
-            .map_err(|_| io::Error::other("Invalid MCP HTTP protocol version"))?;
-        self.version = Some(
-            HeaderValue::from_str(version)
-                .map_err(|_| io::Error::other("Invalid MCP HTTP protocol version"))?,
-        );
+        self.version = Some(HeaderValue::from_static(super::negotiated_version(&init)?));
         let notification = send(
             self.request(Method::POST)
                 .json(&json!({"jsonrpc":"2.0","method":"notifications/initialized"})),

@@ -38,7 +38,7 @@ for line in sys.stdin:
  print(json.dumps({{'jsonrpc':'2.0','id':msg['id'],'result':result}}), flush=True)
 "#
     );
-    fs::write(&server, script).unwrap();
+    fs::write(&server, &script).unwrap();
     let config = root.path().join("mcp.json");
     fs::write(
         &config,
@@ -104,6 +104,18 @@ for line in sys.stdin:
         "2025-11-25",
         "prefer the current protocol while accepting an older server fallback"
     );
+    fs::write(&server, script.replace("2024-11-05", "2026-01-01")).unwrap();
+    let refused = run_bridge(&config, &["list-tools", "fake"], &root.path().join("audit"));
+    assert!(!refused.status.success());
+    assert!(refused.stdout.is_empty());
+    let error = String::from_utf8_lossy(&refused.stderr);
+    for expected in [
+        "mcp_unsupported_protocol_version",
+        "2025-11-25",
+        "2026-01-01",
+    ] {
+        assert!(error.contains(expected), "{error}");
+    }
 }
 
 #[test]
@@ -139,4 +151,22 @@ fn rejects_latest_pins_and_status_does_not_expose_secret_values() {
     assert!(status.status.success());
     assert!(String::from_utf8_lossy(&status.stdout).contains("configured"));
     assert!(!String::from_utf8_lossy(&status.stdout).contains("secret-value"));
+}
+
+#[test]
+fn http_negotiation_uses_the_fallback_header_and_refuses_unsupported_selection() {
+    let output = Command::new("python3")
+        .arg("-B")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/mcp-http-negotiation.py"
+        ))
+        .arg(env!("CARGO_BIN_EXE_shellboy-mcp"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

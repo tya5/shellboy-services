@@ -109,7 +109,16 @@ impl Diagnostics {
         if self.detailed() {
             result
         } else {
-            result.map_err(|_| io::Error::other("ACP MCP request failed"))
+            result.map_err(|error| {
+                if error
+                    .get_ref()
+                    .is_some_and(|cause| cause.is::<NegotiationError>())
+                {
+                    error
+                } else {
+                    io::Error::other("ACP MCP request failed")
+                }
+            })
         }
     }
 }
@@ -287,17 +296,66 @@ fn initialize_request() -> Value {
     })
 }
 
-fn negotiated_version(response: &Value) -> io::Result<&str> {
-    let server_version = response
+#[derive(Debug)]
+enum NegotiationError {
+    InvalidVersion,
+    UnsupportedVersion {
+        requested: &'static str,
+        selected: String,
+    },
+}
+
+impl std::fmt::Display for NegotiationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidVersion => write!(
+                f,
+                "mcp_invalid_protocol_version: expected a date-form protocolVersion (requested {})",
+                MCP_PROTOCOL_VERSIONS[0]
+            ),
+            Self::UnsupportedVersion {
+                requested,
+                selected,
+            } => write!(
+                f,
+                "mcp_unsupported_protocol_version: requested {requested}, server selected {selected}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for NegotiationError {}
+
+fn negotiated_version(response: &Value) -> io::Result<&'static str> {
+    let invalid = |cause| io::Error::new(io::ErrorKind::InvalidData, cause);
+    let selected = response
         .get("protocolVersion")
         .and_then(Value::as_str)
-        .ok_or_else(|| io::Error::other("MCP initialize response omitted protocolVersion"))?;
-    if !MCP_PROTOCOL_VERSIONS.contains(&server_version) {
-        return Err(io::Error::other(format!(
-            "MCP server selected unsupported protocol version: {server_version}"
-        )));
+        .ok_or_else(|| invalid(NegotiationError::InvalidVersion))?;
+    if let Some(version) = MCP_PROTOCOL_VERSIONS
+        .iter()
+        .copied()
+        .find(|version| *version == selected)
+    {
+        return Ok(version);
     }
-    Ok(server_version)
+    // Diagnostics may expose a version date, not arbitrary server-provided text.
+    let bytes = selected.as_bytes();
+    if bytes.len() != 10
+        || !bytes.iter().enumerate().all(|(i, byte)| {
+            if matches!(i, 4 | 7) {
+                *byte == b'-'
+            } else {
+                byte.is_ascii_digit()
+            }
+        })
+    {
+        return Err(invalid(NegotiationError::InvalidVersion));
+    }
+    Err(invalid(NegotiationError::UnsupportedVersion {
+        requested: MCP_PROTOCOL_VERSIONS[0],
+        selected: selected.into(),
+    }))
 }
 
 struct Session {
