@@ -7,6 +7,7 @@ import pathlib
 import queue
 import re
 import shlex
+import socket
 
 import shutil
 import subprocess
@@ -492,7 +493,14 @@ for line in sys.stdin:
             refused = subprocess.run([mcp, 'list'], env=dict(env, SHELLBOY_THREAD_ID=oversized_thread),
                                      capture_output=True, text=True, timeout=20)
             assert refused.returncode != 0 and not refused.stdout
-            assert 'control frame limit' in refused.stderr
+            path = f'/tmp/shellboy-editor-{os.geteuid()}/{oversized_thread}.sock'
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
+                channel.settimeout(10)
+                channel.connect(path)
+                channel.sendall(b'{"method":"mcp_servers","params":{}}\n')
+                with channel.makefile('rb') as frames:
+                    reply = json.loads(frames.readline(4096))
+                assert reply['ok'] is False and reply['error']['code'] == 'mcp_offers_too_large'
             tx('session/prompt', dict(sessionId=oversized_thread,
                prompt=[dict(type='text', text='Ordinary prompt after MCP refusal')]), 'oversized-prompt')
             answer = ''

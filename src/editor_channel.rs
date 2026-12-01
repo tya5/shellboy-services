@@ -34,6 +34,24 @@ pub fn frame_fits(wire: &[u8], text: Option<&serde_json::value::RawValue>) -> bo
             .is_some_and(|control| control <= FRAME)
 }
 
+#[cfg(unix)]
+fn encode_frame(value: &Value, limit: usize) -> std::io::Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec(value)?;
+    bytes.push(b'\n');
+    if bytes.len() > limit {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok(bytes)
+}
+
+#[cfg(unix)]
+pub(crate) fn bounded_control_reply(reply: Value, too_large: &str) -> Value {
+    match encode_frame(&reply, FRAME) {
+        Ok(_) => reply,
+        Err(_) => failure(too_large),
+    }
+}
+
 pub fn failure(code: &str) -> Value {
     serde_json::json!({"ok":false,"error":{"code":code}})
 }
