@@ -452,10 +452,10 @@ os.execv(core, [core, *argv])
         large = dict(type='resource', resource=dict(uri=selected.as_uri() + '#L4-L6', text='é' * 2300))
         tx('session/prompt', dict(sessionId=session, prompt=[
             dict(type='text', text='ACP oversized context fixture'), large, link,
-        ]), 33)
+        ]), 63)
         while True:
             frame = rx()
-            if frame.get('id') == 33:
+            if frame.get('id') == 63:
                 assert frame['result']['stopReason'] == 'end_turn', frame
                 break
         saved = saved_input('ACP oversized context fixture')
