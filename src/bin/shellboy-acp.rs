@@ -1,4 +1,7 @@
 //! ACP v1 over stdio, backed only by the local Shellboy CLI.
+#[cfg(unix)]
+#[path = "acp/editor.rs"]
+mod editor;
 #[path = "acp/sessions.rs"]
 mod lifecycle;
 #[cfg(unix)]
@@ -151,54 +154,37 @@ enum Session {
         prompt: Option<ActivePrompt>,
         #[cfg(unix)]
         _editor: Option<shellboy_cgi::editor_channel::SessionSocket>,
+        #[cfg(unix)]
+        _replies: editor::ReplyScope,
     },
 }
 
 impl Session {
-    fn open(
-        generation: Arc<u64>,
-        thread: &str,
-        out: &Output,
-        identified_plan: bool,
-    ) -> (Self, bool) {
+    fn open(generation: Arc<u64>, #[cfg(unix)] context: editor::Session) -> (Self, bool) {
+        #[cfg(unix)]
+        let replies = context.calls.scope(*generation);
         #[cfg(unix)]
         let editor = {
-            let scoped = out.scoped(&generation);
-            let session = thread.to_owned();
-            shellboy_cgi::editor_channel::SessionSocket::bind(thread, move |mut request| {
-                let out = scoped.clone();
-                let session = session.clone();
-                async move {
-                    match request["method"].as_str() {
-                        Some("ping") if request["params"] == json!({}) => json!({"ok":true}),
-                        Some("plan") => {
-                            let Ok(entries) = serde_json::from_value(request["params"]["entries"].take()) else {
-                                return json!({"ok":false,"error":{"code":"invalid_request"}});
-                            };
-                            let update = plan::update(identified_plan, entries);
-                            match publish(&out, json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session,"update":update}})).await {
-                                Ok(()) => json!({"ok":true}),
-                                Err(code) => json!({"ok":false,"error":{"code":code}}),
-                            }
-                        }
-                        _ => json!({"ok":false,"error":{"code":"invalid_request"}}),
-                    }
-                }
-            }).ok()
+            let context = Arc::new(context);
+            let thread = context.thread.clone();
+            shellboy_cgi::editor_channel::SessionSocket::bind(&thread, move |request| {
+                let context = context.clone();
+                async move { context.dispatch(request).await }
+            })
+            .ok()
         };
         #[cfg(unix)]
         let unavailable = editor.is_none();
         #[cfg(not(unix))]
-        let unavailable = {
-            let _ = (thread, out, identified_plan);
-            false
-        };
+        let unavailable = false;
         (
             Self::Open {
                 generation,
                 prompt: None,
                 #[cfg(unix)]
                 _editor: editor,
+                #[cfg(unix)]
+                _replies: replies,
             },
             unavailable,
         )
@@ -291,14 +277,36 @@ struct Client {
     terminal: bool,
     notices: bool,
     form: bool,
+    #[cfg(unix)]
     identified_plan: bool,
+    #[cfg(unix)]
+    fs: editor::Capabilities,
+}
+
+type ProjectRoot = Option<PathBuf>;
+
+async fn project_root(p: &Value) -> ProjectRoot {
+    #[cfg(unix)]
+    {
+        let root = tokio::fs::canonicalize(string(p, "cwd").ok()?).await.ok()?;
+        tokio::fs::metadata(&root)
+            .await
+            .ok()?
+            .is_dir()
+            .then_some(root)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = p;
+        None
+    }
 }
 
 // Core effects that change routing state return here before their ACP reply.
 enum Effect {
     Initialize(Value, Result<Client>),
-    Open(Value, Arc<u64>, Result<String>),
-    Attach(Value, String, u64, Result<()>),
+    Open(Value, Arc<u64>, Result<(String, ProjectRoot)>),
+    Attach(Value, String, u64, Result<ProjectRoot>),
     Prompt(Value, String, u64, Result<Value>),
 }
 
@@ -325,17 +333,23 @@ async fn initialize(args: &Args, p: &Value) -> Result<Client> {
         terminal: p["clientCapabilities"]["_meta"]["terminal_output"] == true,
         notices: p["clientCapabilities"]["session"]["notices"].is_object(),
         form: p["clientCapabilities"]["elicitation"]["form"].is_object(),
+        #[cfg(unix)]
         identified_plan: p["clientCapabilities"]["plan"].is_object(),
+        #[cfg(unix)]
+        fs: editor::Capabilities {
+            read: p["clientCapabilities"]["fs"]["readTextFile"] == true,
+            write: p["clientCapabilities"]["fs"]["writeTextFile"] == true,
+        },
     })
 }
 
-async fn open(args: &Args, p: &Value) -> Result<String> {
+async fn open(args: &Args, p: &Value) -> Result<(String, ProjectRoot)> {
     let cwd = string(p, "cwd")?;
     if !std::path::Path::new(cwd).is_absolute() {
         return Err("Session cwd must be absolute".into());
     }
     let result = args.cli(&["thread", "create", "--cwd", cwd], None).await?;
-    Ok(string(&result, "thread_id")?.into())
+    Ok((string(&result, "thread_id")?.into(), project_root(p).await))
 }
 
 async fn serve(args: Args, out: Output) -> Result<()> {
@@ -348,11 +362,39 @@ async fn serve(args: Args, out: Output) -> Result<()> {
     let mut effects = JoinSet::new();
     let mut generation = 0;
     let mut generation_counter = 0;
+    #[cfg(unix)]
+    let calls = editor::Calls::default();
+    let enter_open = |sessions: &mut HashMap<String, Session>,
+                      generation: &Arc<u64>,
+                      thread: &str,
+                      root: ProjectRoot,
+                      client: &Client| {
+        #[cfg(not(unix))]
+        let _ = (thread, root, client);
+        let (session, unavailable) = Session::open(
+            generation.clone(),
+            #[cfg(unix)]
+            editor::Session {
+                thread: thread.into(),
+                root,
+                out: out.scoped(generation),
+                calls: calls.clone(),
+                caps: client.fs,
+                identified_plan: client.identified_plan,
+            },
+        );
+        sessions.insert(thread.into(), session);
+        unavailable.then(|| (thread.to_owned(), out.scoped(generation)))
+    };
     loop {
+        #[cfg(unix)]
+        let frame = shellboy_cgi::editor_channel::TEXT_FRAME;
+        #[cfg(not(unix))]
+        let frame = FRAME;
         let mut line = Vec::new();
         let read = async {
             (&mut input)
-                .take(FRAME as u64 + 1)
+                .take(frame as u64 + 1)
                 .read_until(b'\n', &mut line)
                 .await
         };
@@ -371,21 +413,17 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                                 json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"list":{},"resume":{},"close":{}}},"authMethods":[],"agentInfo":{"name":"shellboy-acp","version":env!("CARGO_PKG_VERSION")}})
                             }))
                         }
-                        Effect::Open(id, generation, result) => (id, result.map(|thread| {
-                            let (session, unavailable) = Session::open(generation.clone(), &thread, &out, client.as_ref().expect("initialized").identified_plan);
-                            if unavailable { editor_notice = Some((thread.clone(), out.scoped(&generation))); }
-                            sessions.insert(thread.clone(), session);
+                        Effect::Open(id, generation, result) => (id, result.map(|(thread, root)| {
+                            editor_notice = enter_open(&mut sessions, &generation, &thread, root, client.as_ref().expect("initialized"));
                             json!({"sessionId":thread})
                         })),
                         Effect::Attach(id, thread, g, result) => {
                             let result = match sessions.get(&thread) {
                                 Some(Session::Opening { generation, .. }) if **generation == g => {
                                     match result {
-                                        Ok(()) => {
+                                        Ok(root) => {
                                             let generation = generation.clone();
-                                            let (session, unavailable) = Session::open(generation.clone(), &thread, &out, client.as_ref().expect("initialized").identified_plan);
-                                            if unavailable { editor_notice = Some((thread.clone(), out.scoped(&generation))); }
-                                            sessions.insert(thread, session);
+                                            editor_notice = enter_open(&mut sessions, &generation, &thread, root, client.as_ref().expect("initialized"));
                                             Ok(json!({}))
                                         }
                                         Err(error) => {
@@ -426,27 +464,36 @@ async fn serve(args: Args, out: Output) -> Result<()> {
         if n == 0 {
             return Ok(());
         }
-        if n > FRAME {
-            return Err("ACP input exceeds 1 MiB".into());
+        if n > frame {
+            return Err("ACP input exceeds frame limit".into());
         }
-        let Ok(msg) = serde_json::from_slice::<Value>(&line) else {
-            send(&out, rpc_error(Value::Null, -32700, "Parse error")).await?;
-            continue;
-        };
+        #[allow(unused_mut)]
+        let mut msg =
+            serde_json::from_slice::<Value>(&line).map_err(|_| "Invalid ACP input JSON")?;
         let id = msg.get("id").cloned();
-        let method = msg["method"].as_str().unwrap_or_default();
-        let p = &msg["params"];
-        if msg["jsonrpc"] == "2.0"
-            && method.is_empty()
-            && (msg.get("result").is_some() || msg.get("error").is_some())
-        {
-            if let Some(key) = id.as_ref().and_then(Value::as_str)
+        if msg.get("method").is_none() {
+            #[cfg(unix)]
+            if calls.route_response(&mut msg, &line) {
+                continue;
+            }
+            if n <= FRAME
+                && msg["jsonrpc"] == "2.0"
+                && (msg.get("result").is_some() || msg.get("error").is_some())
+                && let Some(key) = id.as_ref().and_then(Value::as_str)
                 && let Some(route) = forms.lock().unwrap().remove(key)
             {
                 let _ = route.send(msg);
             }
             continue;
         }
+        if n > FRAME {
+            if let Some(id) = id {
+                send(&out, rpc_error(id, -32600, "Request exceeds frame limit")).await?;
+            }
+            continue;
+        }
+        let method = msg["method"].as_str().unwrap_or_default();
+        let p = &msg["params"];
         if msg["jsonrpc"] != "2.0" || method.is_empty() {
             send(
                 &out,
@@ -531,7 +578,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                             result = async {
                                 lifecycle::existing(&args, &p, &thread).await?;
                                 if load { lifecycle::replay(&args, &out, &thread, notices).await?; }
-                                Ok(())
+                                Ok(project_root(&p).await)
                             } => result,
                         };
                         Effect::Attach(id, thread, g, result)
