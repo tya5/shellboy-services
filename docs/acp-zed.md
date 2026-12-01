@@ -156,7 +156,8 @@ opt-in; installing it does not inject instructions into prompts automatically.
 
 The practical flow is: check `ping` in the current Thread; use `plan` for work
 with several steps; use `read` when unsaved editor text matters; use `write`
-only when the person is working in that editor and accepts its confirmation.
+only when the person is working in that editor and wants the change there.
+Honor confirmation if the editor asks.
 Without an editor (`no_editor`), use ordinary file tools for saved text. Each
 text payload is limited to 1 MiB of UTF-8. Windows refuses editor-channel
 commands; editor-mediated writes are subject to editor confirmation.
@@ -269,8 +270,9 @@ Closing the session discards that outstanding reply registration.
 Thread のシェルから、未保存の変更がある可能性がある場合は `shellboy-editor read PATH`
 （必要に応じて `--line N --limit M`）を使います。成功時は JSON の `content` に正確な
 テキストが入ります。エディター上に変更を反映するには、`shellboy-editor write PATH` の
-標準入力に置換後の UTF-8 テキスト全体を渡します。確認と書き込みの許否はエディターが
-決めます。拒否された書き込みをディスク操作で迂回しないでください。
+標準入力に置換後の UTF-8 テキスト全体を渡します。エディターが確認を求めた場合は従って
+ください。書き込みの許否はエディターが決めます。拒否された書き込みをディスク操作で
+迂回しないでください。
 `reply_unknown` は操作が届いている可能性を示すため、書き込みを自動再試行しないで
 ください。
 

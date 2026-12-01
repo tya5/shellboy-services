@@ -10,7 +10,7 @@ metadata:
 
 ## Purpose
 
-Use the editor channel attached to this Shellboy Thread to publish a plan and read or write its open text buffers. It is optional and Thread-local. It reads unsaved text on request and can request editor-mediated writes; the editor controls confirmation. It does not replace ordinary file tools when there is no editor, and it does not expose editor contents to other Threads.
+Use the editor channel attached to this Shellboy Thread to publish a plan and read or write its open text buffers. It is optional and Thread-local. It reads unsaved text on request and can request editor-mediated writes; the editor controls confirmation. Commands route to the editor channel for the current Thread; routing by Thread ID is not cross-Thread access control. The channel trusts same-UID processes.
 
 ## Not built
 
@@ -28,7 +28,7 @@ Use the editor channel attached to this Shellboy Thread to publish a plan and re
 
 - Which editor file should be read or changed, and what exact change do you want?
 - Is the editor channel appropriate for this text? A read may expose unsaved content to the model.
-- For a write, confirm the proposed replacement and let the editor's own confirmation decide whether it is accepted. Never ask for secret values in chat.
+- What write scope or intent is still unclear? Ask only about that. Do not request a duplicate chat confirmation for an already authorized change; never ask for secret values in chat.
 
 ## Steps
 
@@ -51,13 +51,13 @@ Use the editor channel attached to this Shellboy Thread to publish a plan and re
    ```
 
    Successful output contains exact text in JSON `content`. Each UTF-8 text payload is limited to 1 MiB before JSON escaping. On `buffer_too_large`, page reads with `--line` and `--limit`. On `no_editor` or `unsupported_capability`, ordinary file tools can read saved files only.
-4. Write only when the person is working in that editor and wants the change there. Show the full replacement for review, then send it on stdin:
+4. Write only when the person is working in that editor and wants the change there. Send the intended complete replacement on stdin; avoid copying unsaved text into chat. Honor confirmation if the editor asks:
 
    ```sh
    cat replacement.txt | shellboy-editor write PATH
    ```
 
-   The editor controls whether to request confirmation and whether to accept the write. Never bypass a refusal with a disk write. The 1 MiB UTF-8 limit applies; writes are not chunked. On `reply_unknown`, the operation may have reached the editor: do not automatically retry. Stop may interrupt the shell wait but cannot undo an accepted write.
+   The editor controls whether to request confirmation and whether to accept the write. Honor a requested confirmation. Never bypass a refusal with a disk write. The 1 MiB UTF-8 limit applies; writes are not chunked. On `reply_unknown`, the operation may have reached the editor: do not automatically retry. Stop may interrupt the shell wait but cannot undo an accepted write.
 
 ## Verification
 
