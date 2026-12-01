@@ -385,15 +385,14 @@ if argv[2:4] == ['status', '--limit']:
     hold('validation', True)
     if hold('validation-failure', True):
         sys.exit(1)
-if argv[2:5] == ['model', 'list', '--thread']:
-    hold('model-validation', argv[5])
 if argv[2:5] == ['thread', 'set', '--thread'] and any(arg.startswith('--model=') for arg in argv[6:]):
-    hold('model-before-close-set', argv[5])
     hold('model-before-refused-set', argv[5])
     result = subprocess.run([core, *argv], stdout=subprocess.PIPE)
     frame = json.loads(result.stdout)
     if frame['ok']:
         hold('model-after-set', frame)
+        if hold('model-lost-receipt', frame):
+            sys.exit(1)
     else:
         hold('model-after-set-receipt', frame)
     sys.stdout.buffer.write(result.stdout)
@@ -430,6 +429,11 @@ if argv[2:4] == ['message', 'send']:
     sys.stdout.buffer.write(result.stdout)
     sys.exit(result.returncode)
 if argv[2:5] == ['thread', 'get', '--thread']:
+    if (gates / 'model-old-publication').exists():
+        result = subprocess.run([core, *argv], stdout=subprocess.PIPE)
+        hold('model-old-publication', json.loads(result.stdout)['result']['model'])
+        sys.stdout.buffer.write(result.stdout)
+        sys.exit(result.returncode)
     hold = pathlib.Path({str(hold_open)!r})
     if hold.exists() and hold.read_text() == argv[5]:
         hold.unlink()
@@ -547,7 +551,6 @@ os.execv(core, [core, *argv])
             return update
         model_config = check_selector(created['result'], cli('thread', 'get', '--thread', external_to_project)['model'])
         tx('session/set_config_option', dict(model_session, configId=model_config, value='fixture-other'), 'model-change')
-        check_selector(read_model_update(), 'fixture-other')
         changed = rx()
         assert changed['id'] == 'model-change', changed
         check_selector(changed['result'], 'fixture-other')
@@ -569,7 +572,6 @@ os.execv(core, [core, *argv])
         mutation, release_mutation = arm('model-after-set')
         tx('session/set_config_option', dict(model_session, configId=model_config, value='fixture'), 'model-refresh')
         assert mutation.get(timeout=10)['ok'] is True
-        check_selector(read_model_update(), 'fixture', expected_catalogue)
         catalogue_unavailable.set()
         os.write(release_mutation, b'1')
         refreshed = rx()
@@ -602,51 +604,39 @@ os.execv(core, [core, *argv])
         assert not model_selectors(resumed), resumed
         catalogue_unavailable.clear()
 
-        # The catalogue read is still in flight, so Close retires validation, not a write.
-        validation, release_validation = arm('model-validation')
-        tx('session/set_config_option', dict(model_session, configId=model_config, value='fixture-other'), 'model-validation-close')
-        assert validation.get(timeout=10) == external_to_project
         model_request('session/close', model_session)
         reopened = model_request('session/resume', dict(open_params, **model_session))
         check_selector(reopened, 'fixture')
-        os.write(release_validation, b'1')
-        cancelled = output.get(timeout=35)
-        assert cancelled['id'] == 'model-validation-close' and 'error' in cancelled, cancelled
-        assert cli('thread', 'get', '--thread', external_to_project)['model'] == 'fixture'
 
-        # Close with the Core write still in flight. Resume must not let a prompt
-        # overtake that write even though it belongs to the previous ACP generation.
-        mutation, release_mutation = arm('model-before-close-set')
-        tx('session/set_config_option', dict(model_session, configId=model_config, value='fixture-other'), 'model-close')
-        assert mutation.get(timeout=10) == external_to_project
+        # Core commits, but the adapter drops its write receipt.
+        lost, release_lost = arm('model-lost-receipt')
+        tx('session/set_config_option', dict(model_session, configId=model_config, value='fixture-other'), 'model-lost')
+        assert lost.get(timeout=10)['ok'] is True
+        os.write(release_lost, b'1')
+        unknown = output.get(timeout=35)
+        assert unknown['id'] == 'model-lost' and 'unknown' in unknown['error']['message'].lower(), unknown
         check_selector(read_model_update(), 'fixture-other')
-        model_request('session/close', model_session)
-        reopened = model_request('session/resume', dict(open_params, **model_session))
-        check_selector(reopened, 'fixture-other')
-        assert cli('thread', 'get', '--thread', external_to_project)['model'] == 'fixture'
-        payload = dict(model_session, prompt=[dict(type='text', text='ACP selected model witness')])
-        tx('session/prompt', payload, 'model-pending')
-        pending = output.get(timeout=35)
-        assert pending['id'] == 'model-pending' and 'error' in pending, pending
-        os.write(release_mutation, b'1')
-        settled = rx()
-        assert settled['id'] == 'model-close', settled
-        check_selector(settled['result'], 'fixture-other')
+
+        # Hold an older Core snapshot while a newer selection settles and publishes.
+        old_read, release_old_read = arm('model-old-publication')
+        tx('session/set_config_option', dict(model_session, configId=model_config, value='fixture'), 'model-first')
+        first = rx()
+        assert first['id'] == 'model-first', first
+        check_selector(first['result'], 'fixture')
+        assert old_read.get(timeout=10) == 'fixture'
+        tx('session/set_config_option', dict(model_session, configId=model_config, value='fixture-other'), 'model-last')
+        last = rx()
+        assert last['id'] == 'model-last', last
+        check_selector(last['result'], 'fixture-other')
         check_selector(read_model_update(), 'fixture-other')
-        tx('session/prompt', payload, 'model-resumed-prompt')
-        while True:
-            frame = rx()
-            if frame.get('id') == 'model-resumed-prompt':
-                assert frame['result']['stopReason'] == 'end_turn', frame
-                break
-        assert selected_models.get_nowait() == 'fixture-other'
+        assert cli('thread', 'get', '--thread', external_to_project)['model'] == 'fixture-other'
+        os.write(release_old_read, b'1')
 
         # Delete only this disposable fixture Thread after validation, before the real Core write.
         selection, release_selection = arm('model-before-refused-set')
         receipt, release_receipt = arm('model-after-set-receipt')
         tx('session/set_config_option', dict(target, configId=model_config, value='fixture-other'), 'model-core-refusal')
         assert selection.get(timeout=10) == target['sessionId']
-        read_model_update(target['sessionId'])
         cli('thread', 'delete', '--thread', target['sessionId'])
         os.write(release_selection, b'1')
         rejected = receipt.get(timeout=10)
@@ -658,7 +648,7 @@ os.execv(core, [core, *argv])
         assert refused['error']['message'] == rejected['error']['message'], refused
         assert not model_selectors(read_model_update(target['sessionId']))
         model_request('session/close', target)
-        print('ACP model select: 1 passed (Core catalogue, next prompt, both refusals, catalogue failure, Close during validation and write)')
+        print('ACP model select: 1 passed (Core catalogue, next prompt, refusals, lost receipt, latest selector, catalogue outage)')
         if mcp:
             fixture = pathlib.Path(tmp) / 'acp-mcp-fixture.py'
             fixture.write_text("""import json, os, sys

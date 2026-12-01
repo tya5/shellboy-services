@@ -1,60 +1,84 @@
-//! Thread model state and the stable ACP v1 selector projected from it.
-use super::{Args, response, rpc_error, string};
+//! Core-backed ACP v1 model selection and session-scoped publication.
+use super::{Args, Output, response, rpc_error, send, string};
 use serde_json::{Value, json};
-use tokio::process::Child;
+use tokio::{process::Child, sync::watch};
 
-pub enum ThreadModel {
-    Known(String),
-    Pending { previous: String, target: String },
+fn options(catalogue: &[String], current: &str) -> Value {
+    let options: Vec<_> = catalogue
+        .iter()
+        .map(|name| json!({"value":name,"name":name}))
+        .collect();
+    json!([{"id":"model","name":"Model","category":"model","type":"select",
+        "currentValue":current,"options":options}])
 }
 
-impl ThreadModel {
-    pub fn selector(&self, catalogue: Option<&[String]>) -> Value {
-        let current = match self {
-            Self::Known(model) => model,
-            Self::Pending { target, .. } => target,
-        };
-        let Some(catalogue) = catalogue else {
-            return json!([]);
-        };
-        let options: Vec<_> = catalogue
-            .iter()
-            .map(|name| json!({"value":name,"name":name}))
-            .collect();
-        json!([{"id":"model","name":"Model","category":"model","type":"select",
-            "currentValue":current,"options":options}])
+async fn snapshot(args: &Args, thread: &str) -> Value {
+    let Ok(catalogue) = catalogue(args, thread).await else {
+        return json!([]);
+    };
+    let Ok(saved) = args.cli(&["thread", "get", "--thread", thread], None).await else {
+        return json!([]);
+    };
+    match string(&saved, "model") {
+        Ok(model) => options(&catalogue, model),
+        Err(_) => json!([]),
     }
+}
 
-    pub fn dispatch(&mut self, args: &Args, thread: &str, target: String) -> ModelResult<Child> {
-        let Self::Known(previous) = self else {
-            return Err(Failure::Bridge("This Thread is changing its model".into()));
-        };
-        let option = format!("--model={target}");
-        let child = args
-            .dispatch(&["thread", "set", "--thread", thread, &option])
-            .map_err(Failure::Bridge)?;
-        *self = Self::Pending {
-            previous: std::mem::take(previous),
-            target,
-        };
-        Ok(child)
-    }
+pub struct InitialPublication {
+    pub id: Value,
+    pub new: bool,
+    pub notice: Option<Value>,
+}
 
-    pub fn settle(&mut self, receipt: ModelResult<String>) -> ModelResult<()> {
-        let Self::Pending { previous, .. } = self else {
-            unreachable!("write without pending state")
-        };
-        match receipt {
-            Ok(saved) => {
-                *self = Self::Known(saved);
-                Ok(())
+pub fn publisher(
+    args: Args,
+    thread: String,
+    out: Output,
+    scoped: Output,
+    initial: InitialPublication,
+    mut triggers: watch::Receiver<()>,
+) {
+    tokio::spawn(async move {
+        let mut initial = Some(initial);
+        loop {
+            let publish = async {
+                let config_options = snapshot(&args, &thread).await;
+                if let Some(first) = &initial {
+                    let mut result = json!({"configOptions":config_options});
+                    if first.new {
+                        result["sessionId"] = json!(thread);
+                    }
+                    send(&out, response(first.id.clone(), Ok(result))).await
+                } else {
+                    send(&scoped, json!({"jsonrpc":"2.0","method":"session/update","params":{
+                        "sessionId":thread,"update":{"sessionUpdate":"config_option_update","configOptions":config_options}
+                    }})).await
+                }
+            };
+            // A newer trigger cancels the read (or pending enqueue), not a Core write.
+            tokio::select! {
+                biased;
+                changed = triggers.changed() => {
+                    if changed.is_ok() { continue; }
+                    if let Some(first) = initial.take() {
+                        let _ = send(&out, response(first.id, Err("ACP session closed".into()))).await;
+                    }
+                    break;
+                }
+                result = publish => if result.is_err() { break; },
             }
-            Err(error) => {
-                *self = Self::Known(std::mem::take(previous));
-                Err(error)
+            if let Some(first) = initial.take()
+                && let Some(notice) = first.notice
+                && send(&scoped, notice).await.is_err()
+            {
+                break;
+            }
+            if triggers.changed().await.is_err() {
+                break;
             }
         }
-    }
+    });
 }
 
 pub type ModelResult<T> = std::result::Result<T, Failure>;
@@ -63,6 +87,7 @@ pub enum Failure {
     Invalid,
     Core(Value),
     Bridge(String),
+    Unknown,
 }
 
 impl Failure {
@@ -73,6 +98,11 @@ impl Failure {
                 "code":-32000,"message":error["message"],"data":error
             }}),
             Self::Bridge(error) => response(id, Err(error)),
+            Self::Unknown => rpc_error(
+                id,
+                -32000,
+                "Shellboy model change outcome is unknown; the write was not retried",
+            ),
         }
     }
 }
@@ -102,8 +132,27 @@ async fn receipt(child: Child) -> ModelResult<Value> {
     Ok(envelope["result"].clone())
 }
 
-pub async fn saved_model(child: Child) -> ModelResult<String> {
-    string(&receipt(child).await?, "model")
-        .map(str::to_owned)
+pub fn dispatch(args: &Args, thread: &str, target: &str) -> ModelResult<Child> {
+    let option = format!("--model={target}");
+    args.dispatch(&["thread", "set", "--thread", thread, &option])
         .map_err(Failure::Bridge)
+}
+
+pub async fn write_reply(child: Child, catalogue: Vec<String>) -> ModelResult<Value> {
+    let envelope = Args::receipt(child, None)
+        .await
+        .map_err(|_| Failure::Unknown)?;
+    match envelope["ok"].as_bool() {
+        Some(true) => {
+            let saved = string(&envelope["result"], "model").map_err(|_| Failure::Unknown)?;
+            Ok(json!({"configOptions":options(&catalogue, saved)}))
+        }
+        Some(false)
+            if envelope["error"]["message"].is_string()
+                && envelope["error"]["code"].is_string() =>
+        {
+            Err(Failure::Core(envelope["error"].clone()))
+        }
+        _ => Err(Failure::Unknown),
+    }
 }
