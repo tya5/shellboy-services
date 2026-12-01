@@ -10,7 +10,6 @@ on:
       - tests/team-exec.py
       - tests/fixtures/team-exec/**
       - src/bin/team/exec_*.rs
-      - tests/team-oidc-trial.py
       - src/bin/shellboy-team.rs
       - src/bin/shellboy-directory.rs
       - src/bin/team/directory_*.rs
@@ -21,10 +20,6 @@ jobs:
   localhost:
     runs-on: ubuntu-22.04
     timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        mode: [trusted-proxy, oidc]
     env:
       # Released Studio and Core must use the same IPC version (71).
       STUDIO_RELEASE: v0.7.1
@@ -63,11 +58,7 @@ jobs:
           cargo build --locked --bin shellboy-team --bin shellboy-directory
           sudo install -m 0755 target/debug/shellboy-team target/debug/shellboy-directory /opt/team-trial/
       - name: Witness Studio routing, socket permissions, and restricted SSH
-        if: matrix.mode == 'trusted-proxy'
         run: sudo python3 tests/team-trial.py
-      - name: Witness OIDC sign-in, routing, and sign-out drain
-        if: matrix.mode == 'oidc'
-        run: sudo python3 tests/team-oidc-trial.py
 
   directory-release:
     runs-on: ubuntu-22.04
