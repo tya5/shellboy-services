@@ -369,8 +369,10 @@ changed. A name in both sources is refused rather than silently redirected.
 `SHELLBOY_THREAD_ID` selects the session, not an authentication identity.
 The bridge holds offers in session memory only and serves them through the
 existing per-Thread editor channel. The reply must fit the existing
-4,096-byte control frame, including newline. When there is no editor channel,
-only the user config is used. Close removes access to the offers; it does not
+4,096-byte control frame, including newline. If the offers do not fit,
+`shellboy-mcp` reports the size error; the ACP session still opens and
+accepts ordinary prompts. When there is no editor channel, only the user
+config is used. Close removes access to the offers; it does not
 revoke an already started MCP call. Only use servers you trust: the offered
 process receives its configured environment. The bridge does not log offers,
 and the CLI does not log offered argv or forward server stderr.
@@ -380,6 +382,8 @@ and the CLI does not log offered argv or forward server stderr.
 macOS と Linux では、新しい ACP セッションでエディターが指定した stdio MCP
 サーバーを、そのスレッドの `shellboy-mcp list` と `call` で利用できます。HTTP と
 SSE は未対応です。設定はセッションのメモリにのみ保持し、既存のエディターチャネルで渡します。
+応答が改行を含めて 4,096 バイトに収まらない場合、`shellboy-mcp` はエラーを
+表示します。ACP セッションは開き、通常のプロンプトを受け付けます。
 セッションを閉じると利用できなくなり、再開時に復元しません。
 `--config FILE` で指定したユーザー設定は変更しません。同名のサーバーが両方にある
 場合はエラーになります。すでに開始した呼び出しは Close では停止しません。
