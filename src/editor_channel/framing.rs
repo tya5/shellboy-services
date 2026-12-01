@@ -51,10 +51,10 @@ pub(super) fn validate_request(raw: &[u8], request: &Value) -> Result<(), &'stat
 }
 
 pub(super) fn reply_limit(value: &Value) -> usize {
-    if value["method"] == "read" {
-        TEXT_FRAME
-    } else {
-        FRAME
+    match value["method"].as_str() {
+        Some("read") => TEXT_FRAME,
+        Some("terminal") => super::TERMINAL_OUTPUT_LIMIT * 6 + FRAME,
+        _ => FRAME,
     }
 }
 

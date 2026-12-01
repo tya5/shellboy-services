@@ -1,5 +1,8 @@
 //! Session-scoped calls from the local editor channel to the ACP client.
-use super::Output;
+use super::{
+    Args, Output,
+    editor_terminal::{Terminals, Transport},
+};
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 use shellboy_cgi::editor_channel::{TEXT_LIMIT, failure, frame_fits};
@@ -58,9 +61,14 @@ struct ReadResult<'a> {
 }
 
 #[derive(Clone, Copy)]
-enum Operation {
+pub(super) enum Operation {
     Read,
     Write,
+    TerminalCreate,
+    TerminalWait,
+    TerminalOutput,
+    TerminalKill,
+    TerminalRelease,
 }
 
 impl Operation {
@@ -68,6 +76,11 @@ impl Operation {
         match self {
             Self::Read => "fs/read_text_file",
             Self::Write => "fs/write_text_file",
+            Self::TerminalCreate => "terminal/create",
+            Self::TerminalWait => "terminal/wait_for_exit",
+            Self::TerminalOutput => "terminal/output",
+            Self::TerminalKill => "terminal/kill",
+            Self::TerminalRelease => "terminal/release",
         }
     }
 
@@ -75,10 +88,25 @@ impl Operation {
         match self {
             Self::Read => caps.read,
             Self::Write => caps.write,
+            _ => caps.terminal,
         }
     }
 
     fn response_fits(self, raw: &[u8], msg: &Value) -> bool {
+        if matches!(self, Self::TerminalOutput) && msg.get("error").is_none() {
+            #[derive(Deserialize)]
+            struct Frame<'a> {
+                #[serde(borrow)]
+                result: Body<'a>,
+            }
+            #[derive(Deserialize)]
+            struct Body<'a> {
+                #[serde(borrow)]
+                output: &'a RawValue,
+            }
+            return serde_json::from_slice::<Frame<'_>>(raw)
+                .is_ok_and(|frame| frame_fits(raw, Some(frame.result.output)));
+        }
         if matches!(self, Self::Read)
             && msg.get("error").is_none()
             && msg["result"]["content"].is_string()
@@ -119,7 +147,7 @@ impl Calls {
         false
     }
 
-    async fn call(
+    pub(super) async fn call(
         &self,
         out: &Output,
         operation: Operation,
@@ -134,7 +162,12 @@ impl Calls {
         let (tx, rx) = oneshot::channel();
         {
             let mut replies = self.0.replies.lock().unwrap();
-            if replies.values().any(|reply| reply.generation == *live) {
+            if matches!(operation, Operation::Read | Operation::Write)
+                && replies.values().any(|reply| {
+                    reply.generation == *live
+                        && matches!(reply.operation, Operation::Read | Operation::Write)
+                })
+            {
                 return Err("editor_busy");
             }
             replies.insert(
@@ -154,7 +187,25 @@ impl Calls {
             published: None,
         });
         drop(live);
+        let _pending = CancelTerminalCall {
+            calls: self,
+            id: format!("shellboy-editor-{number}"),
+            remove: !matches!(operation, Operation::Read | Operation::Write),
+        };
         rx.await.map_err(|_| "no_editor")?
+    }
+}
+
+struct CancelTerminalCall<'a> {
+    calls: &'a Calls,
+    id: String,
+    remove: bool,
+}
+impl Drop for CancelTerminalCall<'_> {
+    fn drop(&mut self) {
+        if self.remove {
+            self.calls.0.replies.lock().unwrap().remove(&self.id);
+        }
     }
 }
 
@@ -162,6 +213,7 @@ impl Calls {
 pub(super) struct Capabilities {
     pub read: bool,
     pub write: bool,
+    pub terminal: bool,
 }
 
 async fn checked_path(root: &Path, raw: &str) -> Result<PathBuf, &'static str> {
@@ -194,6 +246,9 @@ async fn checked_path(root: &Path, raw: &str) -> Result<PathBuf, &'static str> {
 
 pub(super) struct Session {
     pub thread: String,
+    pub args: Args,
+    pub cwd: PathBuf,
+    pub terminals: Arc<Terminals>,
     pub root: Option<PathBuf>,
     pub out: Output,
     pub calls: Calls,
@@ -204,6 +259,13 @@ pub(super) struct Session {
 }
 
 impl Session {
+    pub(super) fn transport(&self) -> Transport {
+        Transport {
+            out: self.out.clone(),
+            calls: self.calls.clone(),
+            thread: self.thread.clone(),
+        }
+    }
     pub async fn dispatch(&self, request: Value) -> Value {
         self.dispatch_inner(request).await.unwrap_or_else(failure)
     }
@@ -219,6 +281,25 @@ impl Session {
                 let update = super::plan::update(self.identified_plan, entries);
                 super::publish(&self.out, json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":self.thread,"update":update}})).await?;
                 return Ok(json!({"ok":true}));
+            }
+            Some(method @ ("terminal" | "terminal-stop")) => {
+                if !self.caps.terminal {
+                    return Err("no_terminal");
+                }
+                return if method == "terminal" {
+                    self.terminals
+                        .start(
+                            self.transport(),
+                            &self.args,
+                            &self.cwd,
+                            request["params"].take(),
+                        )
+                        .await
+                } else {
+                    self.terminals
+                        .stop(self.transport(), request["params"].take())
+                        .await
+                };
             }
             Some("read") => Operation::Read,
             Some("write") => Operation::Write,

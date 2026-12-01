@@ -6,6 +6,9 @@ mod diffs;
 mod editor;
 #[path = "acp/images.rs"]
 mod images;
+#[cfg(any(unix, windows))]
+#[path = "acp/editor_terminal.rs"]
+mod editor_terminal;
 #[path = "acp/sessions.rs"]
 mod lifecycle;
 #[path = "acp/models.rs"]
@@ -155,6 +158,7 @@ fn rpc_error(id: Value, code: i32, message: &str) -> Value {
 }
 
 enum Session {
+    Closing,
     Opening {
         generation: Arc<u64>,
         _detach: oneshot::Sender<()>,
@@ -168,6 +172,8 @@ enum Session {
         _editor: Option<shellboy_cgi::editor_channel::SessionSocket>,
         #[cfg(any(unix, windows))]
         _replies: editor::ReplyScope,
+        #[cfg(any(unix, windows))]
+        terminal_context: Arc<editor::Session>,
     },
 }
 
@@ -181,8 +187,10 @@ impl Session {
         #[cfg(any(unix, windows))]
         let replies = context.calls.scope(*generation);
         #[cfg(any(unix, windows))]
+        let context = Arc::new(context);
+        #[cfg(any(unix, windows))]
         let editor = {
-            let context = Arc::new(context);
+            let context = context.clone();
             let thread = context.thread.clone();
             shellboy_cgi::editor_channel::SessionSocket::bind(&thread, move |request| {
                 let context = context.clone();
@@ -204,6 +212,8 @@ impl Session {
                 _editor: editor,
                 #[cfg(any(unix, windows))]
                 _replies: replies,
+                #[cfg(any(unix, windows))]
+                terminal_context: context,
             },
             unavailable,
         )
@@ -212,7 +222,7 @@ impl Session {
     fn active_prompt(&mut self) -> Option<&mut ActivePrompt> {
         match self {
             Self::Open { prompt, .. } => prompt.as_mut().filter(|p| !p.detach.is_closed()),
-            Self::Opening { .. } => None,
+            Self::Opening { .. } | Self::Closing => None,
         }
     }
 }
@@ -334,6 +344,8 @@ enum Effect {
     Initialize(Value, Result<Client>),
     Open(Value, Arc<u64>, Result<(String, SessionPaths)>),
     Attach(Value, String, u64, Result<SessionPaths>),
+    #[cfg(any(unix, windows))]
+    Close(Value, String),
     Prompt(Value, String, u64, prompt::Outcome<Value>),
     ValidateModel(Value, String, u64, String, models::ModelResult<Vec<String>>),
     SetModel(Value, String, models::ModelResult<Value>),
@@ -366,6 +378,7 @@ async fn initialize(args: &Args, p: &Value) -> Result<Client> {
         identified_plan: p["clientCapabilities"]["plan"].is_object(),
         #[cfg(any(unix, windows))]
         fs: editor::Capabilities {
+            terminal: p["clientCapabilities"]["terminal"] == true,
             read: p["clientCapabilities"]["fs"]["readTextFile"] == true,
             write: p["clientCapabilities"]["fs"]["writeTextFile"] == true,
         },
@@ -430,11 +443,14 @@ async fn serve(args: Args, out: Output) -> Result<()> {
         let publisher = models::Publisher::new(args.clone(), thread.into(), out.scoped(generation));
         let (session, unavailable) = Session::open(
             generation.clone(),
-            cwd,
+            cwd.clone(),
             publisher,
             #[cfg(any(unix, windows))]
             editor::Session {
                 thread: thread.into(),
+                args: args.clone(),
+                cwd,
+                terminals: Arc::default(),
                 root,
                 out: out.scoped(generation),
                 calls: calls.clone(),
@@ -531,6 +547,11 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                                 models.refresh();
                             }
                             continue;
+                        }
+    #[cfg(any(unix, windows))]
+                        Effect::Close(id, thread) => {
+                            sessions.remove(&thread);
+                            (id, Ok(json!({})))
                         }
                         Effect::Prompt(id, thread, g, result) => {
                             let reply = if !matches!(sessions.get(&thread), Some(Session::Open { generation, .. }) if **generation == g) {
@@ -650,7 +671,12 @@ async fn serve(args: Args, out: Output) -> Result<()> {
             }
             "session/load" | "session/resume" if client.is_some() => match string(p, "sessionId") {
                 Err(error) => Err(error),
-                Ok(thread) if matches!(sessions.get(thread), Some(Session::Opening { .. })) => {
+                Ok(thread)
+                    if matches!(
+                        sessions.get(thread),
+                        Some(Session::Opening { .. } | Session::Closing)
+                    ) =>
+                {
                     Err("This session is already opening".into())
                 }
                 Ok(thread)
@@ -660,6 +686,10 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                         .is_some() =>
                 {
                     Err("This session already has an open prompt".into())
+                }
+                #[cfg(any(unix, windows))]
+                Ok(thread) if matches!(sessions.get(thread), Some(Session::Open { terminal_context, .. }) if terminal_context.terminals.busy()) => {
+                    Err("Close the session before reopening it with active editor terminals".into())
                 }
                 Ok(thread) => {
                     let thread = thread.to_owned();
@@ -694,22 +724,49 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                 }
             },
             "session/close" if client.is_some() => {
-                async {
-                    let thread = string(p, "sessionId")?;
-                    let closed = sessions.remove(thread);
-                    #[cfg(any(unix, windows))]
-                    if let Some(Session::Open {
-                        _editor: Some(channel),
-                        ..
-                    }) = closed
-                    {
-                        channel.close().await;
+                let thread = match string(p, "sessionId") {
+                    Ok(thread) => thread,
+                    Err(error) => {
+                        send(&out, response(id, Err(error))).await?;
+                        continue;
                     }
-                    #[cfg(not(any(unix, windows)))]
-                    drop(closed);
-                    Ok(json!({}))
+                };
+                if matches!(sessions.get(thread), Some(Session::Closing)) {
+                    send(&out, response(id, Err("Session is closing".into()))).await?;
+                    continue;
                 }
-                .await
+                let closed = sessions.remove(thread);
+                #[cfg(any(unix, windows))]
+                if let Some(Session::Open {
+                    generation,
+                    prompt,
+                    models,
+                    _editor,
+                    _replies,
+                    terminal_context,
+                    ..
+                }) = closed
+                {
+                    drop(prompt);
+                    drop(models);
+                    sessions.insert(thread.into(), Session::Closing);
+                    let thread = thread.to_owned();
+                    effects.spawn(async move {
+                        if let Some(channel) = _editor {
+                            channel.close().await;
+                        }
+                        terminal_context
+                            .terminals
+                            .close(terminal_context.transport())
+                            .await;
+                        drop((_replies, generation));
+                        Effect::Close(id, thread)
+                    });
+                    continue;
+                }
+                #[cfg(not(any(unix, windows)))]
+                drop(closed);
+                Ok(json!({}))
             }
             "session/set_config_option" if client.is_some() => {
                 let (Ok(thread), Ok(model)) = (string(p, "sessionId"), string(p, "value")) else {
@@ -745,7 +802,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                             prompt,
                             ..
                         }) => (generation, cwd, prompt),
-                        Some(Session::Opening { .. }) => {
+                        Some(Session::Opening { .. } | Session::Closing) => {
                             return Err("This session is already opening".into());
                         }
                         None => return Err("Unknown session".into()),
@@ -782,6 +839,13 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                         let client = client.as_ref().expect("initialized");
                         let (label, terminal, form) =
                             (client.label.clone(), client.terminal, client.form);
+                        #[cfg(any(unix, windows))]
+                        let cards = match sessions.get(&thread) {
+                            Some(Session::Open {
+                                terminal_context, ..
+                            }) => terminal_context.terminals.cards.clone(),
+                            _ => unreachable!("accepted open session"),
+                        };
                         let args = args.clone();
                         let active_thread = thread.clone();
                         let forms = forms.clone();
@@ -796,6 +860,8 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                                 forms,
                                 prompt_id,
                                 cancelled,
+                                #[cfg(any(unix, windows))]
+                                cards,
                             );
                             let _ = finished.send(actor.run(&label, blocks, &cwd).await);
                         });

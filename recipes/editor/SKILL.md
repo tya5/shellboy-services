@@ -78,3 +78,9 @@ model tool. Legacy HTTP+SSE offers are not supported. HTTP authentication uses c
 adds your existing user config without editing it. Do not copy environment
 values into prompts, commands, or logs. After Close the session offers are
 no longer available. See [ACP setup](../../docs/acp-zed.md#editor-provided-mcp-servers).
+
+## Use a Zed project terminal
+
+Keep ordinary work in the Thread shell. Use `shellboy-editor terminal -- python hello.py` only when the user needs Zed's project directory environment or wants to watch the process. It opens a fresh terminal task inside the current tool card, not an existing interactive terminal. There is no stdin.
+
+Run it from the active ACP-originated Turn in the attached Thread. `no_active_prompt` means that there is no matching ACP Turn; `no_terminal` means the editor cannot start one. Do not retry automatically or switch environments silently. The command returns captured output and exit status; `--detach` before `--` returns a `terminal_id` instead. Stop that process with `shellboy-editor terminal-stop ID` in the same editor session.

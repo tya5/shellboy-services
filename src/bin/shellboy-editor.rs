@@ -17,6 +17,17 @@ struct Args {
 #[derive(Subcommand)]
 enum Command {
     Ping,
+    /// Run a command in a fresh, watch-only editor terminal.
+    Terminal {
+        #[arg(long)]
+        detach: bool,
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+    /// Stop a terminal detached in this editor session.
+    TerminalStop {
+        id: String,
+    },
     /// Publish a complete JSON array of plan entries from stdin.
     Plan,
     Read {
@@ -57,6 +68,15 @@ fn request(command: Command) -> Result<serde_json::Value, &'static str> {
     Ok(match command {
         Command::Plan => return plan_request(),
         Command::Ping => json!({"method":"ping","params":{}}),
+        Command::Terminal { detach, command } => {
+            let execution_id =
+                std::env::var("SHELLBOY_EXECUTION_ID").map_err(|_| "no_active_prompt")?;
+            if execution_id.is_empty() {
+                return Err("no_active_prompt");
+            }
+            json!({"method":"terminal","params":{"command":command[0],"args":command[1..],"execution_id":execution_id,"detach":detach}})
+        }
+        Command::TerminalStop { id } => json!({"method":"terminal-stop","params":{"id":id}}),
         Command::Read { path, line, limit } => {
             let mut params = json!({"path":path_arg(path)?});
             if let Some(line) = line {
@@ -104,6 +124,12 @@ async fn main() -> ExitCode {
     });
     println!("{reply}");
     if reply["ok"] == true {
+        if let Some(code) = reply["exit_code"].as_u64() {
+            return ExitCode::from(u8::try_from(code).unwrap_or(1));
+        }
+        if reply["signal"].is_string() {
+            return ExitCode::FAILURE;
+        }
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE

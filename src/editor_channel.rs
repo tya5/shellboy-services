@@ -13,6 +13,7 @@ mod unix;
 pub use unix::SessionSocket;
 
 pub const FRAME: usize = 4096;
+pub const TERMINAL_OUTPUT_LIMIT: usize = 32 * 1024;
 pub const TEXT_LIMIT: usize = 1024 * 1024;
 // A JSON-escaped byte can occupy six wire bytes (e.g. \u0000).
 pub const TEXT_FRAME: usize = TEXT_LIMIT * 6 + FRAME;
