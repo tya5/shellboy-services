@@ -824,6 +824,7 @@ os.execv(core, [core, *argv])
                 assert code != 0 and reply['error']['code'] == 'no_editor', (code, reply)
             tx('session/close', dict(sessionId=session), 61)
             assert rx() == dict(jsonrpc='2.0', id=61, result={})
+            session = existing
             check_no_editor(session)
             tx('session/resume', attach, 33)
             assert rx() == dict(jsonrpc='2.0', id=33, result={})
