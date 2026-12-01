@@ -579,7 +579,6 @@ async fn serve(args: Args, out: Output) -> Result<()> {
             .await?;
             return Ok(());
         }
-        #[allow(unused_mut)]
         let mut msg =
             serde_json::from_slice::<Value>(&line).map_err(|_| "Invalid ACP input JSON")?;
         let id = msg.get("id").cloned();
@@ -599,8 +598,9 @@ async fn serve(args: Args, out: Output) -> Result<()> {
             continue;
         }
         drop(line);
+        let mut params = msg["params"].take();
         let method = msg["method"].as_str().unwrap_or_default();
-        let p = &msg["params"];
+        let p = &params;
         if msg["jsonrpc"] != "2.0" || method.is_empty() {
             send(
                 &out,
@@ -737,7 +737,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
 
             "session/prompt" if client.is_some() => {
                 let start = (|| {
-                    let thread = string(p, "sessionId")?.to_owned();
+                    let thread = string(&params, "sessionId")?.to_owned();
                     let (generation, cwd, prompt) = match sessions.get_mut(&thread) {
                         Some(Session::Open {
                             generation,
@@ -758,7 +758,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                     }
                     let g = **generation;
                     let scoped = out.scoped(generation);
-                    let composed = prompt::compose(p)?;
+                    let blocks = params["prompt"].take();
                     let (detach, detached) = oneshot::channel();
                     let (cancel, cancelled) = oneshot::channel();
                     *prompt = Some(ActivePrompt {
@@ -771,14 +771,14 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                         g,
                         scoped,
                         cwd.clone(),
-                        composed,
+                        blocks,
                         detached,
                         cancelled,
                         generation_counter,
                     ))
                 })();
                 match start {
-                    Ok((thread, g, scoped, cwd, composed, detached, cancelled, prompt_id)) => {
+                    Ok((thread, g, scoped, cwd, blocks, detached, cancelled, prompt_id)) => {
                         let client = client.as_ref().expect("initialized");
                         let (label, terminal, form) =
                             (client.label.clone(), client.terminal, client.form);
@@ -797,7 +797,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                                 prompt_id,
                                 cancelled,
                             );
-                            let _ = finished.send(actor.run(&label, composed, &cwd).await);
+                            let _ = finished.send(actor.run(&label, blocks, &cwd).await);
                         });
                         effects.spawn(async move {
                             let result = tokio::select! {

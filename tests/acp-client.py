@@ -90,11 +90,11 @@ def mcp_http_fixture_command():
     return f"{program} tools editor-http && {program} call editor-http verify_http '{{}}'"
 
 
-def screenshot_png():
+def screenshot_png(width=1024, height=768):
     def chunk(kind, data):
         return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
-    header = struct.pack('>IIBBBBB', 1024, 768, 8, 2, 0, 0, 0)
-    pixels = zlib.compress(bytes((1 + 1024 * 3) * 768), level=0)
+    header = struct.pack('>IIBBBBB', width, height, 8, 2, 0, 0, 0)
+    pixels = zlib.compress(bytes((1 + width * 3) * height), level=0)
     return b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header) + chunk(b'IDAT', pixels) + chunk(b'IEND', b'')
 
 
@@ -1653,10 +1653,17 @@ for line in sys.stdin:
         assert path.name == f'{digest.hexdigest()}.png' and path.read_bytes() == png
         assert path.stat().st_mode & 0o777 == 0o600
 
+        tx('session/close', dict(sessionId=image_thread), 'image-close')
+        assert rx() == dict(jsonrpc='2.0', id='image-close', result={})
+        tx('session/resume', dict(sessionId=image_thread, cwd=str(project), mcpServers=[]), 'image-resume')
+        assert rx() == dict(jsonrpc='2.0', id='image-resume', result={})
+        assert [ref['attachment_id'] for ref in cli('attachment', 'list', '--thread', image_thread)['items']] == [refs[0]['attachment_id']]
+
         limit = 3 * 1024 * 1024
         oversized = png + bytes(limit + 1 - len(png))
         tx('session/prompt', dict(sessionId=image_thread, prompt=[
             dict(type='text', text='Must not send oversized image'),
+            dict(image, data=base64.b64encode(screenshot_png(16, 16)).decode()),
             dict(image, data=base64.b64encode(oversized).decode()),
         ]), 'oversized-image')
         refused = output.get(timeout=35)
@@ -1666,7 +1673,9 @@ for line in sys.stdin:
         assert refusal['details']['actual_bytes'] == limit + 1, refusal
         assert refusal['details']['limit_bytes'] == limit, refusal
         assert [ref['attachment_id'] for ref in cli('attachment', 'list', '--thread', image_thread)['items']] == [refs[0]['attachment_id']]
-        print('ACP pasted images: 1 passed (screenshot to model, durable Thread attachment, typed Core size refusal)')
+        history = cli('history', 'window', '--thread', image_thread, '--before', '16', '--after', '0')
+        assert all('Must not send oversized image' not in (row['excerpt'] or '') for row in history['items'])
+        print('ACP pasted images: 1 passed (model receipt, attachment retained on Resume, typed whole-batch refusal)')
         acp.stdin.close()
         assert acp.wait(timeout=10) == 0
         targets = [json.loads(line) for line in interrupts.read_text().splitlines()]

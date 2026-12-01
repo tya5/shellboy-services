@@ -14,7 +14,7 @@ ACP ブリッジはプロジェクトのディレクトリに Thread を作成�
 ## Configure / 設定
 
 Build `shellboy-acp` from this repository with
-`cargo build --locked --bin shellboy-acp`. Use a running Core owner built from the ACP CI pin (`af44949`, IPC 74), or start that owner explicitly:
+`cargo build --locked --bin shellboy-acp`. Use a running Core owner built from the ACP CI pin (`4b50bb0`, IPC 74), or start that owner explicitly:
 
 ```sh
 /absolute/path/to/shellboy serve --data-dir "/absolute/path/to/owner data"
@@ -29,7 +29,7 @@ Set `command` to `shellboy-acp`, not `shellboy`; the Core binary goes after
 `--shellboy` in `args`. If `"disable_ai": true` hides the Agent Panel, change
 it to `"disable_ai": false`.
 
-ACP CI と同じ Core リビジョン (`af44949`、IPC 74) のオーナーを先に起動してください。Zed の
+ACP CI と同じ Core リビジョン (`4b50bb0`、IPC 74) のオーナーを先に起動してください。Zed の
 `settings.json` を直接編集し、`agent_servers` に次の項目を追加して、実際の
 絶対パスに置き換えてください。Zed 1.30.2 での報告では、**Add Custom Agent**
 フォームがデータディレクトリのパスを空白で分割し、引用符も文字として残しました。
@@ -66,13 +66,14 @@ with references and notes the substitution. Audio and blob resources are not
 supported.
 
 Paste images directly into a Zed prompt. The bridge saves the bytes unchanged,
-using their SHA-256 and MIME-derived extension, then adds each file to the Thread
-as a Core image attachment before sending the text. Core records those paths in
+using their SHA-256 and MIME-derived extension, then adds all the images to the
+Thread in one Core CLI call before sending the text. Core records those paths in
 Thread history; ACP history replay remains text-only. The ACP request frame can
 hold base64 for Core's default 20 MiB file limit plus a 1 MiB JSON envelope.
 Core refuses images that exceed its configured attachment limit. The bridge
-reports the refusal and does not send the prompt text. Image additions already
-accepted by Core are separate Thread records and are not rolled back.
+reports the refusal without registering any image from that batch or sending the
+prompt text. If the batch succeeds but the text is not sent or fails, the images
+remain visible in the Thread as their own source.
 
 The files live under `shellboy-acp/images` in local application data:
 `~/Library/Application Support` (macOS), `%LOCALAPPDATA%` (Windows), or
@@ -87,11 +88,12 @@ manually, but any Thread that references a removed file can no longer send it.
 その旨を記載します。音声とバイナリリソースには対応していません。
 
 Zed のプロンプトに画像を貼り付けられます。画像は変換せず、SHA-256 と MIME
-タイプから得た拡張子で保存し、本文を送る前に Core の画像添付として Thread に
-追加します。Core の履歴にはパスが残り、ACP の履歴再生はテキストのみです。
+タイプから得た拡張子で保存し、本文を送る前に 1 回の Core CLI 呼び出しで
+すべての画像をまとめて Thread に追加します。Core の履歴にはパスが残り、ACP の履歴再生はテキストのみです。
 ACP のフレーム上限は Core の既定値 20 MiB の Base64 表現に JSON 用の 1 MiB を
-加えた値です。画像が Core の設定上限を超えた場合は、そのエラーを表示して本文を
-送信しません。Core がすでに受け付けた画像の記録は取り消しません。
+加えた値です。画像が Core の設定上限を超えた場合は、そのエラーを表示し、その
+一括追加の画像は 1 枚も登録せず、本文も送信しません。一括追加の成功後に本文が
+送信されなかったり送信に失敗したりしても、画像は Thread に独立した記録として残ります。
 
 保存先はローカルアプリデータの `shellboy-acp/images` です。macOS では
 `~/Library/Application Support`、Windows では `%LOCALAPPDATA%`、Linux では
