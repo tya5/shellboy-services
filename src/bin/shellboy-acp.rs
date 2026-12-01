@@ -37,7 +37,7 @@ const FRAME: usize = 1024 * 1024;
 // Core defaults to a 20 MiB attachment. Base64 needs 4 bytes per 3 input
 // bytes (rounded up); keep the existing 1 MiB for the JSON envelope.
 const REQUEST_FRAME: usize = (20 * FRAME).div_ceil(3) * 4 + FRAME;
-const IPC: u64 = 74;
+const IPC: u64 = 75;
 type Result<T> = std::result::Result<T, String>;
 type Publication = std::result::Result<(), &'static str>;
 
