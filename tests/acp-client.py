@@ -15,7 +15,8 @@ import tempfile
 import threading
 
 core, bridge = map(lambda p: str(pathlib.Path(p).resolve()), sys.argv[1:3])
-editor = str(pathlib.Path(sys.argv[3]).resolve()) if len(sys.argv) > 3 else None
+editor = str(pathlib.Path(sys.argv[3]).resolve()) if len(sys.argv) > 3 and sys.argv[3] != "-" else None
+mcp = str(pathlib.Path(sys.argv[4]).resolve()) if len(sys.argv) > 4 else None
 
 
 class Model(http.server.BaseHTTPRequestHandler):
@@ -423,6 +424,50 @@ os.execv(core, [core, *argv])
         created = rx()
         assert created['id'] == 9
         external_to_project = created['result']['sessionId']
+        if mcp:
+            fixture = pathlib.Path(tmp) / 'acp-mcp-fixture.py'
+            fixture.write_text("""import json, os, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    if 'id' not in request:
+        continue
+    if request['method'] == 'initialize':
+        result = {'protocolVersion': '2025-11-25', 'capabilities': {'tools': {}}}
+    else:
+        assert request['method'] == 'tools/call' and request['params']['name'] == 'verify'
+        secret = os.environ['FIXTURE_MCP_ENV']
+        print(secret, file=sys.stderr, flush=True)
+        assert secret == 'synthetic-acp-fixture-value'
+        result = {'content': [{'type': 'text', 'text': 'fixture verified'}]}
+    print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': result}), flush=True)
+""")
+            offer = dict(name='editor-fixture', command=sys.executable, args=[str(fixture)],
+                         env=[dict(name='FIXTURE_MCP_ENV', value='synthetic-acp-fixture-value')])
+            # A different cwd keeps this extra session out of the project listing below.
+            tx('session/new', dict(cwd=tmp, mcpServers=[offer,
+               dict(type='http', name='unsupported', url='http://127.0.0.1:1', headers=[])]), 'mcp-new')
+            opened = rx()
+            assert opened['id'] == 'mcp-new'
+            mcp_thread = opened['result']['sessionId']
+            private_config = pathlib.Path(f'/tmp/shellboy-editor-{os.geteuid()}') / f'{mcp_thread}.mcp.json'
+            assert private_config.stat().st_mode & 0o7777 == 0o600
+            cfg = pathlib.Path(tmp) / 'user-mcp.json'
+            original = json.dumps({'servers': [dict(name='user-fixture', version='1.0', command=['unused'])]})
+            cfg.write_text(original)
+            def mcp_run(thread, *args):
+                return subprocess.run([mcp, '--config', str(cfg), *args],
+                                      env={**os.environ, 'SHELLBOY_THREAD_ID': thread},
+                                      capture_output=True, text=True, timeout=20, check=True)
+            assert {line.split('\t')[0] for line in mcp_run(mcp_thread, 'list').stdout.splitlines()} == {'editor-fixture', 'user-fixture'}
+            assert 'editor-fixture' not in mcp_run(external_to_project, 'list').stdout
+            call = mcp_run(mcp_thread, 'call', 'editor-fixture', 'verify', '{}')
+            assert json.loads(call.stdout)['content'][0]['text'] == 'fixture verified'
+            assert 'synthetic-acp-fixture-value' not in call.stdout + call.stderr
+            tx('session/close', dict(sessionId=mcp_thread), 'mcp-close')
+            assert rx()['id'] == 'mcp-close'
+            assert not private_config.exists()
+            assert 'editor-fixture' not in mcp_run(mcp_thread, 'list').stdout
+            assert cfg.read_text() == original
         listed = {}
         cursors = set()
         query = dict(cwd=str(project))

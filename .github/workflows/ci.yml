@@ -40,8 +40,8 @@ jobs:
             awk -v name="$archive" '$2 == name {print; n++} END {if (n != 1) exit 1}' SHA256SUMS | sha256sum --strict -c -
             tar -xzf "$archive"
           )
-          cargo +"$RUST_TOOLCHAIN" build --locked --bin shellboy-acp
-          python3 -B tests/acp-client.py "$core_dir/${archive%.tar.gz}/shellboy" target/debug/shellboy-acp
+          cargo +"$RUST_TOOLCHAIN" build --locked --bin shellboy-acp --bin shellboy-mcp
+          python3 -B tests/acp-client.py "$core_dir/${archive%.tar.gz}/shellboy" target/debug/shellboy-acp - target/debug/shellboy-mcp
       - name: Check POSIX recipes
         if: runner.os != 'Windows' # Requires POSIX shell and executable permissions.
         run: |

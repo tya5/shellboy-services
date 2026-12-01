@@ -1,14 +1,15 @@
 use super::{FRAME, TEXT_FRAME, TEXT_LIMIT, failure, frame_fits};
+use crate::editor_runtime::{directory, effective_uid, thread_file};
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::value::RawValue;
 use std::{
-    fs::{self, DirBuilder, File, OpenOptions},
+    fs::{self, File, OpenOptions},
     future::Future,
     io,
     os::{
         fd::AsRawFd,
-        unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt},
+        unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
 };
@@ -20,44 +21,6 @@ use tokio::{
 };
 
 const FRAME_WATCHDOG: Duration = Duration::from_secs(2);
-
-fn effective_uid() -> u32 {
-    // SAFETY: geteuid takes no arguments and cannot fail.
-    unsafe { libc::geteuid() }
-}
-
-fn directory(create: bool) -> io::Result<(PathBuf, File)> {
-    let uid = effective_uid();
-    let path = PathBuf::from(format!("/tmp/shellboy-editor-{uid}"));
-    if create {
-        match DirBuilder::new().mode(0o700).create(&path) {
-            Ok(()) => (),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
-            Err(e) => return Err(e),
-        }
-    }
-    let dir = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(&path)?;
-    let metadata = dir.metadata()?;
-    if metadata.uid() != uid || metadata.mode() & 0o7777 != 0o700 {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
-    Ok((path, dir))
-}
-
-fn socket_path(dir: &Path, thread: &str) -> io::Result<PathBuf> {
-    if thread.len() != 36
-        || !thread.bytes().enumerate().all(|(i, b)| match i {
-            8 | 13 | 18 | 23 => b == b'-',
-            _ => b.is_ascii_digit() || (b'a'..=b'f').contains(&b),
-        })
-    {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    Ok(dir.join(format!("{thread}.sock")))
-}
 
 fn same_uid(stream: &UnixStream) -> bool {
     stream
@@ -206,7 +169,7 @@ pub(super) async fn request(value: Value) -> Result<Value, &'static str> {
     let stream = async {
         let thread = std::env::var("SHELLBOY_THREAD_ID").map_err(io::Error::other)?;
         let (dir, _) = directory(false)?;
-        let stream = UnixStream::connect(socket_path(&dir, &thread)?).await?;
+        let stream = UnixStream::connect(thread_file(&dir, &thread, "sock")?).await?;
         if !same_uid(&stream) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
@@ -238,7 +201,7 @@ impl SessionSocket {
         F: Fn(Value) -> R + Send + Sync + 'static,
         R: Future<Output = Value> + Send,
     {
-        let path = socket_path(dir, thread)?;
+        let path = thread_file(dir, thread, "sock")?;
         let claim = OpenOptions::new()
             .read(true)
             .write(true)
@@ -452,13 +415,13 @@ mod tests {
         let first = bind(dir, FIRST).unwrap();
         assert!(bind(dir, FIRST).is_err());
         let second = bind(dir, SECOND).unwrap();
-        let first_path = socket_path(dir, FIRST).unwrap();
+        let first_path = thread_file(dir, FIRST, "sock").unwrap();
         assert!(UnixStream::connect(&first_path).await.is_ok());
         drop(first);
         assert!(!first_path.exists());
         let replacement = bind(dir, FIRST).unwrap();
         assert!(
-            UnixStream::connect(socket_path(dir, SECOND).unwrap())
+            UnixStream::connect(thread_file(dir, SECOND, "sock").unwrap())
                 .await
                 .is_ok()
         );
@@ -469,7 +432,7 @@ mod tests {
     async fn a_new_claim_replaces_an_abandoned_socket() {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         let dir = temp.path();
-        let path = socket_path(dir, FIRST).unwrap();
+        let path = thread_file(dir, FIRST, "sock").unwrap();
         drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
         let owner = bind(dir, FIRST).unwrap();
         assert!(UnixStream::connect(&path).await.is_ok());

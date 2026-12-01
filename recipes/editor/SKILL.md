@@ -68,3 +68,14 @@ Use the editor channel attached to this Shellboy Thread to publish a plan and re
 ## Stop/remove/revoke
 
 This recipe creates no service, file, or credential. End the editor/ACP session through its normal UI when finished. Do not close a session to bypass a pending confirmation or to imply that an accepted write was undone.
+
+## Use an editor-provided MCP server
+
+In a Thread opened by a new ACP session on macOS or Linux, use
+`shellboy-mcp list` to see the editor's stdio offers. Inspect tools with
+`shellboy-mcp list-tools SERVER`; call one with
+`shellboy-mcp call SERVER TOOL '{}'`. Use the normal shell tool, not a new
+model tool. HTTP and SSE offers are not supported. An optional `--config FILE`
+adds your existing user config without editing it. Do not copy environment
+values into prompts, commands, or logs. After Close the session offers are
+no longer available. See [ACP setup](../../docs/acp-zed.md#editor-provided-mcp-servers).

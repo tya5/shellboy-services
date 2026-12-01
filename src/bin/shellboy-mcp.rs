@@ -15,13 +15,14 @@ use std::{
 )]
 struct Cli {
     #[arg(long)]
-    config: PathBuf,
+    config: Option<PathBuf>,
     #[command(subcommand)]
     command: Action,
 }
 
 #[derive(Subcommand)]
 enum Action {
+    #[command(visible_alias = "list")]
     ListServers,
     ListTools {
         server: String,
@@ -38,18 +39,20 @@ enum Action {
     Status,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct Config {
     servers: Vec<ServerConfig>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Deserialize)]
 struct ServerConfig {
     name: String,
     version: String,
     command: Vec<String>,
     #[serde(default)]
     env_allow: Vec<String>,
+    #[serde(skip)]
+    editor_env: Option<std::collections::BTreeMap<String, String>>,
 }
 
 impl Config {
@@ -90,6 +93,30 @@ impl Config {
         Ok(config)
     }
 
+    #[cfg(unix)]
+    fn add_session(&mut self, thread: &str) -> io::Result<()> {
+        use shellboy_cgi::session_mcp;
+        let offers = session_mcp::load(thread)
+            .map_err(|_| io::Error::other("Cannot read private ACP MCP config"))?;
+        for offer in offers {
+            if self.servers.iter().any(|server| server.name == offer.name) {
+                return Err(io::Error::other(
+                    "MCP server name is present in both user and ACP session config",
+                ));
+            }
+            let env = session_mcp::environment(&offer)
+                .ok_or_else(|| io::Error::other("Invalid ACP MCP environment"))?;
+            self.servers.push(ServerConfig {
+                name: offer.name,
+                version: "editor-session".into(),
+                command: std::iter::once(offer.command).chain(offer.args).collect(),
+                env_allow: Vec::new(),
+                editor_env: Some(env),
+            });
+        }
+        Ok(())
+    }
+
     fn server(&self, name: &str) -> io::Result<&ServerConfig> {
         self.servers
             .iter()
@@ -121,15 +148,25 @@ impl Session {
                     })
             })
             .collect::<io::Result<_>>()?;
-        let command_text = serde_json::to_string(&server.command).expect("string array serializes");
-        eprintln!("Command: {command_text}");
+        if server.editor_env.is_none() {
+            let command_text =
+                serde_json::to_string(&server.command).expect("string array serializes");
+            eprintln!("Command: {command_text}");
+        }
         let mut child_command = Command::new(&server.command[0]);
         child_command
             .args(&server.command[1..])
             .env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+            .stderr(if server.editor_env.is_some() {
+                Stdio::null()
+            } else {
+                Stdio::inherit()
+            });
+        if let Some(env) = &server.editor_env {
+            child_command.envs(env);
+        }
         for (key, value) in env_values {
             child_command.env(key, value);
         }
@@ -220,7 +257,20 @@ fn main() -> std::process::ExitCode {
 }
 
 fn run(cli: Cli) -> io::Result<()> {
-    let config = Config::load(&cli.config)?;
+    let config = match cli.config {
+        Some(path) => Config::load(&path)?,
+        None => Config {
+            servers: Vec::new(),
+        },
+    };
+    #[cfg(unix)]
+    let config = {
+        let mut config = config;
+        if let Ok(thread) = std::env::var("SHELLBOY_THREAD_ID") {
+            config.add_session(&thread)?;
+        }
+        config
+    };
     match cli.command {
         Action::ListServers => {
             for server in config.servers {
@@ -304,6 +354,11 @@ fn invoke<T>(
 ) -> io::Result<T> {
     let mut session = Session::start(server)?;
     let result = session.initialize().and_then(|()| action(&mut session));
+    let result = if server.editor_env.is_some() {
+        result.map_err(|_| io::Error::other("ACP MCP request failed"))
+    } else {
+        result
+    };
     let finish = session.finish();
     match (result, finish) {
         (Ok(value), Ok(())) => Ok(value),
