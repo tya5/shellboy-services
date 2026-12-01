@@ -263,6 +263,30 @@ Thread のシェルから、未保存の変更がある可能性がある場合�
 同じセッションの新しいバッファ操作は `editor_busy` を返します。セッションを閉じると、
 その応答の待ち受けは解除されます。
 
+## Changed files / 変更したファイル
+
+When a prompt's Turn ends, a Git worktree can show one **Changed files** tool
+item. Follow a file location to open the file. The bridge compares the working
+tree with its prompt-start snapshot, not with live editor buffers. Edits by
+other processes or overlapping prompts can appear; the report does not say
+who made a change. Modified tracked text and new text files can show diffs.
+Binary or oversized files and modifications to already-untracked files show
+locations only. Deletions are named in the report. If the item cannot fit all
+locations, it says that additional changed files were omitted. No item is sent outside a
+Git worktree, when Git or a usable baseline is unavailable, or when no changes
+are found. There is no live diff, per-shell attribution, or revert action.
+
+Git の作業ツリーでは、依頼の Turn が終わると **Changed files** (変更したファイル)
+が 1 件表示されることがあります。ファイルの場所から対象を開けます。比較するのは、
+依頼開始時と終了時の作業ツリーです。エディターの未保存内容は含みません。他の
+プロセスや同時に処理された依頼による変更も表示されることがあり、誰が変更したかは
+示しません。追跡済みテキストの変更や新規テキストは差分を表示できます。バイナリや
+上限を超えるファイル、開始時から未追跡だったファイルの変更は場所だけを示します。
+削除したファイルは名前を示します。すべての場所が上限内に収まらない場合は、
+一部のファイルを省略したことを示します。Git の作業ツリーでない場合、Git や比較元を
+利用できない場合、変更がない場合は表示しません。途中経過の差分、シェルごとの
+変更元の判定、取り消し操作はありません。
+
 ## Verify / 検証
 
 ```sh
