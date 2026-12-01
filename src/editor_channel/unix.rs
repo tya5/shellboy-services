@@ -311,6 +311,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn oversized_mcp_offers_return_a_typed_control_reply() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let offers = json!([{
+            "name": "fixture", "command": "fixture", "args": [],
+            "env": [{"name": "FIXTURE_MCP_ENV", "value": "x".repeat(FRAME)}],
+        }]);
+        let reply = crate::session_mcp::reply(Some(&offers)).unwrap();
+        let request = json!({"method":"mcp_servers","params":{}});
+        let expected_request = request.clone();
+        let _session = SessionSocket::bind_in(dir.path(), FIRST, move |request| {
+            let reply = reply.clone();
+            assert_eq!(request, expected_request);
+            async move { reply }
+        })
+        .unwrap();
+        let raw = encode_frame(&request, FRAME).unwrap();
+        let reply = timeout(FRAME_WATCHDOG * 4, async {
+            let stream = UnixStream::connect(socket_path(dir.path(), FIRST).unwrap())
+                .await
+                .unwrap();
+            exchange(stream, &raw, reply_limit(&request)).await.unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(reply, failure("mcp_offers_too_large"));
+    }
+
+    #[tokio::test]
     async fn newline_request_gets_a_newline_reply_without_eof() {
         let (mut peer, client) = UnixStream::pair().unwrap();
         let request = json!({"method":"ping"});
