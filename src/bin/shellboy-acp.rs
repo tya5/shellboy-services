@@ -6,6 +6,8 @@ mod diffs;
 mod editor;
 #[path = "acp/sessions.rs"]
 mod lifecycle;
+#[path = "acp/models.rs"]
+mod models;
 #[cfg(any(unix, windows))]
 #[path = "acp/plan.rs"]
 mod plan;
@@ -155,6 +157,7 @@ enum Session {
         generation: Arc<u64>,
         cwd: PathBuf,
         prompt: Option<ActivePrompt>,
+        selecting_model: Option<oneshot::Sender<()>>,
         #[cfg(any(unix, windows))]
         _editor: Option<shellboy_cgi::editor_channel::SessionSocket>,
         #[cfg(any(unix, windows))]
@@ -189,6 +192,7 @@ impl Session {
                 generation,
                 cwd,
                 prompt: None,
+                selecting_model: None,
                 #[cfg(any(unix, windows))]
                 _editor: editor,
                 #[cfg(any(unix, windows))]
@@ -295,6 +299,7 @@ type ProjectRoot = Option<PathBuf>;
 
 struct SessionPaths {
     cwd: PathBuf,
+    config_options: Value,
     root: ProjectRoot,
     #[cfg(unix)]
     mcp: Value,
@@ -323,6 +328,7 @@ enum Effect {
     Open(Value, Arc<u64>, Result<(String, SessionPaths)>),
     Attach(Value, String, u64, Result<SessionPaths>),
     Prompt(Value, String, u64, Result<Value>),
+    SelectModel(Value, String, u64, models::Selection),
 }
 
 async fn initialize(args: &Args, p: &Value) -> Result<Client> {
@@ -371,6 +377,7 @@ async fn open(args: &Args, p: &Value) -> Result<(String, SessionPaths)> {
         thread.into(),
         SessionPaths {
             cwd: cwd.into(),
+            config_options: models::options(args, thread, &result).await?,
             root: project_root(p).await,
             #[cfg(unix)]
             mcp,
@@ -397,6 +404,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                       client: &Client| {
         let SessionPaths {
             cwd,
+            config_options,
             root,
             #[cfg(unix)]
             mcp,
@@ -419,7 +427,10 @@ async fn serve(args: Args, out: Output) -> Result<()> {
             },
         );
         sessions.insert(thread.into(), session);
-        unavailable.then(|| (thread.to_owned(), out.scoped(generation)))
+        (
+            config_options,
+            unavailable.then(|| (thread.to_owned(), out.scoped(generation))),
+        )
     };
     loop {
         #[cfg(any(unix, windows))]
@@ -449,8 +460,9 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                             }))
                         }
                         Effect::Open(id, generation, result) => (id, result.map(|(thread, root)| {
-                            editor_notice = enter_open(&mut sessions, &generation, &thread, root, client.as_ref().expect("initialized"));
-                            json!({"sessionId":thread})
+                            let (config_options, notice) = enter_open(&mut sessions, &generation, &thread, root, client.as_ref().expect("initialized"));
+                            editor_notice = notice;
+                            json!({"sessionId":thread,"configOptions":config_options})
                         })),
                         Effect::Attach(id, thread, g, result) => {
                             let result = match sessions.get(&thread) {
@@ -458,8 +470,9 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                                     match result {
                                         Ok(root) => {
                                             let generation = generation.clone();
-                                            editor_notice = enter_open(&mut sessions, &generation, &thread, root, client.as_ref().expect("initialized"));
-                                            Ok(json!({}))
+                                            let (config_options, notice) = enter_open(&mut sessions, &generation, &thread, root, client.as_ref().expect("initialized"));
+                                            editor_notice = notice;
+                                            Ok(json!({"configOptions":config_options}))
                                         }
                                         Err(error) => {
                                             sessions.remove(&thread);
@@ -470,6 +483,17 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                                 _ => Err("ACP session closed".into()),
                             };
                             (id, result)
+                        }
+                        Effect::SelectModel(id, thread, g, result) => {
+                            let frame = match sessions.get_mut(&thread) {
+                                Some(Session::Open { generation, selecting_model, .. }) if **generation == g => {
+                                    *selecting_model = None;
+                                    result.reply(id)
+                                }
+                                _ => response(id, Err("ACP session closed".into())),
+                            };
+                            send(&out, frame).await?;
+                            continue;
                         }
                         Effect::Prompt(id, thread, g, result) => (
                             id,
@@ -582,6 +606,17 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                     Err("This session is already opening".into())
                 }
                 Ok(thread)
+                    if matches!(
+                        sessions.get(thread),
+                        Some(Session::Open {
+                            selecting_model: Some(_),
+                            ..
+                        })
+                    ) =>
+                {
+                    Err("This session is changing its model".into())
+                }
+                Ok(thread)
                     if sessions
                         .get_mut(thread)
                         .and_then(Session::active_prompt)
@@ -611,9 +646,10 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                         let result = tokio::select! {
                             _ = detached => Err("ACP session closed".into()),
                             result = async {
-                                let cwd = lifecycle::existing(&args, &p, &thread).await?;
+                                let (cwd, saved) = lifecycle::existing(&args, &p, &thread).await?;
+                                let config_options = models::options(&args, &thread, &saved).await?;
                                 if load { lifecycle::replay(&args, &out, &thread, notices).await?; }
-                                Ok(SessionPaths { cwd, root: project_root(&p).await, #[cfg(unix)] mcp: shellboy_cgi::session_mcp::empty_reply() })
+                                Ok(SessionPaths { cwd, config_options, root: project_root(&p).await, #[cfg(unix)] mcp: shellboy_cgi::session_mcp::empty_reply() })
                             } => result,
                         };
                         Effect::Attach(id, thread, g, result)
@@ -639,10 +675,58 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                 }
                 .await
             }
+            "session/set_config_option" if client.is_some() => {
+                let (Ok(thread), Ok(model)) = (string(p, "sessionId"), string(p, "value")) else {
+                    send(&out, models::Selection::Invalid.reply(id)).await?;
+                    continue;
+                };
+                if p["configId"] != "model" {
+                    send(&out, models::Selection::Invalid.reply(id)).await?;
+                    continue;
+                }
+                match sessions.get_mut(thread) {
+                    Some(Session::Open {
+                        generation,
+                        selecting_model,
+                        prompt,
+                        ..
+                    }) => {
+                        if selecting_model.is_some()
+                            || prompt
+                                .as_ref()
+                                .is_some_and(|active| !active.detach.is_closed())
+                        {
+                            send(&out, response(id, Err("This session is busy".into()))).await?;
+                            continue;
+                        }
+                        let (detach, detached) = oneshot::channel();
+                        *selecting_model = Some(detach);
+                        let g = **generation;
+                        let (args, thread, model) =
+                            (args.clone(), thread.to_owned(), model.to_owned());
+                        effects.spawn(async move {
+                            let selected = tokio::select! {
+                                biased;
+                                _ = detached => models::Selection::Bridge("ACP session closed".into()),
+                                result = models::select(&args, &thread, &model) => result,
+                            };
+                            Effect::SelectModel(id, thread, g, selected)
+                        });
+                        continue;
+                    }
+                    _ => Err("Unknown or opening session".into()),
+                }
+            }
             "session/prompt" if client.is_some() => {
                 let start = (|| {
                     let thread = string(p, "sessionId")?.to_owned();
                     let (generation, cwd, prompt) = match sessions.get_mut(&thread) {
+                        Some(Session::Open {
+                            selecting_model: Some(_),
+                            ..
+                        }) => {
+                            return Err("This session is changing its model".into());
+                        }
                         Some(Session::Open {
                             generation,
                             cwd,

@@ -90,6 +90,18 @@ interrupt for that prompt's exact Turn. The Thread remains available.
 いた場合は、その依頼の Turn に中断を一度だけ送ります。終了だけでは Turn や
 Run を停止せず、Thread は残ります。
 
+## Choose a model / モデルを選ぶ
+
+Zed's model selector shows the models Core lists for that Thread's connection
+and the model currently saved in the Thread. Choosing a listed model saves it
+in Core for the next prompt. The selector rejects values outside the current
+list; this does not restrict model IDs you set directly through Core's CLI.
+
+Zed のモデル選択欄には、その Thread の接続先について Core が返したモデル一覧と、
+Thread に保存されている現在のモデルが表示されます。一覧から選ぶと Core に保存され、
+次のプロンプトから使われます。一覧にない値は選択欄では指定できませんが、Core の CLI
+から直接指定できるモデル ID は制限されません。
+
 ## Answering questions / 質問への回答
 
 When the current Turn asks the human a question, a client that advertises ACP

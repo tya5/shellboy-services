@@ -1,0 +1,78 @@
+//! Stable ACP v1 model select over the Core CLI.
+use super::{Args, Result, response, rpc_error, string};
+use serde_json::{Value, json};
+
+pub enum Selection {
+    Changed(Value),
+    Invalid,
+    Core(Value),
+    Bridge(String),
+}
+
+impl Selection {
+    pub fn reply(self, id: Value) -> Value {
+        match self {
+            Self::Changed(config_options) => {
+                response(id, Ok(json!({"configOptions":config_options})))
+            }
+            Self::Invalid => rpc_error(id, -32602, "Invalid model selection"),
+            Self::Core(error) => json!({"jsonrpc":"2.0","id":id,"error":{
+                "code":-32000,"message":error["message"],"data":error
+            }}),
+            Self::Bridge(error) => response(id, Err(error)),
+        }
+    }
+}
+
+fn catalogue(result: Value) -> Result<Vec<String>> {
+    serde_json::from_value(result["models"].clone())
+        .map_err(|_| "Invalid Shellboy model list".into())
+}
+
+fn config_options(models: Vec<String>, saved: &Value) -> Result<Value> {
+    let options: Vec<_> = models
+        .into_iter()
+        .map(|name| json!({"value":name,"name":name}))
+        .collect();
+    Ok(
+        json!([{"id":"model","name":"Model","category":"model","type":"select",
+        "currentValue":string(saved, "model")?,"options":options}]),
+    )
+}
+
+pub async fn options(args: &Args, thread: &str, saved: &Value) -> Result<Value> {
+    let result = args
+        .cli(&["model", "list", "--thread", thread], None)
+        .await?;
+    config_options(catalogue(result)?, saved)
+}
+
+async fn call(args: &Args, argv: &[&str]) -> std::result::Result<Value, Selection> {
+    let child = args.dispatch(argv).map_err(Selection::Bridge)?;
+    let envelope = Args::receipt(child, None)
+        .await
+        .map_err(Selection::Bridge)?;
+    if envelope["ok"] != true {
+        return Err(Selection::Core(envelope["error"].clone()));
+    }
+    Ok(envelope["result"].clone())
+}
+
+async fn change(args: &Args, thread: &str, model: &str) -> std::result::Result<Value, Selection> {
+    let list = ["model", "list", "--thread", thread];
+    let models = catalogue(call(args, &list).await?).map_err(Selection::Bridge)?;
+    if !models.iter().any(|offered| offered == model) {
+        return Err(Selection::Invalid);
+    }
+    let option = format!("--model={model}");
+    let saved = call(args, &["thread", "set", "--thread", thread, &option]).await?;
+    let refreshed = catalogue(call(args, &list).await?).map_err(Selection::Bridge)?;
+    config_options(refreshed, &saved).map_err(Selection::Bridge)
+}
+
+pub async fn select(args: &Args, thread: &str, model: &str) -> Selection {
+    match change(args, thread, model).await {
+        Ok(options) => Selection::Changed(options),
+        Err(error) => error,
+    }
+}
