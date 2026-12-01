@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Scripted ACP v1 client against two processes and a disposable owner (POSIX)."""
+import base64
+import hashlib
 import http.server
 import json
 import os
@@ -9,11 +11,13 @@ import re
 import shlex
 
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import uuid
+import zlib
 
 core, bridge = map(lambda p: str(pathlib.Path(p).resolve()), sys.argv[1:3])
 editor = str(pathlib.Path(sys.argv[3]).resolve()) if len(sys.argv) > 3 and sys.argv[3] != "-" else None
@@ -86,6 +90,14 @@ def mcp_http_fixture_command():
     return f"{program} tools editor-http && {program} call editor-http verify_http '{{}}'"
 
 
+def screenshot_png():
+    def chunk(kind, data):
+        return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
+    header = struct.pack('>IIBBBBB', 1024, 768, 8, 2, 0, 0, 0)
+    pixels = zlib.compress(bytes((1 + 1024 * 3) * 768), level=0)
+    return b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header) + chunk(b'IDAT', pixels) + chunk(b'IEND', b'')
+
+
 class Model(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
@@ -107,6 +119,12 @@ class Model(http.server.BaseHTTPRequestHandler):
         marker = json.dumps(latest)
         if latest.get('role') == 'user' and 'ACP selected model witness' in marker:
             selected_models.put(request['model'])
+        if 'ACP screenshot fixture' in marker:
+            for message in request['input']:
+                for part in message.get('content', []):
+                    if isinstance(part, dict) and part.get('type') == 'input_image':
+                        url = part['image_url']
+                        self.server.image_seen.put(hashlib.sha256(base64.b64decode(url.split(',', 1)[1])).digest())
         if latest.get('role') == 'user' and 'ACP editor ping fixture' in marker:
             command = f'{shlex.quote(editor)} ping'
             item = dict(type='function_call', name='shell', call_id='fixture-editor-ping',
@@ -223,10 +241,11 @@ with (tempfile.TemporaryDirectory() as tmp,
     allow_stop_close = threading.Event()
     allow_slow_interrupt = threading.Event()
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    server.image_seen = queue.Queue()
     data = root / 'owner'
     config = root / 'config.toml'
-    config.write_text(f"default_connection='fixture'\ndefault_model='fixture'\n[connections.fixture]\nbase_url='http://127.0.0.1:{server.server_port}/v1'\n[limits]\ndraft_bytes=4096\n")
-    env = dict(PATH=os.defpath, HOME=tmp, NO_PROXY='127.0.0.1')
+    config.write_text(f"default_connection='fixture'\ndefault_model='fixture'\n[connections.fixture]\nbase_url='http://127.0.0.1:{server.server_port}/v1'\n[limits]\ndraft_bytes=4096\nattachment_file_bytes=3145728\n")
+    env = dict(PATH=os.defpath, HOME=tmp, XDG_DATA_HOME=str(root / 'local-data'), NO_PROXY='127.0.0.1')
     base = [core, '--data-dir', str(data)]
     owner = subprocess.Popen(base + ['serve', '--config', str(config)], env=env, stdout=subprocess.PIPE)
     acp = None
@@ -541,6 +560,7 @@ os.execv(core, [core, *argv])
         assert init['id'] == 1 and init['result']['protocolVersion'] == 1
         assert init['result']['agentCapabilities']['loadSession']
         assert init['result']['agentCapabilities']['promptCapabilities']['embeddedContext'] is True
+        assert init['result']['agentCapabilities']['promptCapabilities']['image'] is True
         tx('session/new', dict(cwd=tmp, mcpServers=[]), 9)
         created = rx()
         assert created['id'] == 9
@@ -1612,6 +1632,41 @@ for line in sys.stdin:
         notes = [row['content']['text'] for row in partial['content'] if row['type'] == 'content']
         assert deleted_paths and all(any(path in note for note in notes) for path in deleted_paths)
         assert any(note.strip() and not any(path in note for path in deleted_paths) for note in notes), 'missing size notice'
+        # Run in its own Thread so image resend does not change the other fixtures.
+        tx('session/new', dict(cwd=str(project), mcpServers=[]), 'image-session')
+        opened = rx()
+        assert opened['id'] == 'image-session', opened
+        image_thread = opened['result']['sessionId']
+        png = screenshot_png()
+        image = dict(type='image', mimeType='image/png', data=base64.b64encode(png).decode())
+        tx('session/prompt', dict(sessionId=image_thread, prompt=[
+            dict(type='text', text='ACP screenshot fixture'), image,
+        ]), 'image-prompt')
+        while (frame := rx()).get('id') != 'image-prompt':
+            pass
+        assert frame['result']['stopReason'] == 'end_turn', frame
+        digest = hashlib.sha256(png)
+        assert server.image_seen.get(timeout=10) == digest.digest()
+        refs = cli('attachment', 'list', '--thread', image_thread)['items']
+        assert len(refs) == 1 and refs[0]['kind'] == 'image', refs
+        path = pathlib.Path(refs[0]['path'])
+        assert path.name == f'{digest.hexdigest()}.png' and path.read_bytes() == png
+        assert path.stat().st_mode & 0o777 == 0o600
+
+        limit = 3 * 1024 * 1024
+        oversized = png + bytes(limit + 1 - len(png))
+        tx('session/prompt', dict(sessionId=image_thread, prompt=[
+            dict(type='text', text='Must not send oversized image'),
+            dict(image, data=base64.b64encode(oversized).decode()),
+        ]), 'oversized-image')
+        refused = output.get(timeout=35)
+        assert refused['id'] == 'oversized-image', refused
+        refusal = refused['error']['data']
+        assert refusal['code'] == 'input_limit', refusal
+        assert refusal['details']['actual_bytes'] == limit + 1, refusal
+        assert refusal['details']['limit_bytes'] == limit, refusal
+        assert [ref['attachment_id'] for ref in cli('attachment', 'list', '--thread', image_thread)['items']] == [refs[0]['attachment_id']]
+        print('ACP pasted images: 1 passed (screenshot to model, durable Thread attachment, typed Core size refusal)')
         acp.stdin.close()
         assert acp.wait(timeout=10) == 0
         targets = [json.loads(line) for line in interrupts.read_text().splitlines()]

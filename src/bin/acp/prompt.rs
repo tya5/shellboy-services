@@ -13,7 +13,27 @@ use tokio::{
 pub struct Prompt {
     full: String,
     references: Option<String>,
+    images: Vec<String>,
 }
+
+pub(super) enum Failure {
+    Bridge(String),
+    Attachment(Value),
+}
+
+impl From<String> for Failure {
+    fn from(error: String) -> Self {
+        Self::Bridge(error)
+    }
+}
+
+impl From<&str> for Failure {
+    fn from(error: &str) -> Self {
+        Self::Bridge(error.into())
+    }
+}
+
+pub(super) type Outcome<T> = std::result::Result<T, Failure>;
 
 fn reference_path(uri: &str) -> String {
     let path = url::Url::parse(uri).ok().and_then(|url| {
@@ -39,11 +59,13 @@ pub fn compose(params: &Value) -> Result<Prompt> {
     let mut full = String::new();
     let mut references = String::new();
     let mut embedded = false;
+    let mut images = Vec::new();
     for item in params["prompt"]
         .as_array()
         .ok_or("Expected prompt blocks")?
     {
         match item["type"].as_str() {
+            Some("image") => images.push(super::images::persist(item)?),
             Some("text") => {
                 let text = item["text"].as_str().ok_or("Invalid text block")?;
                 full.push_str(text);
@@ -74,25 +96,63 @@ pub fn compose(params: &Value) -> Result<Prompt> {
         }
     }
     if full.trim().is_empty() {
-        return Err("Prompt is empty".into());
+        if images.is_empty() {
+            return Err("Prompt is empty".into());
+        }
+        full = "See attached image(s).".into();
     }
     Ok(Prompt {
         full,
         references: embedded.then_some(references),
+        images,
     })
 }
 
 impl Prompt {
-    async fn for_owner(self, args: &Args) -> Result<String> {
-        let Some(mut references) = self.references else {
-            return Ok(self.full);
+    async fn for_owner(self, args: &Args, thread: &str) -> Outcome<String> {
+        let Self {
+            full,
+            references,
+            images,
+        } = self;
+        let text = Self::text_for_owner(args, full, references).await?;
+        for path in images {
+            let child = args.dispatch(&[
+                "attachment",
+                "add",
+                "--thread",
+                thread,
+                "--path",
+                &path,
+                "--kind",
+                "image",
+            ])?;
+            let mut receipt = Args::receipt(child, None).await?;
+            if receipt["ok"] != true {
+                let error = receipt["error"].take();
+                if !error["message"].is_string() {
+                    return Err("Invalid Shellboy attachment refusal".into());
+                }
+                return Err(Failure::Attachment(error));
+            }
+        }
+        Ok(text)
+    }
+
+    async fn text_for_owner(
+        args: &Args,
+        full: String,
+        references: Option<String>,
+    ) -> Result<String> {
+        let Some(mut references) = references else {
+            return Ok(full);
         };
         let config = args.cli(&["config", "get"], None).await?;
         let limit = config["loaded"]["values"]["limits"]["draft_bytes"]
             .as_u64()
             .ok_or("Missing Shellboy message byte limit")?;
-        if self.full.len() as u64 <= limit {
-            return Ok(self.full);
+        if full.len() as u64 <= limit {
+            return Ok(full);
         }
         references.push_str("\n\nEmbedded context was replaced with references because it exceeded Shellboy's message limit.");
         if references.len() as u64 > limit {
@@ -580,7 +640,7 @@ enum Call {
 }
 
 enum Fact {
-    Prepared(Result<String>),
+    Prepared(Outcome<String>),
     Watch(Value),
     QuestionHint(Result<Value>, u64),
     Sent(Value),
@@ -763,11 +823,11 @@ impl State {
         thread: &str,
         prompt: u64,
         can_form: bool,
-    ) -> Result<Vec<Cmd>> {
+    ) -> Outcome<Vec<Cmd>> {
         let mut cmds = Vec::new();
         match input {
             Input::Start(prompt) => {
-                if prompt.references.is_some() {
+                if prompt.references.is_some() || !prompt.images.is_empty() {
                     cmds.push(Cmd::Core(Call::Prepare(prompt)));
                 } else {
                     self.phase = Phase::Baseline(prompt.full);
@@ -1312,7 +1372,7 @@ impl Actor {
         label: &str,
         prompt: Prompt,
         cwd: &std::path::Path,
-    ) -> Result<Value> {
+    ) -> Outcome<Value> {
         let mut snapshot = tokio::select! {
             biased;
             cancel = &mut self.cancel => {
@@ -1390,7 +1450,7 @@ impl Actor {
                             followup = Some(Input::Retired(None));
                         }
                     }
-                    Cmd::Done(value) => return value,
+                    Cmd::Done(value) => return Ok(value?),
                 }
             }
             if let Some(followup) = followup {
@@ -1431,7 +1491,7 @@ async fn receive_form(form: &mut Option<questions::Form>) -> Option<Value> {
 impl Call {
     async fn run(self, args: Args, thread: String, progress: watch::Receiver<u64>) -> Result<Fact> {
         Ok(match self {
-            Self::Prepare(prompt) => Fact::Prepared(prompt.for_owner(&args).await),
+            Self::Prepare(prompt) => Fact::Prepared(prompt.for_owner(&args, &thread).await),
             Self::AdmissionWatch(cursor) => {
                 Fact::Watch(events(&args, &thread, cursor.as_deref()).await?)
             }

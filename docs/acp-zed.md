@@ -57,20 +57,48 @@ new conversation. For unsaved text, use the editor buffer commands below.
 If the owner is unavailable, start it
 explicitly rather than switching data directories. The bridge does not start
 or stop the owner. It does not add a command approval layer or expose editor
-terminals to the owner. It does not forward MCP servers or accept attachments.
+terminals to the owner. It does not forward MCP servers.
 
 Text selections and `@file` context are part of the saved Thread message. A
 text resource includes its content and path (with its line range, when present);
 a file reference includes only the path for the Thread to read. If embedded
 content exceeds the owner's message limit, the bridge replaces embedded blocks
-with references and notes the substitution. Images, audio, and blob resources
-are not supported.
+with references and notes the substitution. Audio and blob resources are not
+supported.
+
+Paste images directly into a Zed prompt. The bridge saves the bytes unchanged,
+using their SHA-256 and MIME-derived extension, then adds each file to the Thread
+as a Core image attachment before sending the text. Core records those paths in
+Thread history; ACP history replay remains text-only. The ACP request frame can
+hold base64 for Core's default 20 MiB file limit plus a 1 MiB JSON envelope.
+Core refuses images that exceed its configured attachment limit. The bridge
+reports the refusal and does not send the prompt text. Image additions already
+accepted by Core are separate Thread records and are not rolled back.
+
+The files live under `shellboy-acp/images` in local application data:
+`~/Library/Application Support` (macOS), `%LOCALAPPDATA%` (Windows), or
+`$XDG_DATA_HOME` (default `~/.local/share`, Linux). New Unix files have mode
+`0600`. The bridge never deletes these files automatically. You can remove them
+manually, but any Thread that references a removed file can no longer send it.
 
 選択したテキストや `@file` のコンテキストは Thread のメッセージに保存されます。
 テキストリソースには内容とパス（指定されていれば行範囲も）が含まれます。
 ファイル参照にはパスだけが含まれ、Thread が必要に応じて読み取ります。
 オーナーのメッセージ上限を超える場合は、埋め込み内容を参照に置き換え、
-その旨を記載します。画像、音声、バイナリリソースには対応していません。
+その旨を記載します。音声とバイナリリソースには対応していません。
+
+Zed のプロンプトに画像を貼り付けられます。画像は変換せず、SHA-256 と MIME
+タイプから得た拡張子で保存し、本文を送る前に Core の画像添付として Thread に
+追加します。Core の履歴にはパスが残り、ACP の履歴再生はテキストのみです。
+ACP のフレーム上限は Core の既定値 20 MiB の Base64 表現に JSON 用の 1 MiB を
+加えた値です。画像が Core の設定上限を超えた場合は、そのエラーを表示して本文を
+送信しません。Core がすでに受け付けた画像の記録は取り消しません。
+
+保存先はローカルアプリデータの `shellboy-acp/images` です。macOS では
+`~/Library/Application Support`、Windows では `%LOCALAPPDATA%`、Linux では
+`$XDG_DATA_HOME`（既定値 `~/.local/share`）の下に置きます。Unix の新規ファイルは
+`0600` で作成します。自動削除は行いません。手動で削除できますが、そのファイルを
+参照する Thread は画像を送信できなくなります。
 
 ACP session listing returns unarchived Threads whose saved working directory
 matches the project, including Threads created outside Zed. Reopening with
