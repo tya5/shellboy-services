@@ -72,10 +72,10 @@ This recipe creates no service, file, or credential. End the editor/ACP session 
 ## Use an editor-provided MCP server
 
 On macOS or Linux, put `shellboy-mcp` on the Thread shell's `PATH`.
-In a Thread opened by a new ACP session, use `shellboy-mcp list` to see the editor's stdio offers. Inspect tools with
-`shellboy-mcp list-tools SERVER`; call one with
+In a Thread opened by a new ACP session, use `shellboy-mcp list` to see the editor's stdio and Streamable HTTP offers. Inspect tools with
+`shellboy-mcp tools SERVER`; call one with
 `shellboy-mcp call SERVER TOOL '{}'`. Use the normal shell tool, not a new
-model tool. HTTP and SSE offers are not supported. An optional `--config FILE`
+model tool. Legacy HTTP+SSE offers are not supported. HTTP authentication uses configured headers only. An optional `--config FILE`
 adds your existing user config without editing it. Do not copy environment
 values into prompts, commands, or logs. After Close the session offers are
 no longer available. See [ACP setup](../../docs/acp-zed.md#editor-provided-mcp-servers).

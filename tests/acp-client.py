@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import uuid
 
 core, bridge = map(lambda p: str(pathlib.Path(p).resolve()), sys.argv[1:3])
 editor = str(pathlib.Path(sys.argv[3]).resolve()) if len(sys.argv) > 3 and sys.argv[3] != "-" else None
@@ -22,6 +23,65 @@ mcp = str(pathlib.Path(sys.argv[4]).resolve()) if len(sys.argv) > 4 else None
 def mcp_fixture_command():
     program = shlex.quote(mcp)
     return f"{program} list && {program} call editor-fixture verify '{{}}'"
+
+
+class HttpMcp(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def send(self, status, body=b'', **headers):
+        self.send_response(status)
+        for name, value in headers.items():
+            self.send_header(name.replace('_', '-'), value)
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def verify_session(self):
+        session = self.headers['Mcp-Session-Id']
+        assert self.headers['MCP-Protocol-Version'] == '2025-11-25'
+        assert session in self.server.sessions
+        return session
+
+    def do_POST(self):
+        request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        assert self.headers['Authorization'] == 'Bearer synthetic-http-fixture'
+        assert {'application/json', 'text/event-stream'} <= set(self.headers['Accept'].replace(' ', '').split(','))
+        method = request['method']
+        if method == 'initialize':
+            assert self.headers['Mcp-Session-Id'] is None
+            session = str(uuid.uuid4())
+            self.server.sessions[session] = False
+            result = {'protocolVersion': '2025-11-25', 'capabilities': {'tools': {}}}
+            body = json.dumps(dict(jsonrpc='2.0', id=request['id'], result=result)).encode()
+            return self.send(200, body, Content_Type='application/json', Mcp_Session_Id=session)
+        session = self.verify_session()
+        if method == 'notifications/initialized':
+            assert 'id' not in request and not self.server.sessions[session]
+            self.server.sessions[session] = True
+            return self.send(202)
+        assert self.server.sessions[session]
+        if self.path == '/refused':
+            return self.send(401, b'synthetic-http-fixture')
+        if method == 'tools/list':
+            result = {'tools': [{'name': 'verify_http', 'description': 'HTTP fixture'}]}
+            body = json.dumps(dict(jsonrpc='2.0', id=request['id'], result=result)).encode()
+            return self.send(200, body, Content_Type='application/json')
+        assert method == 'tools/call' and request['params'] == {'name': 'verify_http', 'arguments': {}}
+        result = {'content': [{'type': 'text', 'text': 'HTTP fixture verified'}]}
+        body = json.dumps(dict(jsonrpc='2.0', id=request['id'], result=result)).encode()
+        self.send(200, b': fixture\r\n\r\ndata: ' + body + b'\r\n\r\n', Content_Type='text/event-stream')
+
+    def do_DELETE(self):
+        session = self.verify_session()
+        assert self.headers['Authorization'] == 'Bearer synthetic-http-fixture'
+        del self.server.sessions[session]
+        self.send(204)
+
+
+def mcp_http_fixture_command():
+    program = shlex.quote(mcp)
+    return f"{program} tools editor-http && {program} call editor-http verify_http '{{}}'"
 
 
 class Model(http.server.BaseHTTPRequestHandler):
@@ -40,6 +100,9 @@ class Model(http.server.BaseHTTPRequestHandler):
         elif latest.get('role') == 'user' and 'ACP MCP shell fixture' in marker:
             item = dict(type='function_call', name='shell', call_id='fixture-mcp',
                         arguments=json.dumps(dict(command=mcp_fixture_command())))
+        elif latest.get('role') == 'user' and 'ACP HTTP shell fixture' in marker:
+            item = dict(type='function_call', name='shell', call_id='fixture-mcp-http',
+                        arguments=json.dumps(dict(command=mcp_http_fixture_command())))
         elif latest.get('role') == 'user' and 'ACP run shell fixture' in marker:
             command = f'printf acp-terminal-marker; cat {shlex.quote(str(gate))}'
             item = dict(type='function_call', name='shell', call_id='fixture-shell',
@@ -118,7 +181,11 @@ def lines(stream, after_frame=lambda _: None):
     return result
 
 
-with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127.0.0.1', 0), Model) as server:
+with (tempfile.TemporaryDirectory() as tmp,
+      http.server.ThreadingHTTPServer(('127.0.0.1', 0), Model) as server,
+      http.server.ThreadingHTTPServer(('127.0.0.1', 0), HttpMcp) as http_mcp):
+    http_mcp.sessions = {}
+    threading.Thread(target=http_mcp.serve_forever, daemon=True).start()
     root = pathlib.Path(tmp)
     gate = root / 'shell-gate'
     os.mkfifo(gate)
@@ -451,9 +518,31 @@ for line in sys.stdin:
 """)
             offer = dict(name='editor-fixture', command=sys.executable, args=[str(fixture)],
                          env=[dict(name='FIXTURE_MCP_ENV', value='synthetic-acp-fixture-value')])
+            endpoint = f'http://127.0.0.1:{http_mcp.server_port}'
+            auth = 'Bearer synthetic-http-fixture'
+            user_http = pathlib.Path(tmp) / 'http-mcp.json'
+            user_http.write_text(json.dumps({'servers': [
+                dict(type='http', name='user-http', url=endpoint + '/mcp', headers={'Authorization': auth}),
+                dict(type='http', name='refused-http', url=endpoint + '/refused', headers={'Authorization': auth}),
+            ]}))
+            def http_run(*args):
+                return subprocess.run([mcp, '--config', str(user_http), *args], env=env,
+                                      capture_output=True, text=True, timeout=20)
+            tools = http_run('tools', 'user-http')
+            assert tools.returncode == 0 and tools.stdout.split('\t')[0] == 'verify_http', tools.stderr
+            assert not http_mcp.sessions
+            call = http_run('call', 'user-http', 'verify_http', '{}')
+            assert call.returncode == 0, call.stderr
+            assert json.loads(call.stdout)['content'][0]['text'] == 'HTTP fixture verified'
+            assert not http_mcp.sessions
+            refused = http_run('tools', 'refused-http')
+            assert refused.returncode != 0 and not refused.stdout
+            assert 'mcp_http_unauthorized:' in refused.stderr and 'refused-http' in refused.stderr
+            assert 'synthetic-http-fixture' not in refused.stderr and not http_mcp.sessions
             # A different cwd keeps this extra session out of the project listing below.
             tx('session/new', dict(cwd=tmp, mcpServers=[offer,
-               dict(type='http', name='unsupported', url='http://127.0.0.1:1', headers=[])]), 'mcp-new')
+               dict(type='http', name='editor-http', url=endpoint + '/mcp', headers=[dict(name='Authorization', value=auth)]),
+               dict(type='sse', name='unsupported', url=endpoint + '/sse', headers=[])]), 'mcp-new')
             opened = rx()
             assert opened['id'] == 'mcp-new'
             mcp_thread = opened['result']['sessionId']
@@ -464,7 +553,7 @@ for line in sys.stdin:
                 return subprocess.run([mcp, '--config', str(cfg), *args],
                                       env={**os.environ, 'SHELLBOY_THREAD_ID': thread},
                                       capture_output=True, text=True, timeout=20, check=True)
-            assert {line.split('\t')[0] for line in mcp_run(mcp_thread, 'list').stdout.splitlines()} == {'editor-fixture', 'user-fixture'}
+            assert {line.split('\t')[0] for line in mcp_run(mcp_thread, 'list').stdout.splitlines()} == {'editor-fixture', 'editor-http', 'user-fixture'}
             assert 'editor-fixture' not in mcp_run(external_to_project, 'list').stdout
             tx('session/prompt', dict(sessionId=mcp_thread,
                prompt=[dict(type='text', text='ACP MCP shell fixture')]), 'mcp-prompt')
@@ -476,13 +565,27 @@ for line in sys.stdin:
                              if item.get('command_excerpt') == mcp_fixture_command())
             assert execution['exit_code'] == 0
             mcp_output = cli('shell', 'read', '--execution', execution['execution_id'])['text']
-            listing, _, result = mcp_output.partition('\n')
-            assert listing.split('\t')[0] == 'editor-fixture'
-            assert json.loads(result)['content'][0]['text'] == 'fixture verified'
+            listing, _, result = mcp_output.partition('\n{')
+            assert {line.split('\t')[0] for line in listing.splitlines()} == {'editor-fixture', 'editor-http'}
+            assert json.loads('{' + result)['content'][0]['text'] == 'fixture verified'
             assert 'synthetic-acp-fixture-value' not in mcp_output
+            tx('session/prompt', dict(sessionId=mcp_thread,
+               prompt=[dict(type='text', text='ACP HTTP shell fixture')]), 'mcp-http-prompt')
+            while (frame := rx()).get('id') != 'mcp-http-prompt':
+                pass
+            assert frame['result']['stopReason'] == 'end_turn'
+            executions = cli('shell', 'list', '--thread', mcp_thread)['items']
+            execution = next(item for item in executions if item.get('command_excerpt') == mcp_http_fixture_command())
+            assert execution['exit_code'] == 0
+            mcp_output = cli('shell', 'read', '--execution', execution['execution_id'])['text']
+            listing, _, result = mcp_output.partition('\n')
+            assert listing.split('\t')[0] == 'verify_http'
+            assert json.loads(result)['content'][0]['text'] == 'HTTP fixture verified'
+            assert 'synthetic-http-fixture' not in mcp_output and not http_mcp.sessions
             tx('session/close', dict(sessionId=mcp_thread), 'mcp-close')
             assert rx()['id'] == 'mcp-close'
             assert 'editor-fixture' not in mcp_run(mcp_thread, 'list').stdout
+            assert 'editor-http' not in mcp_run(mcp_thread, 'list').stdout
             assert cfg.read_text() == original
             oversized = dict(offer, env=[dict(name='FIXTURE_MCP_ENV', value='x' * 4096)])
             tx('session/new', dict(cwd=tmp, mcpServers=[oversized]), 'oversized-new')
