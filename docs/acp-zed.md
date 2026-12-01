@@ -367,17 +367,19 @@ the list. Load or resume does not restore offers from an earlier session.
 Use `--config FILE` to include an existing user config; the file is not
 changed. A name in both sources is refused rather than silently redirected.
 `SHELLBOY_THREAD_ID` selects the session, not an authentication identity.
-The bridge keeps a `0600` file in the same effective-UID `0700` directory as
-the editor channel and unlinks it on normal Close or detach. An unlocked file
-after an abrupt termination is not used. Close does not revoke an already
-started MCP call. Only use servers you trust: the offered process receives its
-configured environment. The bridge does not log offers, and the CLI does not
-log offered argv or forward the editor-provided server's stderr.
+The bridge holds offers in session memory only and serves them through the
+existing per-Thread editor channel. The reply must fit the existing
+4,096-byte control frame, including newline. When there is no editor channel,
+only the user config is used. Close removes access to the offers; it does not
+revoke an already started MCP call. Only use servers you trust: the offered
+process receives its configured environment. The bridge does not log offers,
+and the CLI does not log offered argv or forward server stderr.
 
 #### 日本語
 
 macOS と Linux では、新しい ACP セッションでエディターが指定した stdio MCP
 サーバーを、そのスレッドの `shellboy-mcp list` と `call` で利用できます。HTTP と
-SSE は未対応です。セッションを閉じると設定ファイルを削除し、再開時に復元しません。
+SSE は未対応です。設定はセッションのメモリにのみ保持し、既存のエディターチャネルで渡します。
+セッションを閉じると利用できなくなり、再開時に復元しません。
 `--config FILE` で指定したユーザー設定は変更しません。同名のサーバーが両方にある
 場合はエラーになります。すでに開始した呼び出しは Close では停止しません。

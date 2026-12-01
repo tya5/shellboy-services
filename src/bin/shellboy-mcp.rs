@@ -94,10 +94,16 @@ impl Config {
     }
 
     #[cfg(unix)]
-    fn add_session(&mut self, thread: &str) -> io::Result<()> {
-        use shellboy_cgi::session_mcp;
-        let offers = session_mcp::load(thread)
-            .map_err(|_| io::Error::other("Cannot read private ACP MCP config"))?;
+    async fn add_session(&mut self) -> io::Result<()> {
+        use shellboy_cgi::{editor_channel, session_mcp};
+        let mut reply =
+            match editor_channel::request(json!({"method": "mcp_servers", "params": {}})).await {
+                Err("no_editor") => return Ok(()),
+                Ok(reply) if reply["ok"] == true => reply,
+                _ => return Err(io::Error::other("Cannot read ACP MCP offers")),
+            };
+        let offers: Vec<session_mcp::Offer> = serde_json::from_value(reply["servers"].take())
+            .map_err(|_| io::Error::other("Invalid ACP MCP offers"))?;
         for offer in offers {
             if self.servers.iter().any(|server| server.name == offer.name) {
                 return Err(io::Error::other(
@@ -204,7 +210,7 @@ impl Session {
         }
     }
 
-    fn initialize(&mut self) -> io::Result<()> {
+    fn initialize(&mut self, report_version: bool) -> io::Result<()> {
         let client_version = MCP_PROTOCOL_VERSIONS[0];
         let initialize = json!({
             "jsonrpc": "2.0",
@@ -230,7 +236,9 @@ impl Session {
                 "MCP server selected unsupported protocol version: {server_version}"
             )));
         }
-        eprintln!("Negotiated MCP protocol: {server_version}");
+        if report_version {
+            eprintln!("Negotiated MCP protocol: {server_version}");
+        }
         self.send(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
     }
 
@@ -246,8 +254,9 @@ impl Session {
     }
 }
 
-fn main() -> std::process::ExitCode {
-    match run(Cli::parse()) {
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> std::process::ExitCode {
+    match run(Cli::parse()).await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("shellboy-mcp: {error}");
@@ -256,7 +265,7 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-fn run(cli: Cli) -> io::Result<()> {
+async fn run(cli: Cli) -> io::Result<()> {
     let config = match cli.config {
         Some(path) => Config::load(&path)?,
         None => Config {
@@ -266,8 +275,8 @@ fn run(cli: Cli) -> io::Result<()> {
     #[cfg(unix)]
     let config = {
         let mut config = config;
-        if let Ok(thread) = std::env::var("SHELLBOY_THREAD_ID") {
-            config.add_session(&thread)?;
+        if std::env::var_os("SHELLBOY_THREAD_ID").is_some() {
+            config.add_session().await?;
         }
         config
     };
@@ -353,7 +362,9 @@ fn invoke<T>(
     action: impl FnOnce(&mut Session) -> io::Result<T>,
 ) -> io::Result<T> {
     let mut session = Session::start(server)?;
-    let result = session.initialize().and_then(|()| action(&mut session));
+    let result = session
+        .initialize(server.editor_env.is_none())
+        .and_then(|()| action(&mut session));
     let result = if server.editor_env.is_some() {
         result.map_err(|_| io::Error::other("ACP MCP request failed"))
     } else {

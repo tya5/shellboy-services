@@ -198,6 +198,7 @@ pub(super) struct Session {
     pub calls: Calls,
     pub caps: Capabilities,
     pub identified_plan: bool,
+    pub mcp: Value,
 }
 
 impl Session {
@@ -208,6 +209,7 @@ impl Session {
     async fn dispatch_inner(&self, mut request: Value) -> Result<Value, &'static str> {
         let operation = match request["method"].as_str() {
             Some("ping") if request["params"] == json!({}) => return Ok(json!({"ok":true})),
+            Some("mcp_servers") if request["params"] == json!({}) => return Ok(self.mcp.clone()),
             Some("plan") => {
                 let entries = serde_json::from_value(request["params"]["entries"].take())
                     .map_err(|_| "invalid_request")?;
