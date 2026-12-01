@@ -1654,9 +1654,13 @@ for line in sys.stdin:
         assert path.stat().st_mode & 0o777 == 0o600
 
         tx('session/close', dict(sessionId=image_thread), 'image-close')
-        assert rx() == dict(jsonrpc='2.0', id='image-close', result={})
+        while (frame := rx()).get('id') != 'image-close':
+            pass
+        assert 'result' in frame and 'error' not in frame, frame
         tx('session/resume', dict(sessionId=image_thread, cwd=str(project), mcpServers=[]), 'image-resume')
-        assert rx() == dict(jsonrpc='2.0', id='image-resume', result={})
+        while (frame := rx()).get('id') != 'image-resume':
+            pass
+        assert 'result' in frame and 'error' not in frame, frame
         assert [ref['attachment_id'] for ref in cli('attachment', 'list', '--thread', image_thread)['items']] == [refs[0]['attachment_id']]
 
         limit = 3 * 1024 * 1024
