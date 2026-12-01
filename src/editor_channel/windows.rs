@@ -1,4 +1,4 @@
-use super::framing::{exchange, reply_limit, request_limit, serve_request, validate_request};
+use super::framing::{Connections, exchange, reply_limit, request_limit, validate_request};
 use super::{encode_frame, valid_thread};
 use serde_json::Value;
 use std::{
@@ -12,11 +12,7 @@ use std::{
     },
     ptr::null_mut,
 };
-use tokio::{
-    net::windows::named_pipe::{NamedPipeClient, NamedPipeServer, ServerOptions},
-    sync::oneshot,
-    task::{JoinHandle, JoinSet},
-};
+use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer, ServerOptions};
 use windows_sys::Win32::{
     Foundation::{GENERIC_READ, GENERIC_WRITE, LocalFree},
     Security::{
@@ -162,7 +158,7 @@ fn listen(name: &str, sid: &str, first: bool) -> io::Result<NamedPipeServer> {
         ServerOptions::new()
             .first_pipe_instance(first)
             .reject_remote_clients(true)
-            .max_instances(super::framing::CONNECTION_LIMIT + 2)
+            .max_instances(super::CONNECTION_LIMIT + 2)
             .create_with_security_attributes_raw(
                 name,
                 (&mut attributes as *mut SECURITY_ATTRIBUTES).cast(),
@@ -193,15 +189,11 @@ pub(super) async fn request(value: Value) -> Result<Value, &'static str> {
     exchange(pipe, &frame, reply_limit(&value)).await
 }
 
-pub struct SessionSocket {
-    accept: JoinHandle<()>,
-    close: Option<oneshot::Sender<()>>,
-}
+pub struct SessionSocket(Connections);
 
 impl SessionSocket {
     pub async fn close(mut self) {
-        self.close.take();
-        let _ = (&mut self.accept).await;
+        self.0.close().await;
     }
 
     pub fn bind<F, R, T>(thread: &str, dispatch: F) -> io::Result<Self>
@@ -212,44 +204,23 @@ impl SessionSocket {
     {
         let sid = User::current()?.sid_string()?;
         let name = name(&sid, thread)?;
-        let mut listener = listen(&name, &sid, true)?;
-        let dispatch = std::sync::Arc::new(dispatch);
-        let (close, mut closed) = oneshot::channel::<()>();
-        let accept = tokio::spawn(async move {
-            let mut connections = JoinSet::new();
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = &mut closed => break,
-                    _ = connections.join_next(), if !connections.is_empty() => {},
-                    connected = listener.connect() => {
-                        if connected.is_err() { break }
-                        let Ok(next) = listen(&name, &sid, false) else { break };
-                        let pipe = std::mem::replace(&mut listener, next);
-                        if connections.len() < super::framing::CONNECTION_LIMIT {
-                            let dispatch = dispatch.clone();
-                            connections.spawn(async move { let _ = serve_request(pipe, &*dispatch).await; });
-                        }
-                    }
-                }
-            }
-            connections.shutdown().await;
-        });
-        Ok(Self {
-            accept,
-            close: Some(close),
-        })
-    }
-}
-
-impl Drop for SessionSocket {
-    fn drop(&mut self) {
-        self.accept.abort();
+        let listener = listen(&name, &sid, true)?;
+        let listener = (listener, name, sid);
+        Ok(Self(Connections::start(
+            listener,
+            |(pipe, name, sid)| async move {
+                pipe.connect().await?;
+                let next = listen(&name, &sid, false)?;
+                Ok(((next, name, sid), Some(pipe)))
+            },
+            dispatch,
+        )))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::framing::serve_request;
     use super::*;
     use serde_json::json;
     use windows_sys::Win32::Security::{ACCESS_ALLOWED_ACE, DACL_SECURITY_INFORMATION, GetAce};

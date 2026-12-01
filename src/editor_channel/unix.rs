@@ -1,4 +1,4 @@
-use super::framing::{exchange, reply_limit, request_limit, serve_request, validate_request};
+use super::framing::{Connections, exchange, reply_limit, request_limit, validate_request};
 use super::{encode_frame, valid_thread};
 use serde_json::Value;
 use std::{
@@ -11,11 +11,7 @@ use std::{
     },
     path::{Path, PathBuf},
 };
-use tokio::{
-    net::{UnixListener, UnixStream},
-    sync::oneshot,
-    task::{JoinHandle, JoinSet},
-};
+use tokio::net::{UnixListener, UnixStream};
 
 fn effective_uid() -> u32 {
     // SAFETY: geteuid takes no arguments and cannot fail.
@@ -75,15 +71,13 @@ pub(super) async fn request(value: Value) -> Result<Value, &'static str> {
 
 pub struct SessionSocket {
     path: PathBuf,
-    accept: JoinHandle<()>,
-    close: Option<oneshot::Sender<()>>,
+    accept: Connections,
     _claim: File,
 }
 
 impl SessionSocket {
     pub async fn close(mut self) {
-        self.close.take();
-        let _ = (&mut self.accept).await;
+        self.accept.close().await;
     }
 
     pub fn bind<F, R, T>(thread: &str, dispatch: F) -> io::Result<Self>
@@ -129,30 +123,18 @@ impl SessionSocket {
             Err(err) => return Err(err),
         }
         let listener = UnixListener::bind(&path)?;
-        let dispatch = std::sync::Arc::new(dispatch);
-        let (close, mut closed) = oneshot::channel::<()>();
-        let accept = tokio::spawn(async move {
-            let mut connections = JoinSet::new();
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = &mut closed => break,
-                    _ = connections.join_next(), if !connections.is_empty() => {},
-                    connected = listener.accept() => {
-                        let Ok((stream, _)) = connected else { break };
-                        if connections.len() < super::framing::CONNECTION_LIMIT && same_uid(&stream) {
-                            let dispatch = dispatch.clone();
-                            connections.spawn(async move { let _ = serve_request(stream, &*dispatch).await; });
-                        }
-                    }
-                }
-            }
-            connections.shutdown().await;
-        });
+        let accept = Connections::start(
+            listener,
+            |listener| async move {
+                let (stream, _) = listener.accept().await?;
+                let stream = same_uid(&stream).then_some(stream);
+                Ok((listener, stream))
+            },
+            dispatch,
+        );
         Ok(Self {
             path,
             accept,
-            close: Some(close),
             _claim: claim,
         })
     }
@@ -162,12 +144,12 @@ impl Drop for SessionSocket {
     fn drop(&mut self) {
         // Unlink before releasing the claim. Never unlink the reusable lock file.
         let _ = fs::remove_file(&self.path);
-        self.accept.abort();
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::framing::serve_request;
     use super::super::framing::{FRAME_WATCHDOG, read_frame};
     use super::super::{FRAME, failure};
     use super::*;
@@ -249,7 +231,7 @@ mod tests {
         .unwrap();
         timeout(FRAME_WATCHDOG, async {
             let mut clients = Vec::new();
-            for _ in 0..super::super::framing::CONNECTION_LIMIT {
+            for _ in 0..super::super::CONNECTION_LIMIT {
                 let mut stream = UnixStream::connect(&path).await.unwrap();
                 stream.write_all(b"{\"method\":\"ping\"}\n").await.unwrap();
                 dispatched.recv().await.unwrap();
