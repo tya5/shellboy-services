@@ -355,3 +355,29 @@ sharing it; it may contain prompt text, shell output, and local paths.
 必要な箇所を伏せてください。
 
 [gui]: https://github.com/tya5/shellboy-services/issues/19
+
+### Editor-provided MCP servers
+
+On macOS and Linux, a new ACP session can offer stdio MCP servers for its
+Thread. From that Thread, run `shellboy-mcp list`, `shellboy-mcp list-tools
+SERVER`, and `shellboy-mcp call SERVER TOOL '{}'`. The model still uses its
+usual shell tool. HTTP and SSE offers are not supported and do not appear in
+the list. Load or resume does not restore offers from an earlier session.
+
+Use `--config FILE` to include an existing user config; the file is not
+changed. A name in both sources is refused rather than silently redirected.
+`SHELLBOY_THREAD_ID` selects the session, not an authentication identity.
+The bridge keeps a `0600` file in the same effective-UID `0700` directory as
+the editor channel and unlinks it on normal Close or detach. An unlocked file
+after an abrupt termination is not used. Close does not revoke an already
+started MCP call. Only use servers you trust: the offered process receives its
+configured environment. The bridge does not log offers, and the CLI does not
+log offered argv or forward the editor-provided server's stderr.
+
+#### 日本語
+
+macOS と Linux では、新しい ACP セッションでエディターが指定した stdio MCP
+サーバーを、そのスレッドの `shellboy-mcp list` と `call` で利用できます。HTTP と
+SSE は未対応です。セッションを閉じると設定ファイルを削除し、再開時に復元しません。
+`--config FILE` で指定したユーザー設定は変更しません。同名のサーバーが両方にある
+場合はエラーになります。すでに開始した呼び出しは Close では停止しません。
