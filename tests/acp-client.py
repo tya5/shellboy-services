@@ -313,7 +313,6 @@ with (tempfile.TemporaryDirectory() as tmp,
             (gate_dir / name).touch()
             return result, writer
 
-        terminal_thread = root / 'terminal-thread'
         terminal_seen = root / 'terminal-seen'
         display_seen = root / 'display-seen'
         display_release = root / 'display-release'
@@ -452,6 +451,16 @@ if argv[2:4] == ['message', 'send']:
     if text == b'ACP queued fixture':
         for case in ['withdrawal', 'admission-wins']:
             hold(case, json.loads(result.stdout))
+    if text == b'ACP Git changes fixture':
+        # Admit the prompt normally, but let the display observer start only
+        # after settlement. A concurrent question read must not arm a display
+        # gate while the display observer is still servicing a live cut.
+        accepted = json.loads(result.stdout)['result']
+        condition = json.dumps([dict(type='turn_completed', turn_id=accepted['turn_id'])])
+        waited = subprocess.run([core, *argv[:2], 'wait', '--conditions-json', condition],
+                                stdout=subprocess.PIPE, timeout=10, check=True)
+        assert json.loads(waited.stdout)['result']['status'] == 'satisfied'
+        pathlib.Path({str(terminal_seen)!r}).touch()
     if text == b'ACP stop then close fixture':
         with open({str(admitted)!r}, 'wb') as ready:
             ready.write(result.stdout)
@@ -481,16 +490,7 @@ if argv[2:5] == ['turn', 'interrupt', '--turn']:
             gate.read(1)
     with open({str(interrupts)!r}, 'a') as log:
         log.write(json.dumps(argv[5]) + '\\n')
-target = pathlib.Path({str(terminal_thread)!r})
 terminal = pathlib.Path({str(terminal_seen)!r})
-if argv[2:4] == ['turn', 'get'] and target.exists():
-    result = subprocess.run([core, *argv], stdout=subprocess.PIPE)
-    state = json.loads(result.stdout).get('result', {{}})
-    if state.get('thread_id') == target.read_text() and state.get('state') == 'completed':
-        target.unlink()
-        terminal.touch()
-    sys.stdout.buffer.write(result.stdout)
-    sys.exit(result.returncode)
 if argv[2:4] == ['history', 'window'] and terminal.exists():
     terminal.unlink()
     with open({str(display_seen)!r}, 'w') as ready:
@@ -1563,7 +1563,6 @@ for line in sys.stdin:
         opened = rx()
         assert opened['id'] == 33, opened
         session = opened['result']['sessionId']
-        terminal_thread.write_text(session)
         arm_git.touch()
         prompt(34, 'ACP Git changes fixture')
         assert display_frames.get(timeout=10) == 'held'
