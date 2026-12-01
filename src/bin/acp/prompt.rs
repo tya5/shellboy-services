@@ -1295,8 +1295,8 @@ impl Actor {
         label: &str,
         progress: &watch::Receiver<u64>,
     ) -> Result<Option<Fact>> {
-        // Hand off mutations here, in the same mailbox turn that admitted them.
-        // Reads can be started by their effect; they cannot mutate Core.
+        // Hand off prompt admission and settlement in the mailbox turn that
+        // authorized them. Preparation owns the earlier attachment additions.
         let args = self.args.clone();
         let thread = self.thread.clone();
         match call {
