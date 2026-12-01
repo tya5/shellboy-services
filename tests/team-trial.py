@@ -476,7 +476,7 @@ def main():
         label, facts = body.split('\n', 1)
         assert label == 'Owner health from bob'
         facts = json.loads(facts)
-        assert facts['kind'] == 'health' and facts['version'] == 'shellboy 0.19.0'
+        assert facts['kind'] == 'health' and facts['version'] == 'shellboy 0.20.0'
         assert facts['storage']['db_bytes'] > 0 and facts['service_failures'] == []
         print('Bob health facts arrived in the admin Thread over SSH', flush=True)
 
