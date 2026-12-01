@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 pub enum Selection {
-    Changed(Value),
+    Changed { saved: Value, options: Value },
     Invalid,
     Core(Value),
     Bridge(String),
@@ -13,7 +13,7 @@ pub enum Selection {
 impl Selection {
     pub fn reply(self, id: Value) -> Value {
         match self {
-            Self::Changed(_) => response(id, Ok(json!({"configOptions":[]}))),
+            Self::Changed { options, .. } => response(id, Ok(json!({"configOptions":options}))),
             Self::Invalid => rpc_error(id, -32602, "Invalid model selection"),
             Self::Core(error) => json!({"jsonrpc":"2.0","id":id,"error":{
                 "code":-32000,"message":error["message"],"data":error
@@ -70,7 +70,7 @@ async fn change(
     thread: &str,
     model: &str,
     detached: oneshot::Receiver<()>,
-) -> std::result::Result<Value, Selection> {
+) -> std::result::Result<(Value, Value), Selection> {
     let list = ["model", "list", "--thread", thread];
     let catalogue_result = tokio::select! {
         biased;
@@ -83,7 +83,9 @@ async fn change(
     }
     let option = format!("--model={model}");
     // Once dispatched, the Core receipt settles this request even after Close.
-    call(args, &["thread", "set", "--thread", thread, &option]).await
+    let saved = call(args, &["thread", "set", "--thread", thread, &option]).await?;
+    let options = config_options(models, &saved).map_err(Selection::Bridge)?;
+    Ok((saved, options))
 }
 
 pub async fn select(
@@ -93,7 +95,7 @@ pub async fn select(
     detached: oneshot::Receiver<()>,
 ) -> Selection {
     match change(args, thread, model, detached).await {
-        Ok(saved) => Selection::Changed(saved),
+        Ok((saved, options)) => Selection::Changed { saved, options },
         Err(error) => error,
     }
 }

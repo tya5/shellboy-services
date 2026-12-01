@@ -18,7 +18,7 @@ mod questions;
 use clap::Parser;
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     process::Stdio,
     sync::{Arc, Weak},
@@ -150,7 +150,7 @@ fn rpc_error(id: Value, code: i32, message: &str) -> Value {
 
 enum ModelSelection {
     Idle,
-    Applying { _detach: oneshot::Sender<()> },
+    Validating { _detach: oneshot::Sender<()> },
     Refreshing,
 }
 
@@ -395,6 +395,7 @@ async fn open(args: &Args, p: &Value) -> Result<(String, SessionPaths)> {
 async fn serve(args: Args, out: Output) -> Result<()> {
     let mut input = BufReader::new(tokio::io::stdin());
     let mut sessions = HashMap::<String, Session>::new();
+    let mut model_mutations = HashSet::<String>::new();
     let mut prompts = JoinSet::new();
     let mut client = None;
     let forms = questions::Responses::default();
@@ -492,11 +493,12 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                             (id, result)
                         }
                         Effect::SelectModel(id, thread, g, result) => {
+                            model_mutations.remove(&thread);
                             if let Some(Session::Open { generation, selecting_model, .. }) = sessions.get_mut(&thread)
                                 && **generation == g
                             {
                                 *selecting_model = ModelSelection::Idle;
-                                if let models::Selection::Changed(saved) = &result {
+                                if let models::Selection::Changed { saved, .. } = &result {
                                     *selecting_model = ModelSelection::Refreshing;
                                     let (args, saved) = (args.clone(), saved.clone());
                                     effects.spawn(async move {
@@ -632,7 +634,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                     if matches!(
                         sessions.get(thread),
                         Some(Session::Open {
-                            selecting_model: ModelSelection::Applying { .. },
+                            selecting_model: ModelSelection::Validating { .. },
                             ..
                         })
                     ) =>
@@ -714,7 +716,8 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                         prompt,
                         ..
                     }) => {
-                        if !matches!(selecting_model, ModelSelection::Idle)
+                        if model_mutations.contains(thread)
+                            || !matches!(selecting_model, ModelSelection::Idle)
                             || prompt
                                 .as_ref()
                                 .is_some_and(|active| !active.detach.is_closed())
@@ -723,7 +726,8 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                             continue;
                         }
                         let (detach, detached) = oneshot::channel();
-                        *selecting_model = ModelSelection::Applying { _detach: detach };
+                        model_mutations.insert(thread.to_owned());
+                        *selecting_model = ModelSelection::Validating { _detach: detach };
                         let g = **generation;
                         let (args, thread, model) =
                             (args.clone(), thread.to_owned(), model.to_owned());
@@ -739,13 +743,10 @@ async fn serve(args: Args, out: Output) -> Result<()> {
             "session/prompt" if client.is_some() => {
                 let start = (|| {
                     let thread = string(p, "sessionId")?.to_owned();
+                    if model_mutations.contains(&thread) {
+                        return Err("This Thread is changing its model".into());
+                    }
                     let (generation, cwd, prompt) = match sessions.get_mut(&thread) {
-                        Some(Session::Open {
-                            selecting_model: ModelSelection::Applying { .. },
-                            ..
-                        }) => {
-                            return Err("This session is changing its model".into());
-                        }
                         Some(Session::Open {
                             generation,
                             cwd,
