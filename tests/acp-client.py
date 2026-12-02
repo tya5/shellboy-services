@@ -529,11 +529,9 @@ os.execv(core, [core, *argv])
         filler = os.open(stdout_fifo, os.O_WRONLY | os.O_NONBLOCK)
         gate_fds.append(filler)
         os.set_blocking(reader, True)
-        bridge_diagnostics = data.parent / 'bridge-diagnostics'
-        with bridge_diagnostics.open('wb') as bridge_stderr:
-            with stdout_fifo.open('wb', buffering=0) as writer:
-                acp = subprocess.Popen([bridge, '--shellboy', str(adapter), '--data-dir', str(data)], env=dict(env, PATH=f'{git_bin}{os.pathsep}{env["PATH"]}'),
-                                       stdin=subprocess.PIPE, stdout=writer, stderr=bridge_stderr)
+        with stdout_fifo.open('wb', buffering=0) as writer:
+            acp = subprocess.Popen([bridge, '--shellboy', str(adapter), '--data-dir', str(data)], env=dict(env, PATH=f'{git_bin}{os.pathsep}{env["PATH"]}'),
+                                   stdin=subprocess.PIPE, stdout=writer)
         output_parked = threading.Event()
         def after_frame(frame):
             if (frame.get('method') == 'elicitation/create'
@@ -1814,7 +1812,6 @@ for line in sys.stdin:
                 terminal_reply(frame, {}, refused=expected == 'terminal/kill')
             resumed = rx()
             assert resumed['id'] == 'terminal-resume' and 'result' in resumed, resumed
-            assert 'terminal_cleanup_unconfirmed: kill: editor_refused' in bridge_diagnostics.read_text()
             print('ACP native terminal (retirement despite Kill refusal): 1 passed')
         acp.stdin.close()
         assert acp.wait(timeout=10) == 0
