@@ -260,7 +260,8 @@ with (tempfile.TemporaryDirectory() as tmp,
     display_gate = None
     git_gate = None
     try:
-        assert lines(owner.stdout).get(timeout=15)['event'] == 'ready'
+        owner_output = lines(owner.stdout)
+        assert owner_output.get(timeout=15)['event'] == 'ready'
         def cli(*args):
             process = subprocess.run(base + list(args), env=env, timeout=10, capture_output=True)
             assert process.returncode == 0, (args, process.stdout, process.stderr)
@@ -372,6 +373,10 @@ import json, os, pathlib, subprocess, sys
 core = {core!r}
 argv = sys.argv[1:]
 gates = pathlib.Path({str(gate_dir)!r})
+if argv[2:4] == ['layer', 'add'] and (gates / 'fail-layer-add').exists():
+    (gates / 'fail-layer-add').unlink()
+    print(json.dumps(dict(protocol_version=80, ok=False, error=dict(code='injected_failure'))))
+    sys.exit(1)
 if argv[2:6] == ['thread', 'list', '--cwd', {str(pressure_project)!r}]:
     # Output traffic only: do not spend the real owner's CLI admission budget.
     print(json.dumps(dict(protocol_version=80, ok=True, result=dict(items=[]))))
@@ -568,6 +573,9 @@ os.execv(core, [core, *argv])
         created = rx()
         assert created['id'] == 9
         external_to_project = created['result']['sessionId']
+        editor_layers = [item for item in cli('layer', 'list', '--thread', external_to_project)['items']
+                         if item['owner'] == 'shellboy-acp']
+        assert len(editor_layers) == 1 and editor_layers[0]['registration_id'], editor_layers
         model_session = dict(sessionId=external_to_project)
         def model_selectors(result):
             return [option for option in result['configOptions'] if option.get('category') == 'model']
@@ -1459,6 +1467,8 @@ for line in sys.stdin:
                 duplicate_request('session/close', dict(sessionId=session), 3)
                 tx('session/close', dict(sessionId=external_to_project), 62)
                 assert rx() == dict(jsonrpc='2.0', id=62, result={})
+                assert not [item for item in cli('layer', 'list', '--thread', external_to_project)['items']
+                            if item['owner'] == 'shellboy-acp']
                 other = dict(attach, sessionId=external_to_project, cwd=tmp)
                 duplicate_request('session/resume', other, 4)
                 verify_plans(lambda: duplicate_output.get(timeout=10), external_to_project, True)
@@ -1827,6 +1837,8 @@ for line in sys.stdin:
             opened = rx()
             assert opened['id'] == 'no-terminal-session', opened
             session = opened['result']['sessionId']
+            assert not [item for item in cli('layer', 'list', '--thread', session)['items']
+                        if item['owner'] == 'shellboy-acp']
             prompt('no-terminal-prompt', 'ACP native terminal fixture refusal')
             card = None
             while True:
@@ -1844,6 +1856,71 @@ for line in sys.stdin:
             acp.stdin.close()
             assert acp.wait(timeout=10) == 0
             print('ACP native terminal (no capability): 1 passed')
+            # A failed layer add must not prevent a usable ACP session.
+            (gate_dir / 'fail-layer-add').touch()
+            layer_failure_log = root / 'layer-failure.log'
+            acp = subprocess.Popen([bridge, '--shellboy', str(adapter), '--data-dir', str(data)],
+                                   env=dict(env, PATH=f'{git_bin}{os.pathsep}{env["PATH"]}'),
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=layer_failure_log.open('wb'))
+            output = lines(acp.stdout)
+            def tx(method, params, id):
+                acp.stdin.write((json.dumps(dict(jsonrpc='2.0', id=id, method=method, params=params)) + '\n').encode())
+                acp.stdin.flush()
+            def rx():
+                return output.get(timeout=15)
+            tx('initialize', dict(protocolVersion=1, clientCapabilities={'terminal': True}), 'fail-init')
+            assert rx()['id'] == 'fail-init'
+            tx('session/new', dict(cwd=str(project), mcpServers=[]), 'fail-open')
+            failed_open = rx()
+            assert failed_open['id'] == 'fail-open' and 'result' in failed_open, failed_open
+            failed_thread = failed_open['result']['sessionId']
+            assert not [item for item in cli('layer', 'list', '--thread', failed_thread)['items']
+                        if item['owner'] == 'shellboy-acp']
+            tx('session/close', dict(sessionId=failed_thread), 'fail-close')
+            assert rx()['id'] == 'fail-close'
+            acp.stdin.close()
+            assert acp.wait(timeout=10) == 0
+            failure_log = layer_failure_log.read_text()
+            assert failure_log.count('acp_editor_layer_add_failed:') == 1, failure_log
+
+            # Keep a registration across an owner restart, then retire its exact ID.
+            acp = subprocess.Popen([bridge, '--shellboy', str(adapter), '--data-dir', str(data)],
+                                   env=dict(env, PATH=f'{git_bin}{os.pathsep}{env["PATH"]}'),
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            output = lines(acp.stdout)
+            tx('initialize', dict(protocolVersion=1, clientCapabilities={'terminal': True,
+                'fs': {'readTextFile': True, 'writeTextFile': True}}), 'restart-init')
+            assert rx()['id'] == 'restart-init'
+            tx('session/new', dict(cwd=str(project), mcpServers=[]), 'restart-open')
+            opened = rx()
+            assert opened['id'] == 'restart-open' and 'result' in opened, opened
+            restart_thread = opened['result']['sessionId']
+            registrations = [item for item in cli('layer', 'list', '--thread', restart_thread)['items']
+                             if item['owner'] == 'shellboy-acp']
+            assert len(registrations) == 1 and registrations[0]['registration_id'], registrations
+            subprocess.run(base + ['shutdown'], env=env, timeout=10, check=True, capture_output=True)
+            owner.wait(timeout=10)
+            owner = subprocess.Popen(base + ['serve', '--config', str(config)], env=env, stdout=subprocess.PIPE)
+            owner_output = lines(owner.stdout)
+            assert owner_output.get(timeout=15)['event'] == 'ready'
+            tx('session/close', dict(sessionId=restart_thread), 'restart-close')
+            assert rx()['id'] == 'restart-close'
+            assert not [item for item in cli('layer', 'list', '--thread', restart_thread)['items']
+                        if item['owner'] == 'shellboy-acp']
+            tx('session/new', dict(cwd=str(project), mcpServers=[]), 'missing-registration-open')
+            missing_open = rx()
+            missing_thread = missing_open['result']['sessionId']
+            missing = [item for item in cli('layer', 'list', '--thread', missing_thread)['items']
+                       if item['owner'] == 'shellboy-acp']
+            assert len(missing) == 1, missing
+            cli('layer', 'remove', '--thread', missing_thread, '--owner', 'shellboy-acp',
+                '--id', missing[0]['id'], '--registration', missing[0]['registration_id'])
+            tx('session/close', dict(sessionId=missing_thread), 'missing-registration-close')
+            assert rx()['id'] == 'missing-registration-close'
+            acp.stdin.close()
+            assert acp.wait(timeout=10) == 0
+            print('ACP editor instruction layer lifecycle: 1 passed')
         targets = [json.loads(line) for line in interrupts.read_text().splitlines()]
         assert targets == [shell['turn_id'], stopped, slow, cancelled_question, admission_winner,
                            validation_turn, dispatched_turn, *terminal_interrupts], targets
