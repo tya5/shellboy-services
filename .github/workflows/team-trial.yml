@@ -5,6 +5,7 @@ on:
     paths:
       - .github/workflows/team-trial.yml
       - tests/team-trial.py
+      - tests/team-oidc-trial.py
       - tests/team_relay.rs
       - tests/team_exec.rs
       - tests/team-exec.py
@@ -16,19 +17,24 @@ on:
       - recipes/team-admin/**
 permissions:
   contents: read
+env:
+  CORE_RELEASE: v0.21.0
 jobs:
   localhost:
     runs-on: ubuntu-22.04
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [trusted-proxy, oidc]
     env:
-      # Released Studio and Core must use the same IPC version (71).
-      STUDIO_RELEASE: v0.7.1
-      CORE_RELEASE: v0.20.0
+      # Released Studio and Core both use IPC 78.
+      STUDIO_RELEASE: v0.8.0
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Install the released Studio and Core pair and build relay
+      - name: Install the released Studio and Core pair
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -53,18 +59,23 @@ jobs:
           )
           install_release tya5/shellboy-studio "$STUDIO_RELEASE" shellboy-studio
           install_release tya5/shellboy "$CORE_RELEASE" shellboy
-          cd "$GITHUB_WORKSPACE"
-          rustup default stable
-          cargo build --locked --bin shellboy-team --bin shellboy-directory
+      - name: Build the relay for the restricted SSH trial
+        if: matrix.mode == 'trusted-proxy'
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal
+          cargo +1.99.1 build --locked --bin shellboy-team --bin shellboy-directory
           sudo install -m 0755 target/debug/shellboy-team target/debug/shellboy-directory /opt/team-trial/
       - name: Witness Studio routing, socket permissions, and restricted SSH
-        run: sudo python3 tests/team-trial.py
+        if: matrix.mode == 'trusted-proxy'
+        run: sudo env TRIAL_CORE_RELEASE="$CORE_RELEASE" python3 -B tests/team-trial.py
+      - name: Witness OIDC sign-in, owner routing, and sign-out drain
+        if: matrix.mode == 'oidc'
+        run: sudo python3 -B tests/team-oidc-trial.py
 
   directory-release:
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     env:
-      CORE_RELEASE: v0.20.0
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4

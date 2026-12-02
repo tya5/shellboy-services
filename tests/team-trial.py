@@ -102,6 +102,7 @@ class Owner:
         assert select.select([self.proc.stdout], [], [], 10)[0], 'Core readiness timed out'
         ready = json.loads(self.proc.stdout.readline())
         assert ready['event'] == 'ready'
+        self.instance_id = ready['instance_id']
         self.thread = self.cli('thread', 'create', '--cwd', str(self.home))['thread_id']
 
     def stop(self):
@@ -476,7 +477,8 @@ def main():
         label, facts = body.split('\n', 1)
         assert label == 'Owner health from bob'
         facts = json.loads(facts)
-        assert facts['kind'] == 'health' and facts['version'] == 'shellboy 0.20.0'
+        assert facts['kind'] == 'health'
+        assert facts['version'] == f"shellboy {os.environ['TRIAL_CORE_RELEASE'].removeprefix('v')}"
         assert facts['storage']['db_bytes'] > 0 and facts['service_failures'] == []
         print('Bob health facts arrived in the admin Thread over SSH', flush=True)
 
