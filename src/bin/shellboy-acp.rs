@@ -157,6 +157,85 @@ fn rpc_error(id: Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
 
+#[cfg(any(unix, windows))]
+struct EditorLayer {
+    id: String,
+    registration_id: String,
+}
+
+#[cfg(any(unix, windows))]
+const EDITOR_LAYER_NOTE: &str =
+    "An editor is attached. Use shellboy-editor read, write, and plan; see shellboy-editor --help.";
+
+#[cfg(any(unix, windows))]
+async fn add_editor_layer(args: &Args, thread: &str, generation: u64) -> Option<EditorLayer> {
+    let id = format!("acp-editor-{}-{generation}", std::process::id());
+    match args
+        .cli(
+            &[
+                "layer",
+                "add",
+                "--thread",
+                thread,
+                "--owner",
+                "shellboy-acp",
+                "--id",
+                &id,
+                "--text",
+                EDITOR_LAYER_NOTE,
+            ],
+            None,
+        )
+        .await
+    {
+        Ok(result) => {
+            let Some(registration_id) = result["layer"]["registration_id"].as_str() else {
+                eprintln!(
+                    "acp_editor_layer_add_failed: could not register editor instructions for Thread {thread}"
+                );
+                return None;
+            };
+            Some(EditorLayer {
+                id,
+                registration_id: registration_id.to_owned(),
+            })
+        }
+        Err(_) => {
+            eprintln!(
+                "acp_editor_layer_add_failed: could not register editor instructions for Thread {thread}"
+            );
+            None
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
+async fn remove_editor_layer(args: &Args, thread: &str, layer: EditorLayer) {
+    match args
+        .cli(
+            &[
+                "layer",
+                "remove",
+                "--thread",
+                thread,
+                "--owner",
+                "shellboy-acp",
+                "--id",
+                &layer.id,
+                "--registration",
+                &layer.registration_id,
+            ],
+            None,
+        )
+        .await
+    {
+        Ok(_) => {}
+        Err(_) => eprintln!(
+            "acp_editor_layer_remove_failed: could not remove editor instructions for Thread {thread}"
+        ),
+    }
+}
+
 enum Session {
     Closing,
     Opening {
@@ -174,6 +253,8 @@ enum Session {
         _replies: editor::ReplyScope,
         #[cfg(any(unix, windows))]
         terminal_context: Arc<editor::Session>,
+        #[cfg(any(unix, windows))]
+        editor_layer: Option<EditorLayer>,
     },
 }
 
@@ -187,6 +268,7 @@ impl Session {
             _editor,
             _replies,
             terminal_context,
+            editor_layer,
             ..
         } = self
         {
@@ -199,6 +281,9 @@ impl Session {
                 .close(terminal_context.transport())
                 .await;
             drop((_replies, generation));
+            if let Some(layer) = editor_layer {
+                remove_editor_layer(&terminal_context.args, &terminal_context.thread, layer).await;
+            }
         }
     }
 
@@ -207,6 +292,7 @@ impl Session {
         cwd: PathBuf,
         models: models::Publisher,
         #[cfg(any(unix, windows))] context: editor::Session,
+        #[cfg(any(unix, windows))] editor_layer: Option<EditorLayer>,
     ) -> (Self, bool) {
         #[cfg(any(unix, windows))]
         let replies = context.calls.scope(*generation);
@@ -238,6 +324,8 @@ impl Session {
                 _replies: replies,
                 #[cfg(any(unix, windows))]
                 terminal_context: context,
+                #[cfg(any(unix, windows))]
+                editor_layer,
             },
             unavailable,
         )
@@ -352,6 +440,13 @@ struct Client {
 
 type ProjectRoot = Option<PathBuf>;
 
+impl Client {
+    #[cfg(any(unix, windows))]
+    fn has_editor_channel(&self) -> bool {
+        self.fs.read || self.fs.write || self.fs.terminal || self.identified_plan
+    }
+}
+
 struct SessionPaths {
     cwd: PathBuf,
     root: ProjectRoot,
@@ -463,47 +558,52 @@ async fn serve(args: Args, out: Output) -> Result<()> {
     let mut generation_counter = 0;
     #[cfg(any(unix, windows))]
     let calls = editor::Calls::default();
-    let enter_open = |sessions: &mut HashMap<String, Session>,
-                      generation: &Arc<u64>,
-                      thread: &str,
-                      paths: SessionPaths,
-                      client: &Client| {
-        let SessionPaths {
-            cwd,
-            root,
-            #[cfg(unix)]
-            mcp,
-        } = paths;
-        #[cfg(not(any(unix, windows)))]
-        let _ = (thread, root, client);
-        let publisher = models::Publisher::new(args.clone(), thread.into(), out.scoped(generation));
-        let (session, unavailable) = Session::open(
-            generation.clone(),
-            cwd.clone(),
-            publisher,
-            #[cfg(any(unix, windows))]
-            editor::Session {
-                thread: thread.into(),
-                args: args.clone(),
+    let enter_open =
+        |sessions: &mut HashMap<String, Session>,
+         generation: &Arc<u64>,
+         thread: &str,
+         paths: SessionPaths,
+         client: &Client,
+         #[cfg(any(unix, windows))] editor_layer: Option<EditorLayer>| {
+            let SessionPaths {
                 cwd,
-                terminals: Arc::default(),
                 root,
-                out: out.scoped(generation),
-                calls: calls.clone(),
-                caps: client.fs,
-                identified_plan: client.identified_plan,
                 #[cfg(unix)]
                 mcp,
-            },
-        );
-        sessions.insert(thread.into(), session);
-        unavailable.then(|| {
-            (
-                out.scoped(generation),
-                editor_notice(thread, client.notices),
-            )
-        })
-    };
+            } = paths;
+            #[cfg(not(any(unix, windows)))]
+            let _ = (thread, root, client);
+            let publisher =
+                models::Publisher::new(args.clone(), thread.into(), out.scoped(generation));
+            let (session, unavailable) = Session::open(
+                generation.clone(),
+                cwd.clone(),
+                publisher,
+                #[cfg(any(unix, windows))]
+                editor::Session {
+                    thread: thread.into(),
+                    args: args.clone(),
+                    cwd,
+                    terminals: Arc::default(),
+                    root,
+                    out: out.scoped(generation),
+                    calls: calls.clone(),
+                    caps: client.fs,
+                    identified_plan: client.identified_plan,
+                    #[cfg(unix)]
+                    mcp,
+                },
+                #[cfg(any(unix, windows))]
+                editor_layer,
+            );
+            sessions.insert(thread.into(), session);
+            unavailable.then(|| {
+                (
+                    out.scoped(generation),
+                    editor_notice(thread, client.notices),
+                )
+            })
+        };
     loop {
         let mut line = Vec::new();
         let read = async {
@@ -529,7 +629,11 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                         }
                         Effect::Open(id, generation, result) => match result {
                             Ok((thread, paths)) => {
-                                let notice = enter_open(&mut sessions, &generation, &thread, paths, client.as_ref().expect("initialized"));
+                                #[cfg(any(unix, windows))]
+                                let editor_layer = if client.as_ref().is_some_and(Client::has_editor_channel) {
+                                    add_editor_layer(&args, &thread, *generation).await
+                                } else { None };
+                                let notice = enter_open(&mut sessions, &generation, &thread, paths, client.as_ref().expect("initialized"), #[cfg(any(unix, windows))] editor_layer);
                                 initial_selector = Some((thread.clone(), notice));
                                 (id, Ok(json!({"sessionId":thread})))
                             }
@@ -543,7 +647,11 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                             match result {
                                 Ok(paths) => {
                                     let generation = generation.clone();
-                                    let notice = enter_open(&mut sessions, &generation, &thread, paths, client.as_ref().expect("initialized"));
+                                    #[cfg(any(unix, windows))]
+                                    let editor_layer = if client.as_ref().is_some_and(Client::has_editor_channel) {
+                                        add_editor_layer(&args, &thread, *generation).await
+                                    } else { None };
+                                    let notice = enter_open(&mut sessions, &generation, &thread, paths, client.as_ref().expect("initialized"), #[cfg(any(unix, windows))] editor_layer);
                                     initial_selector = Some((thread, notice));
                                     (id, Ok(json!({})))
                                 }
