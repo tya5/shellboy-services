@@ -125,7 +125,7 @@ with socket.socket(socket.AF_UNIX) as sock:
     sock.settimeout(10)
     sock.connect(path)
     if method == 'WS':
-        from websocket import ABNF, WebSocketConnectionClosedException, create_connection
+        from websocket import WebSocketConnectionClosedException, create_connection
 
         ws = create_connection(f'ws://{host}{target}', socket=sock, timeout=10,
                                origin=headers['Origin'], cookie=headers['Cookie'])
@@ -134,8 +134,9 @@ with socket.socket(socket.AF_UNIX) as sock:
         info = hello['owner']['info']
         print(json.dumps([info['instance_id'], info['protocol_version']]), flush=True)
         try:
-            while ws.recv_data()[0] != ABNF.OPCODE_CLOSE:
-                pass
+            while True:
+                # Do not answer Close: only the front may close this transport.
+                ws.recv_frame()
         except WebSocketConnectionClosedException:
             pass  # The front can drain a forward by closing the Unix transport.
     else:
