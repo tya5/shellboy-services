@@ -132,16 +132,24 @@ if method == 'WS':
 conn.request('GET' if method == 'WS' else method, target, headers=headers)
 response = conn.getresponse()
 if method == 'WS':
-    assert response.status == 101, response.status
-    print('upgraded', flush=True)
-    while sock.recv(4096):
+    assert response.status == 101, f'WebSocket upgrade: HTTP {response.status}'
+    # The hello frame can already be buffered after the upgrade headers.
+    opcode, size = response.fp.read(2)
+    assert opcode == 0x81 and size <= 126, 'expected an unmasked Studio hello text frame'
+    if size == 126:
+        size = int.from_bytes(response.fp.read(2), 'big')
+    hello = json.loads(response.fp.read(size))
+    assert hello['t'] == 'hello' and hello['owner']['state'] == 'connected', 'Studio did not reach Core'
+    info = hello['owner']['info']
+    print(json.dumps([info['instance_id'], info['protocol_version']]), flush=True)
+    while response.fp.read1(4096):
         pass
 else:
     print(json.dumps([response.status, response.getheaders(), response.read().decode()]))
 '''
 
 
-def verify_oidc(root, stack, backends):
+def verify_oidc(root, stack, backends, alice_instance):
     issuer, ca = fixture_issuer(root, stack)
     issuer_tls = ssl.create_default_context(cafile=str(ca))
     folder = root / 'oidc-front'
@@ -185,7 +193,7 @@ def verify_oidc(root, stack, backends):
 
     def login(subject):
         code, fields, _ = call('GET', '/_team/sign-in')
-        assert code == 303
+        assert code == 303, f'{subject}: sign-in returned HTTP {code}'
         authorize = header(fields, 'location')
         assert authorize.startswith(issuer + '/authorize?')
         binding = header(fields, 'set-cookie', '__Host-studio-login=').split(';', 1)[0]
@@ -193,7 +201,7 @@ def verify_oidc(root, stack, backends):
             callback = json.load(response)['callback']
         assert callback.startswith(CALLBACK + '?')
         code, fields, _ = call('GET', callback.removeprefix(f'https://{HOST}'), binding)
-        assert code == 303 and header(fields, 'location') == '/'
+        assert code == 303 and header(fields, 'location') == '/', f'{subject}: callback returned HTTP {code}'
         return header(fields, 'set-cookie', '__Host-studio-session=').split(';', 1)[0]
 
     pref = '/guide-preference'
@@ -214,7 +222,10 @@ def verify_oidc(root, stack, backends):
         try:
             tunnel.stdin.write(json.dumps(['/ws', headers(sessions['alice'])]))
             tunnel.stdin.close()
-            assert select.select([tunnel.stdout], [], [], 5)[0] and tunnel.stdout.readline().strip() == 'upgraded'
+            assert select.select([tunnel.stdout], [], [], 5)[0], 'Alice: Studio hello timed out'
+            receipt = tunnel.stdout.readline()
+            assert receipt, 'Alice: Studio hello was not received'
+            assert json.loads(receipt) == [alice_instance, 78], 'Alice: wrong Core instance or IPC'
             assert tunnel.poll() is None
             assert call('POST', '/_team/sign-out', sessions['alice'])[0] == 204
             assert tunnel.wait(timeout=5) == 0, 'Alice forward did not drain'
@@ -224,7 +235,7 @@ def verify_oidc(root, stack, backends):
     assert call('GET', pref, sessions['alice'])[0] == 401
     status, _, body = call('GET', pref, sessions['bob'])
     assert status == 200 and json.loads(body) == {'enabled': True}
-    print('Studio OIDC: code + S256 verified, Alice/Bob isolated, unknown Not ready, Alice sign-out drained her forward', flush=True)
+    print('Studio OIDC: code + S256 verified, Alice reached her IPC 78 owner, Alice/Bob isolated, unknown Not ready, sign-out drained her forward', flush=True)
 
 
 def main():
@@ -238,7 +249,9 @@ def main():
         for name in ('alice', 'bob'):
             owner = trial['Owner'](name, model.server_port, stack)
             backends[name], _ = trial['start_studio_backend'](root, owner, stack)
-        verify_oidc(root, stack, backends)
+            if name == 'alice':
+                alice_instance = owner.instance_id
+        verify_oidc(root, stack, backends, alice_instance)
 
 
 if __name__ == '__main__':
