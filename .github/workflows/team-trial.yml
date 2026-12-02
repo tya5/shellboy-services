@@ -77,9 +77,14 @@ jobs:
         if: matrix.mode == 'oidc'
         run: |
           set -euo pipefail
-          python3 -m venv "$RUNNER_TEMP/oidc-python"
-          "$RUNNER_TEMP/oidc-python/bin/python" -m pip install --require-hashes --only-binary=:all: -r tests/team-oidc-requirements.txt
-          sudo "$RUNNER_TEMP/oidc-python/bin/python" -B tests/team-oidc-trial.py
+          python3 -m pip install --require-hashes --only-binary=:all: \
+            --target "$RUNNER_TEMP/oidc-python" -r tests/team-oidc-requirements.txt
+          # The fixture re-executes Python as the owner and gateway Unix users.
+          modules=/opt/team-trial/oidc-python
+          sudo install -d -m 0755 "$modules"
+          sudo cp -R "$RUNNER_TEMP/oidc-python/." "$modules/"
+          sudo env PYTHONPATH="$modules" runuser -u team-gateway -- /usr/bin/python3 -B -c 'import websocket'
+          sudo env PYTHONPATH="$modules" /usr/bin/python3 -B tests/team-oidc-trial.py
 
   directory-release:
     runs-on: ubuntu-22.04
