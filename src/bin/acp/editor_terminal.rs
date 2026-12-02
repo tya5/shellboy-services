@@ -417,7 +417,7 @@ async fn run(
             let status = client.rpc(Operation::TerminalWait, &id).await?;
             cleanup = Cleanup::Release;
             let result = client.rpc(Operation::TerminalOutput, &id).await?;
-            let output = result["output"].as_str().filter(|text| text.len() <= OUTPUT_BYTES).ok_or("invalid_editor_response")?;
+            let output = result["output"].as_str().ok_or("invalid_editor_response")?;
             let truncated = result["truncated"].as_bool().ok_or("invalid_editor_response")?;
             let exit_code = status["exitCode"].as_u64().filter(|n| u32::try_from(*n).is_ok());
             let signal = status["signal"].as_str().filter(|s| !s.is_empty() && s.len() <= 64 && !s.chars().any(char::is_control));
