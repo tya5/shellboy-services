@@ -6,6 +6,7 @@ on:
       - .github/workflows/team-trial.yml
       - tests/team-trial.py
       - tests/team-oidc-trial.py
+      - tests/team-oidc-requirements.txt
       - tests/team_relay.rs
       - tests/team_exec.rs
       - tests/team-exec.py
@@ -68,9 +69,17 @@ jobs:
       - name: Witness Studio routing, socket permissions, and restricted SSH
         if: matrix.mode == 'trusted-proxy'
         run: sudo env TRIAL_CORE_RELEASE="$CORE_RELEASE" python3 -B tests/team-trial.py
+      - uses: actions/setup-python@v5
+        if: matrix.mode == 'oidc'
+        with:
+          python-version: '3.12'
       - name: Witness OIDC sign-in, owner routing, and sign-out drain
         if: matrix.mode == 'oidc'
-        run: sudo python3 -B tests/team-oidc-trial.py
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/oidc-python"
+          "$RUNNER_TEMP/oidc-python/bin/python" -m pip install --require-hashes --only-binary=:all: -r tests/team-oidc-requirements.txt
+          sudo "$RUNNER_TEMP/oidc-python/bin/python" -B tests/team-oidc-trial.py
 
   directory-release:
     runs-on: ubuntu-22.04

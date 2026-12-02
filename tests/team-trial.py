@@ -102,7 +102,7 @@ class Owner:
         assert select.select([self.proc.stdout], [], [], 10)[0], 'Core readiness timed out'
         ready = json.loads(self.proc.stdout.readline())
         assert ready['event'] == 'ready'
-        self.instance_id = ready['instance_id']
+        self.identity = (ready['instance_id'], ready['protocol_version'])
         self.thread = self.cli('thread', 'create', '--cwd', str(self.home))['thread_id']
 
     def stop(self):
