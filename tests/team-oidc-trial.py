@@ -118,38 +118,36 @@ def fixture_issuer(root, stack):
 
 # The gateway peer makes the Unix connection; cookie values pass via stdin only.
 GATEWAY_CLIENT = r'''
-import base64, http.client, json, os, socket, sys
+import http.client, json, socket, sys
 path, host, method = sys.argv[1:]
 target, headers = json.load(sys.stdin)
-sock = socket.socket(socket.AF_UNIX)
-sock.settimeout(10)
-sock.connect(path)
-conn = http.client.HTTPConnection(host)
-conn.sock = sock
-if method == 'WS':
-    headers.update(Connection='Upgrade', Upgrade='websocket', **{
-        'Sec-WebSocket-Key': base64.b64encode(os.urandom(16)).decode(), 'Sec-WebSocket-Version': '13'})
-conn.request('GET' if method == 'WS' else method, target, headers=headers)
-response = conn.getresponse()
-if method == 'WS':
-    assert response.status == 101, f'WebSocket upgrade: HTTP {response.status}'
-    # The hello frame can already be buffered after the upgrade headers.
-    opcode, size = response.fp.read(2)
-    assert opcode == 0x81 and size <= 126, 'expected an unmasked Studio hello text frame'
-    if size == 126:
-        size = int.from_bytes(response.fp.read(2), 'big')
-    hello = json.loads(response.fp.read(size))
-    assert hello['t'] == 'hello' and hello['owner']['state'] == 'connected', 'Studio did not reach Core'
-    info = hello['owner']['info']
-    print(json.dumps([info['instance_id'], info['protocol_version']]), flush=True)
-    while response.fp.read1(4096):
-        pass
-else:
-    print(json.dumps([response.status, response.getheaders(), response.read().decode()]))
+with socket.socket(socket.AF_UNIX) as sock:
+    sock.settimeout(10)
+    sock.connect(path)
+    if method == 'WS':
+        from websocket import ABNF, WebSocketConnectionClosedException, create_connection
+
+        ws = create_connection(f'ws://{host}{target}', socket=sock, timeout=10,
+                               origin=headers['Origin'], cookie=headers['Cookie'])
+        hello = json.loads(ws.recv())
+        assert hello['t'] == 'hello' and hello['owner']['state'] == 'connected', 'Studio did not reach Core'
+        info = hello['owner']['info']
+        print(json.dumps([info['instance_id'], info['protocol_version']]), flush=True)
+        try:
+            while ws.recv_data()[0] != ABNF.OPCODE_CLOSE:
+                pass
+        except WebSocketConnectionClosedException:
+            pass  # The front can drain a forward by closing the Unix transport.
+    else:
+        conn = http.client.HTTPConnection(host)
+        conn.sock = sock
+        conn.request(method, target, headers=headers)
+        response = conn.getresponse()
+        print(json.dumps([response.status, response.getheaders(), response.read().decode()]))
 '''
 
 
-def verify_oidc(root, stack, backends, alice_instance):
+def verify_oidc(root, stack, backends, alice_identity):
     issuer, ca = fixture_issuer(root, stack)
     issuer_tls = ssl.create_default_context(cafile=str(ca))
     folder = root / 'oidc-front'
@@ -225,7 +223,7 @@ def verify_oidc(root, stack, backends, alice_instance):
             assert select.select([tunnel.stdout], [], [], 5)[0], 'Alice: Studio hello timed out'
             receipt = tunnel.stdout.readline()
             assert receipt, 'Alice: Studio hello was not received'
-            assert json.loads(receipt) == [alice_instance, 78], 'Alice: wrong Core instance or IPC'
+            assert tuple(json.loads(receipt)) == alice_identity, 'Alice: wrong Core instance or IPC'
             assert tunnel.poll() is None
             assert call('POST', '/_team/sign-out', sessions['alice'])[0] == 204
             assert tunnel.wait(timeout=5) == 0, 'Alice forward did not drain'
@@ -235,7 +233,7 @@ def verify_oidc(root, stack, backends, alice_instance):
     assert call('GET', pref, sessions['alice'])[0] == 401
     status, _, body = call('GET', pref, sessions['bob'])
     assert status == 200 and json.loads(body) == {'enabled': True}
-    print('Studio OIDC: code + S256 verified, Alice reached her IPC 78 owner, Alice/Bob isolated, unknown Not ready, sign-out drained her forward', flush=True)
+    print('Studio OIDC: code + S256 verified, Alice reached her own Core instance and matched its IPC version, Alice/Bob isolated, unknown Not ready, sign-out drained her forward', flush=True)
 
 
 def main():
@@ -250,8 +248,8 @@ def main():
             owner = trial['Owner'](name, model.server_port, stack)
             backends[name], _ = trial['start_studio_backend'](root, owner, stack)
             if name == 'alice':
-                alice_instance = owner.instance_id
-        verify_oidc(root, stack, backends, alice_instance)
+                alice_identity = owner.identity
+        verify_oidc(root, stack, backends, alice_identity)
 
 
 if __name__ == '__main__':
