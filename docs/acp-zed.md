@@ -14,7 +14,7 @@ ACP ブリッジはプロジェクトのディレクトリに Thread を作成�
 ## Configure / 設定
 
 Build `shellboy-acp` from this repository with
-`cargo build --locked --bin shellboy-acp`. Use a running Core owner from the ACP CI pin (Core v0.23.0, IPC 82), or start that owner explicitly:
+`cargo build --locked --bin shellboy-acp`. Use a running Core owner from the ACP CI pin (Core v0.23.0, IPC 85), or start that owner explicitly:
 
 ```sh
 /absolute/path/to/shellboy serve --data-dir "/absolute/path/to/owner data"
@@ -29,7 +29,7 @@ Set `command` to `shellboy-acp`, not `shellboy`; the Core binary goes after
 `--shellboy` in `args`. If `"disable_ai": true` hides the Agent Panel, change
 it to `"disable_ai": false`.
 
-ACP CI と同じ Core リリース (v0.23.0、IPC 82) のオーナーを先に起動してください。Zed の
+ACP CI と同じ Core リリース (v0.23.0、IPC 85) のオーナーを先に起動してください。Zed の
 `settings.json` を直接編集し、`agent_servers` に次の項目を追加して、実際の
 絶対パスに置き換えてください。Zed 1.30.2 での報告では、**Add Custom Agent**
 フォームがデータディレクトリのパスを空白で分割し、引用符も文字として残しました。
