@@ -40,7 +40,9 @@ A `v*` tag builds every Cargo binary and creates a draft release with one
 `tar.gz` archive per target (Apple Silicon macOS, x86-64 Windows MSVC, and
 x86-64 GNU/Linux), a separate recipes and documentation archive, and
 `SHA256SUMS` covering all four archives. Verify the archive against that file
-before extracting it. Drafts are not public until a maintainer publishes them.
+before extracting it. Each binary archive and the recipes archive includes
+[`THIRD-PARTY-NOTICES.html`](docs/third-party-notices.md) at its root. Drafts
+are not public until a maintainer publishes them.
 
 ## CGI limits
 
@@ -52,7 +54,7 @@ before extracting it. Drafts are not public until a maintainer publishes them.
 
 ## MCP servers as CLI tools
 
-`shellboy-mcp` starts a configured stdio MCP server for one CLI operation, then terminates it. Commands list servers, list tool names/one-line descriptions, show one input schema, call a tool with JSON, and report config/environment status. Configuration pins a server version and an explicit environment-variable allow-list; only allow-listed values are injected into the child server, never shown in status or command output. The bridge prints the exact command argv for each launch. Stateful servers belong in a Shellboy service; use the bridge to call one over HTTP only if it exposes a compatible HTTP interface. See [Playwright MCP](recipes/playwright-mcp/SKILL.md).
+`shellboy-mcp` supports stdio and Streamable HTTP. For stdio, it starts a configured server for one CLI operation and then terminates it. Stdio configuration pins a server version and an explicit environment-variable allow-list; only allow-listed values are injected into the child server, never shown in status or command output. The bridge prints the exact command argv for each stdio launch. Streamable HTTP uses an existing endpoint and configured request headers; it does not launch a server. Commands list servers, list tool names and one-line descriptions, show an input schema, call a tool with JSON, and report configuration status. See [Playwright MCP](recipes/playwright-mcp/SKILL.md).
 
 For stdio and Streamable HTTP, `shellboy-mcp` requests MCP `2025-11-25` and accepts `2025-06-18`, `2025-03-26`, or `2024-11-05` if the server selects one. HTTP requests after initialization use the selected revision. An unsupported revision stops negotiation before any tool request and reports `mcp_unsupported_protocol_version` with the requested and selected dates.
 
@@ -60,7 +62,7 @@ For stdio and Streamable HTTP, `shellboy-mcp` requests MCP `2025-11-25` and acce
 
 `shellboy-login` is a one-shot local helper for OAuth authorization-code + PKCE on an interactive machine and OAuth device authorization for SSH/headless sessions. Tokens are keyed by issuer in an owner-only file under the user's home directory (or an absolute custom path outside any working tree). It offers `login`, `device`, `status`, `refresh`, and `with-token`; the latter passes the access token only through an explicitly named child environment variable or caller-named absolute file. Status never reveals secret values. The OAuth2 implementation is pinned to `oauth2` crate 5.0.0. See [GitHub OAuth login](recipes/github-oauth-login/SKILL.md).
 
-This helper is independent of the stdio MCP bridge; that bridge does not use it for remote servers. DCR, CIMD hosting, remote MCP and a token broker daemon are not implemented.
+This helper is independent of `shellboy-mcp`: the bridge does not use it to sign in to Streamable HTTP servers. DCR, CIMD hosting, and a token broker daemon are not implemented.
 
 ## Slack mention bridge
 

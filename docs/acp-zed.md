@@ -13,8 +13,10 @@ ACP ブリッジはプロジェクトのディレクトリに Thread を作成�
 
 ## Configure / 設定
 
-Build `shellboy-acp` from this repository with
-`cargo build --locked --bin shellboy-acp`. Use a running Core owner from the ACP CI pin (Core v0.23.0, IPC 85), or start that owner explicitly:
+Use `shellboy-acp` from a Services binary archive, or build it from this
+repository with `cargo build --locked --bin shellboy-acp`. Use an already running
+owner matching the ACP CI pin (Core v0.23.0, IPC 85) for your chosen data directory,
+or start that owner explicitly with the command below.
 
 ```sh
 /absolute/path/to/shellboy serve --data-dir "/absolute/path/to/owner data"
@@ -29,8 +31,16 @@ Set `command` to `shellboy-acp`, not `shellboy`; the Core binary goes after
 `--shellboy` in `args`. If `"disable_ai": true` hides the Agent Panel, change
 it to `"disable_ai": false`.
 
-ACP CI と同じ Core リリース (v0.23.0、IPC 85) のオーナーを先に起動してください。Zed の
-`settings.json` を直接編集し、`agent_servers` に次の項目を追加して、実際の
+Services のバイナリアーカイブに含まれる `shellboy-acp` を使うか、このリポジトリで
+`cargo build --locked --bin shellboy-acp` を実行してビルドします。指定したデータディレクトリで
+ACP CI と同じ Core リリース（v0.23.0、IPC 85）のオーナーが起動済みなら、そのまま使えます。
+起動していない場合は、次のコマンドで起動します。
+
+```sh
+/absolute/path/to/shellboy serve --data-dir "/absolute/path/to/owner data"
+```
+
+Zed の `settings.json` を直接編集し、`agent_servers` に次の項目を追加して、実際の
 絶対パスに置き換えてください。Zed 1.30.2 での報告では、**Add Custom Agent**
 フォームがデータディレクトリのパスを空白で分割し、引用符も文字として残しました。
 引数は 1 つずつ別の JSON 文字列にし、空白を含むパス全体を 1 つの文字列に
@@ -188,6 +198,23 @@ new session. / 新規 Thread は作成に成功した時点で `Open(g)` にな�
 Turn に対して受領済みのキャンセルは終了後も実行され、新しいセッションには影響しません。
 
 ## Editor channel / エディターチャネル
+
+When a session opens with a working editor channel and a supported editor
+operation, the bridge registers a short instruction layer on that Thread under
+`shellboy-acp`. It applies to fresh Turns on that Thread. When the session
+closes, the bridge tries to remove only the registration it confirmed. Check
+the bridge's stderr for refused or unconfirmed registration or retirement. An
+unconfirmed registration is not treated as absent or automatically removed.
+The instruction is not proof that the editor is still attached; check with
+`shellboy-editor ping` before relying on it.
+
+セッションを開いたとき、エディターチャネルが利用でき、対応するエディター操作がある場合、
+ブリッジはその Thread に `shellboy-acp` 名義の短い指示レイヤーを登録します。指示はその Thread
+の新しい Turn に適用されます。セッションを閉じると、ブリッジは登録を確認できたレイヤーだけを
+削除しようとします。登録や削除が拒否された場合、または結果を確認できない場合は、ブリッジの
+標準エラー出力を確認してください。登録を確認できなくても、未登録とみなしたり自動で削除したり
+しません。この指示があってもエディターが接続中とは限りません。利用する前に
+`shellboy-editor ping` で確認してください。
 
 Run `shellboy-editor ping` from a Thread's shell. While a local ACP session
 owns that Thread's editor channel, it returns `{"ok":true}`. If no channel
