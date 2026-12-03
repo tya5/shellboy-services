@@ -13,7 +13,7 @@ ACP ブリッジはプロジェクトのディレクトリに Thread を作成�
 
 ## Configure / 設定
 
-Use `shellboy-acp` from a Services binary archive, or build it from this
+Use `shellboy-acp` from a Services v0.5.1 binary archive, or build it from this
 repository with `cargo build --locked --bin shellboy-acp`. Use an already running
 owner matching the ACP CI pin (Core v0.23.0, IPC 85) for your chosen data directory,
 or start that owner explicitly with the command below.
@@ -31,7 +31,7 @@ Set `command` to `shellboy-acp`, not `shellboy`; the Core binary goes after
 `--shellboy` in `args`. If `"disable_ai": true` hides the Agent Panel, change
 it to `"disable_ai": false`.
 
-Services のバイナリアーカイブに含まれる `shellboy-acp` を使うか、このリポジトリで
+Services v0.5.1 のバイナリアーカイブに含まれる `shellboy-acp` を使うか、このリポジトリで
 `cargo build --locked --bin shellboy-acp` を実行してビルドします。指定したデータディレクトリで
 ACP CI と同じ Core リリース（v0.23.0、IPC 85）のオーナーが起動済みなら、そのまま使えます。
 起動していない場合は、次のコマンドで起動します。
@@ -202,18 +202,21 @@ Turn に対して受領済みのキャンセルは終了後も実行され、新
 When a session opens with a working editor channel and a supported editor
 operation, the bridge registers a short instruction layer on that Thread under
 `shellboy-acp`. It applies to fresh Turns on that Thread. When the session
-closes, the bridge tries to remove only the registration it confirmed. Check
-the bridge's stderr for refused or unconfirmed registration or retirement. An
-unconfirmed registration is not treated as absent or automatically removed.
+closes, the bridge tries to remove only the registration it confirmed. Registration refusals and unconfirmed registrations are reported on the
+bridge's stderr. A retirement failure on Close is returned in the ACP Close
+response; on disconnect, the bridge reports the error on stderr and exits
+with a nonzero status. An unconfirmed registration is not treated as absent
+or automatically removed.
 The instruction is not proof that the editor is still attached; check with
 `shellboy-editor ping` before relying on it.
 
 セッションを開いたとき、エディターチャネルが利用でき、対応するエディター操作がある場合、
 ブリッジはその Thread に `shellboy-acp` 名義の短い指示レイヤーを登録します。指示はその Thread
 の新しい Turn に適用されます。セッションを閉じると、ブリッジは登録を確認できたレイヤーだけを
-削除しようとします。登録や削除が拒否された場合、または結果を確認できない場合は、ブリッジの
-標準エラー出力を確認してください。登録を確認できなくても、未登録とみなしたり自動で削除したり
-しません。この指示があってもエディターが接続中とは限りません。利用する前に
+削除しようとします。登録が拒否された場合や登録結果を確認できない場合は、ブリッジの標準エラー出力に
+報告されます。Close 時の削除エラーは ACP の Close 応答で返されます。切断時に削除エラーが
+起きた場合は、ブリッジが標準エラー出力に報告し、非ゼロの終了ステータスで終了します。
+登録を確認できなくても、未登録とみなしたり自動で削除したりしません。この指示があってもエディターが接続中とは限りません。利用する前に
 `shellboy-editor ping` で確認してください。
 
 Run `shellboy-editor ping` from a Thread's shell. While a local ACP session
