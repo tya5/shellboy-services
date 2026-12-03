@@ -1930,12 +1930,17 @@ for line in sys.stdin:
                 '--id', missing[0]['id'], '--registration', missing[0]['registration_id'])
             tx('session/close', dict(sessionId=missing_thread), 'missing-registration-close')
             assert rx()['id'] == 'missing-registration-close'
+            def editor_layers(thread):
+                return [item for item in cli('layer', 'list', '--thread', thread)['items']
+                        if item['owner'] == 'shellboy-acp']
+
             # Core has committed the add, but the opening effect does not yet have its ID.
             # Close must retire that exact operation without stalling unrelated ACP requests.
             opening_thread = cli('thread', 'create', '--cwd', str(project))['thread_id']
             ready, release = arm('layer-add-receipt')
             tx('session/resume', dict(sessionId=opening_thread, cwd=str(project)), 'held-open')
             assert ready.get(timeout=10) == opening_thread
+            assert editor_layers(opening_thread)
             tx('session/close', dict(sessionId=opening_thread), 'held-close')
             tx('session/close', dict(sessionId=opening_thread), 'already-closing')
             frame = rx()
@@ -1945,11 +1950,11 @@ for line in sys.stdin:
             assert frame['id'] == 'held-open' and 'error' in frame, frame
             frame = rx()
             assert frame['id'] == 'held-close' and 'result' in frame, frame
-            assert not cli('layer', 'list', '--thread', opening_thread)['items']
+            assert not editor_layers(opening_thread)
 
             tx('session/new', dict(cwd=str(project), mcpServers=[]), 'eof-open')
             eof_thread = rx()['result']['sessionId']
-            assert cli('layer', 'list', '--thread', eof_thread)['items']
+            assert editor_layers(eof_thread)
             tx('session/new', dict(cwd=str(project), mcpServers=[]), 'eof-close-open')
             closing_thread = rx()['result']['sessionId']
             close_ready, close_release = arm('layer-remove')
@@ -1958,12 +1963,13 @@ for line in sys.stdin:
             ready, release = arm('layer-eof-add-receipt')
             tx('session/resume', dict(sessionId=opening_thread, cwd=str(project)), 'eof-held-open')
             assert ready.get(timeout=10) == opening_thread
+            assert editor_layers(opening_thread)
             acp.stdin.close()
             os.write(release, b'x')
             os.write(close_release, b'x')
             assert acp.wait(timeout=10) == 0
             for thread in (eof_thread, closing_thread, opening_thread):
-                assert not cli('layer', 'list', '--thread', thread)['items'], thread
+                assert not editor_layers(thread), thread
             print('ACP editor instruction layer lifecycle: 1 passed')
         targets = [json.loads(line) for line in interrupts.read_text().splitlines()]
         assert targets == [shell['turn_id'], stopped, slow, cancelled_question, admission_winner,
