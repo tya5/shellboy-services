@@ -74,3 +74,22 @@ pub(super) fn persist(block: &Value) -> Result<String> {
         .into_string()
         .map_err(|_| "Shellboy ACP image path is not UTF-8".into())
 }
+
+pub(super) fn storage_size() -> Result<u64> {
+    crate::storage::sum_directory(&directory()?, |name| {
+        name.split_once('.').is_some_and(|(digest, extension)| {
+            digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                && !extension.is_empty()
+                && extension.len() <= 127
+                && extension.as_bytes()[0].is_ascii_alphanumeric()
+                && !extension.ends_with('.')
+                && extension
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&b))
+        })
+    })
+    .map_err(|error| error.to_string())
+}

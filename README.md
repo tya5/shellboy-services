@@ -72,3 +72,23 @@ For Teams, see the [Azure Bot HTTPS setup and recovery guide](recipes/teams-chat
 
 For the ACP v1 editor bridge, see [Shellboy in Zed](docs/acp-zed.md) /
 [Zed で Shellboy を使う](docs/acp-zed.md).
+
+### Services storage
+
+Each binary reports only the state it writes. Sizes are logical bytes of the
+selected regular files; no command scans Core history or opens a Team database.
+
+```sh
+shellboy-acp storage status
+shellboy-chat storage status --config /path/to/chat.json [--teams]
+shellboy-trigger storage status --cursor /path/to/cursor.json
+shellboy-team storage status [--state-dir /path/to/state] [--submission-lock-dir /path/to/locks] [--database /path/to/directory.db]
+```
+
+Only chat has a removal command:
+` shellboy-chat storage remove checkpoints --config /path/to/chat.json --confirm `
+(add `--teams` for a Teams binding). Removing the checkpoint resets chat's replay
+boundary. The command refuses busy, unfinished, invalid or redirected state and
+leaves the lock file in place. ACP images, trigger cursors, and Team state are
+status-only because the binary cannot prove those files are no longer in use.
+Nothing is removed automatically by these commands.
