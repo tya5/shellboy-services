@@ -151,8 +151,13 @@ fn storage_command() -> std::io::Result<()> {
         (cfg.state_dir, "chat".into())
     };
     if remove {
-        state::remove_checkpoint(&dir, &stem)?;
-        println!("{}", json!({"checkpoints": {"bytes": 0, "removed": true}}));
+        let result = state::remove_checkpoint(&dir, &stem)?;
+        println!("{}", json!({"checkpoints": result}));
+        if result.failed() {
+            return Err(Error::other(
+                "Checkpoint removal incomplete; see per-path result",
+            ));
+        }
     } else {
         let bytes = state::checkpoint_size(&dir, &stem)?;
         println!(

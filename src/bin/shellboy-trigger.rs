@@ -81,13 +81,37 @@ fn load_cursor(path: &Path) -> io::Result<Cursor> {
     }
 }
 
+fn cursor_next(path: &Path) -> PathBuf {
+    storage::append(path, ".next")
+}
+
+fn cursor_file_size(path: &Path) -> io::Result<u64> {
+    use std::path::Component;
+    let absolute = if path.is_absolute() {
+        path.to_owned()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut resolved = PathBuf::new();
+    for component in absolute.components() {
+        if component == Component::ParentDir {
+            // Do not normalize away a redirect or a missing component before '..'.
+            if !storage::directory(&resolved)? {
+                return Ok(0);
+            }
+            resolved.pop();
+        } else {
+            resolved.push(component.as_os_str());
+        }
+    }
+    Ok(storage::file_size(&resolved)?.unwrap_or(0))
+}
+
 fn save_cursor(path: &Path, cursor: &Cursor) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let mut temp = path.as_os_str().to_owned();
-    temp.push(".next");
-    let temp = PathBuf::from(temp);
+    let temp = cursor_next(path);
     let mut file = fs::File::create(&temp)?;
     serde_json::to_writer(&mut file, cursor).map_err(io::Error::other)?;
     file.write_all(b"\n")?;
@@ -183,11 +207,9 @@ fn main() -> std::process::ExitCode {
         let args = Storage::parse_from(
             std::iter::once("shellboy-trigger storage".into()).chain(std::env::args_os().skip(2)),
         );
-        let size = storage::file_size(&args.cursor).and_then(|cursor| {
-            let next = storage::file_size(&storage::append(&args.cursor, ".next"))?;
-            Ok(cursor.unwrap_or(0).saturating_add(next.unwrap_or(0)))
-        });
-        return match size {
+        return match cursor_file_size(&args.cursor)
+            .and_then(|size| Ok(size.saturating_add(cursor_file_size(&cursor_next(&args.cursor))?)))
+        {
             Ok(bytes) => {
                 println!(
                     "{}",

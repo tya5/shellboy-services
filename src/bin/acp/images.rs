@@ -22,34 +22,34 @@ fn directory() -> Result<PathBuf> {
         .join("shellboy-acp/images"))
 }
 
+fn canonical_extension(subtype: &str) -> Option<String> {
+    if subtype.len() > 127
+        || !subtype
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        || subtype.ends_with('.')
+        || !subtype
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&b))
+    {
+        return None;
+    }
+    Some(match subtype.to_ascii_lowercase().as_str() {
+        "jpeg" => "jpg".into(),
+        "svg+xml" => "svg".into(),
+        other => other.into(),
+    })
+}
+
 pub(super) fn persist(block: &Value) -> Result<String> {
     let mime = string(block, "mimeType")?;
     let media_type = mime.split(';').next().unwrap_or_default().trim();
-    let (_, subtype) = media_type
+    let extension = media_type
         .split_once('/')
-        .filter(|(kind, subtype)| {
-            kind.eq_ignore_ascii_case("image")
-                && subtype.len() <= 127
-                && subtype
-                    .as_bytes()
-                    .first()
-                    .is_some_and(u8::is_ascii_alphanumeric)
-                && !subtype.ends_with('.')
-                && subtype.bytes().all(|b| {
-                    b.is_ascii_alphanumeric()
-                        || matches!(
-                            b,
-                            b'!' | b'#' | b'$' | b'&' | b'^' | b'_' | b'.' | b'+' | b'-'
-                        )
-                })
-        })
+        .filter(|(kind, _)| kind.eq_ignore_ascii_case("image"))
+        .and_then(|(_, subtype)| canonical_extension(subtype))
         .ok_or("Invalid image MIME type")?;
-    let subtype = subtype.to_ascii_lowercase();
-    let extension = match subtype.as_str() {
-        "jpeg" => "jpg",
-        "svg+xml" => "svg",
-        other => other,
-    };
     let bytes = STANDARD
         .decode(string(block, "data")?)
         .map_err(|_| "Invalid image base64")?;
@@ -82,13 +82,7 @@ pub(super) fn storage_size() -> Result<u64> {
                 && digest
                     .bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                && !extension.is_empty()
-                && extension.len() <= 127
-                && extension.as_bytes()[0].is_ascii_alphanumeric()
-                && !extension.ends_with('.')
-                && extension
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&b))
+                && canonical_extension(extension).as_deref() == Some(extension)
         })
     })
     .map_err(|error| error.to_string())
