@@ -240,7 +240,7 @@ enum Session {
     Closing,
     Opening {
         generation: Arc<u64>,
-        _detach: oneshot::Sender<()>,
+        phase: OpeningPhase,
     },
     Open {
         generation: Arc<u64>,
@@ -256,6 +256,12 @@ enum Session {
         #[cfg(any(unix, windows))]
         editor_layer: Option<EditorLayer>,
     },
+}
+
+enum OpeningPhase {
+    Preparing { _detach: oneshot::Sender<()> },
+    Transition,
+    Retiring(Value),
 }
 
 impl Session {
@@ -287,12 +293,11 @@ impl Session {
         }
     }
 
-    fn open(
+    async fn open(
         generation: Arc<u64>,
         cwd: PathBuf,
         models: models::Publisher,
         #[cfg(any(unix, windows))] context: editor::Session,
-        #[cfg(any(unix, windows))] editor_layer: Option<EditorLayer>,
     ) -> (Self, bool) {
         #[cfg(any(unix, windows))]
         let replies = context.calls.scope(*generation);
@@ -310,6 +315,16 @@ impl Session {
         };
         #[cfg(any(unix, windows))]
         let unavailable = editor.is_none();
+        #[cfg(any(unix, windows))]
+        let editor_layer = if !unavailable
+            && (context.caps.terminal
+                || context.identified_plan
+                || (context.root.is_some() && (context.caps.read || context.caps.write)))
+        {
+            add_editor_layer(&context.args, &context.thread, *generation).await
+        } else {
+            None
+        };
         #[cfg(not(any(unix, windows)))]
         let unavailable = false;
         (
@@ -440,13 +455,6 @@ struct Client {
 
 type ProjectRoot = Option<PathBuf>;
 
-impl Client {
-    #[cfg(any(unix, windows))]
-    fn has_editor_channel(&self) -> bool {
-        self.fs.read || self.fs.write || self.fs.terminal || self.identified_plan
-    }
-}
-
 struct SessionPaths {
     cwd: PathBuf,
     root: ProjectRoot,
@@ -476,6 +484,8 @@ enum Effect {
     Initialize(Value, Result<Client>),
     Open(Value, Arc<u64>, Result<(String, SessionPaths)>),
     Attach(Value, String, u64, Result<SessionPaths>),
+    Opened(Value, String, u64, Session, Option<(Output, Value)>, bool),
+    Reattach(Value, String, u64, Value, bool),
     Close(Value, String),
     Prompt(Value, String, u64, prompt::Outcome<Value>),
     ValidateModel(Value, String, u64, String, models::ModelResult<Vec<String>>),
@@ -558,13 +568,22 @@ async fn serve(args: Args, out: Output) -> Result<()> {
     let mut generation_counter = 0;
     #[cfg(any(unix, windows))]
     let calls = editor::Calls::default();
-    let enter_open =
-        |sessions: &mut HashMap<String, Session>,
-         generation: &Arc<u64>,
-         thread: &str,
-         paths: SessionPaths,
-         client: &Client,
-         #[cfg(any(unix, windows))] editor_layer: Option<EditorLayer>| {
+    // These effects own an acquired channel or a potentially committed layer.
+    // Unlike preflight and prompt work, they must be joined on disconnect.
+    let mut transitions = JoinSet::new();
+    let begin_open = |transitions: &mut JoinSet<Effect>,
+                      id,
+                      generation: Arc<u64>,
+                      thread: String,
+                      paths,
+                      client: &Client,
+                      is_new| {
+        let args = args.clone();
+        let out = out.scoped(&generation);
+        let notices = client.notices;
+        #[cfg(any(unix, windows))]
+        let (calls, caps, identified_plan) = (calls.clone(), client.fs, client.identified_plan);
+        transitions.spawn(async move {
             let SessionPaths {
                 cwd,
                 root,
@@ -572,38 +591,58 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                 mcp,
             } = paths;
             #[cfg(not(any(unix, windows)))]
-            let _ = (thread, root, client);
-            let publisher =
-                models::Publisher::new(args.clone(), thread.into(), out.scoped(generation));
+            let _ = root;
+            let publisher = models::Publisher::new(args.clone(), thread.clone(), out.clone());
+            let g = *generation;
             let (session, unavailable) = Session::open(
-                generation.clone(),
+                generation,
                 cwd.clone(),
                 publisher,
                 #[cfg(any(unix, windows))]
                 editor::Session {
-                    thread: thread.into(),
-                    args: args.clone(),
+                    thread: thread.clone(),
+                    args,
                     cwd,
                     terminals: Arc::default(),
                     root,
-                    out: out.scoped(generation),
-                    calls: calls.clone(),
-                    caps: client.fs,
-                    identified_plan: client.identified_plan,
+                    out: out.clone(),
+                    calls,
+                    caps,
+                    identified_plan,
                     #[cfg(unix)]
                     mcp,
                 },
-                #[cfg(any(unix, windows))]
-                editor_layer,
-            );
-            sessions.insert(thread.into(), session);
-            unavailable.then(|| {
-                (
-                    out.scoped(generation),
-                    editor_notice(thread, client.notices),
-                )
-            })
-        };
+            )
+            .await;
+            let notice = unavailable.then(|| (out, editor_notice(&thread, notices)));
+            Effect::Opened(id, thread, g, session, notice, is_new)
+        });
+    };
+    let prepare_attach = |effects: &mut JoinSet<Effect>,
+                          id,
+                          thread: String,
+                          generation: &Arc<u64>,
+                          p: Value,
+                          load,
+                          notices| {
+        let (watch, detached) = oneshot::channel();
+        let out = out.scoped(generation);
+        let g = **generation;
+        let args = args.clone();
+        effects.spawn(async move {
+            let result = tokio::select! {
+                _ = detached => Err("ACP session closed".into()),
+                result = async {
+                    let cwd = lifecycle::existing(&args, &p, &thread).await?;
+                    if load { lifecycle::replay(&args, &out, &thread, notices).await?; }
+                    Ok(SessionPaths { cwd, root: project_root(&p).await, #[cfg(unix)] mcp: shellboy_cgi::session_mcp::empty_reply() })
+                } => result,
+            };
+            Effect::Attach(id, thread, g, result)
+        });
+        OpeningPhase::Preparing { _detach: watch }
+    };
+    let result = async {
     loop {
         let mut line = Vec::new();
         let read = async {
@@ -617,7 +656,13 @@ async fn serve(args: Args, out: Output) -> Result<()> {
         let n = loop {
             tokio::select! {
                 read = &mut read => break read.map_err(|_| "ACP input failed")?,
-                done = effects.join_next(), if !effects.is_empty() => {
+                _ = out.tx.closed() => return Err("ACP output closed".into()),
+                done = async {
+                    tokio::select! {
+                        done = effects.join_next(), if !effects.is_empty() => done,
+                        done = transitions.join_next(), if !transitions.is_empty() => done,
+                    }
+                }, if !effects.is_empty() || !transitions.is_empty() => {
                     let mut initial_selector = None;
                     let (id, result) = match done.expect("nonempty").map_err(|_| "ACP effect task failed")? {
                         Effect::Initialize(id, result) => {
@@ -629,36 +674,64 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                         }
                         Effect::Open(id, generation, result) => match result {
                             Ok((thread, paths)) => {
-                                #[cfg(any(unix, windows))]
-                                let editor_layer = if client.as_ref().is_some_and(Client::has_editor_channel) {
-                                    add_editor_layer(&args, &thread, *generation).await
-                                } else { None };
-                                let notice = enter_open(&mut sessions, &generation, &thread, paths, client.as_ref().expect("initialized"), #[cfg(any(unix, windows))] editor_layer);
-                                initial_selector = Some((thread.clone(), notice));
-                                (id, Ok(json!({"sessionId":thread})))
+                                sessions.insert(thread.clone(), Session::Opening {
+                                    generation: generation.clone(), phase: OpeningPhase::Transition,
+                                });
+                                begin_open(&mut transitions, id, generation, thread, paths, client.as_ref().expect("initialized"), true);
+                                continue;
                             }
                             Err(error) => (id, Err(error)),
                         },
                         Effect::Attach(id, thread, g, result) => {
-                            let Some(Session::Opening { generation, .. }) = sessions.get(&thread).filter(|session| matches!(session, Session::Opening { generation, .. } if **generation == g)) else {
+                            let Some(Session::Opening { generation, phase }) = sessions.get_mut(&thread).filter(|session| matches!(session, Session::Opening { generation, .. } if **generation == g)) else {
                                 send(&out, response(id, Err("ACP session closed".into()))).await?;
                                 continue;
                             };
                             match result {
                                 Ok(paths) => {
-                                    let generation = generation.clone();
-                                    #[cfg(any(unix, windows))]
-                                    let editor_layer = if client.as_ref().is_some_and(Client::has_editor_channel) {
-                                        add_editor_layer(&args, &thread, *generation).await
-                                    } else { None };
-                                    let notice = enter_open(&mut sessions, &generation, &thread, paths, client.as_ref().expect("initialized"), #[cfg(any(unix, windows))] editor_layer);
-                                    initial_selector = Some((thread, notice));
-                                    (id, Ok(json!({})))
+                                    *phase = OpeningPhase::Transition;
+                                    begin_open(&mut transitions, id, generation.clone(), thread, paths, client.as_ref().expect("initialized"), false);
+                                    continue;
                                 }
                                 Err(error) => {
                                     sessions.remove(&thread);
                                     (id, Err(error))
                                 }
+                            }
+                        }
+                        Effect::Reattach(id, thread, g, params, load) => {
+                            let Some(Session::Opening { generation, phase }) = sessions.get_mut(&thread) else {
+                                unreachable!("replacement retains its reservation until retirement");
+                            };
+                            debug_assert_eq!(**generation, g);
+                            if let OpeningPhase::Retiring(close_id) = phase {
+                                let close_id = close_id.clone();
+                                sessions.remove(&thread);
+                                send(&out, response(close_id, Ok(json!({})))).await?;
+                                (id, Err("ACP session closed".into()))
+                            } else {
+                                *phase = prepare_attach(&mut effects, id, thread, generation, params, load, client.as_ref().expect("initialized").notices);
+                                continue;
+                            }
+                        }
+                        Effect::Opened(id, thread, g, session, notice, is_new) => {
+                            let Some(Session::Opening { generation, phase }) = sessions.get(&thread) else {
+                                unreachable!("opened effect retains its reservation until retirement");
+                            };
+                            debug_assert_eq!(**generation, g);
+                            if let OpeningPhase::Retiring(close_id) = phase {
+                                let close_id = close_id.clone();
+                                sessions.insert(thread.clone(), Session::Closing);
+                                transitions.spawn(async move {
+                                    session.close().await;
+                                    Effect::Close(close_id, thread)
+                                });
+                                (id, Err("ACP session closed".into()))
+                            } else {
+                                let reply = if is_new { json!({"sessionId":thread}) } else { json!({}) };
+                                sessions.insert(thread.clone(), session);
+                                initial_selector = Some((thread, notice));
+                                (id, Ok(reply))
                             }
                         }
                         Effect::ValidateModel(id, thread, g, target, validated) => {
@@ -832,36 +905,22 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                 }
                 Ok(thread) => {
                     let thread = thread.to_owned();
-                    let (watch, detached) = oneshot::channel();
                     generation += 1;
                     let g = generation;
                     let next = Arc::new(g);
-                    let out = out.scoped(&next);
-                    let previous = sessions.insert(
-                        thread.clone(),
-                        Session::Opening {
-                            generation: next,
-                            _detach: watch,
-                        },
-                    );
-                    let args = args.clone();
                     let p = p.clone();
                     let load = method == "session/load";
-                    let notices = client.as_ref().expect("initialized").notices;
-                    effects.spawn(async move {
-                        if let Some(previous) = previous {
+                    let phase = if let Some(previous) = sessions.remove(&thread) {
+                        let thread = thread.clone();
+                        transitions.spawn(async move {
                             previous.close().await;
-                        }
-                        let result = tokio::select! {
-                            _ = detached => Err("ACP session closed".into()),
-                            result = async {
-                                let cwd = lifecycle::existing(&args, &p, &thread).await?;
-                                if load { lifecycle::replay(&args, &out, &thread, notices).await?; }
-                                Ok(SessionPaths { cwd, root: project_root(&p).await, #[cfg(unix)] mcp: shellboy_cgi::session_mcp::empty_reply() })
-                            } => result,
-                        };
-                        Effect::Attach(id, thread, g, result)
-                    });
+                            Effect::Reattach(id, thread, g, p, load)
+                        });
+                        OpeningPhase::Transition
+                    } else {
+                        prepare_attach(&mut effects, id, thread.clone(), &next, p, load, client.as_ref().expect("initialized").notices)
+                    };
+                    sessions.insert(thread, Session::Opening { generation: next, phase });
                     continue;
                 }
             },
@@ -873,14 +932,22 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                         continue;
                     }
                 };
-                if matches!(sessions.get(thread), Some(Session::Closing)) {
-                    send(&out, response(id, Err("Session is closing".into()))).await?;
-                    continue;
+                match sessions.get_mut(thread) {
+                    Some(Session::Closing | Session::Opening { phase: OpeningPhase::Retiring(_), .. }) => {
+                        send(&out, response(id, Err("Session is closing".into()))).await?;
+                        continue;
+                    }
+                    Some(Session::Opening { phase: phase @ OpeningPhase::Transition, .. }) => {
+                        // Do not cancel a possibly committed add before its exact ID arrives.
+                        *phase = OpeningPhase::Retiring(id);
+                        continue;
+                    }
+                    _ => {}
                 }
                 if let Some(closed @ Session::Open { .. }) = sessions.remove(thread) {
                     sessions.insert(thread.into(), Session::Closing);
                     let thread = thread.to_owned();
-                    effects.spawn(async move {
+                    transitions.spawn(async move {
                         closed.close().await;
                         Effect::Close(id, thread)
                     });
@@ -1008,6 +1075,33 @@ async fn serve(args: Args, out: Output) -> Result<()> {
         };
         send(&out, response(id, result)).await?;
     }
+    }.await;
+    #[cfg(any(unix, windows))]
+    calls.disconnect();
+    effects.abort_all();
+    prompts.abort_all();
+    let mut closing = JoinSet::new();
+    for (_, session) in sessions.drain() {
+        if matches!(session, Session::Open { .. }) {
+            closing.spawn(session.close());
+        }
+    }
+    let mut retirement = Ok(());
+    while let Some(effect) = transitions.join_next().await {
+        match effect {
+            Ok(Effect::Opened(_, _, _, session, _, _)) => {
+                closing.spawn(session.close());
+            }
+            Ok(_) => {}
+            Err(_) => retirement = Err("ACP session transition failed".into()),
+        }
+    }
+    while let Some(closed) = closing.join_next().await {
+        if closed.is_err() {
+            retirement = Err("ACP session retirement failed".into());
+        }
+    }
+    result.and(retirement)
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -1018,7 +1112,7 @@ async fn main() {
         std::process::exit(2);
     }
     let (tx, rx) = mpsc::channel(32);
-    if let Err(error) = tokio::try_join!(
+    let (service, writer) = tokio::join!(
         serve(
             args,
             Output {
@@ -1027,7 +1121,8 @@ async fn main() {
             }
         ),
         write_output(tokio::io::stdout(), rx)
-    ) {
+    );
+    if let Err(error) = writer.and(service) {
         eprintln!("{error}");
         std::process::exit(1);
     }

@@ -26,7 +26,13 @@ pub(super) struct Calls(Arc<Pending>);
 #[derive(Default)]
 struct Pending {
     next: AtomicU64,
-    replies: Mutex<HashMap<String, Reply>>,
+    replies: Mutex<Replies>,
+}
+
+#[derive(Default)]
+struct Replies {
+    disconnected: bool,
+    pending: HashMap<String, Reply>,
 }
 
 struct Reply {
@@ -47,6 +53,7 @@ impl Drop for ReplyScope {
             .replies
             .lock()
             .unwrap()
+            .pending
             .retain(|_, reply| reply.generation != self.generation);
     }
 }
@@ -126,6 +133,12 @@ impl Operation {
 }
 
 impl Calls {
+    pub(super) fn disconnect(&self) {
+        let mut replies = self.0.replies.lock().unwrap();
+        replies.disconnected = true;
+        replies.pending.clear();
+    }
+
     pub(super) fn scope(&self, generation: u64) -> ReplyScope {
         ReplyScope {
             calls: self.clone(),
@@ -136,7 +149,7 @@ impl Calls {
     pub(super) fn route_response(&self, msg: &mut Value, raw: &[u8]) -> bool {
         let reply = msg["id"]
             .as_str()
-            .and_then(|id| self.0.replies.lock().unwrap().remove(id));
+            .and_then(|id| self.0.replies.lock().unwrap().pending.remove(id));
         if let Some(reply) = reply {
             let result = if msg["jsonrpc"] == "2.0" && reply.operation.response_fits(raw, msg) {
                 match (msg.get("result").is_some(), msg.get("error")) {
@@ -169,15 +182,18 @@ impl Calls {
         let (tx, rx) = oneshot::channel();
         {
             let mut replies = self.0.replies.lock().unwrap();
+            if replies.disconnected {
+                return Err("no_editor");
+            }
             if matches!(operation, Operation::Read | Operation::Write)
-                && replies.values().any(|reply| {
+                && replies.pending.values().any(|reply| {
                     reply.generation == *live
                         && matches!(reply.operation, Operation::Read | Operation::Write)
                 })
             {
                 return Err("editor_busy");
             }
-            replies.insert(
+            replies.pending.insert(
                 id.clone(),
                 Reply {
                     generation: *live,
@@ -211,7 +227,13 @@ struct CancelTerminalCall<'a> {
 impl Drop for CancelTerminalCall<'_> {
     fn drop(&mut self) {
         if self.remove {
-            self.calls.0.replies.lock().unwrap().remove(&self.id);
+            self.calls
+                .0
+                .replies
+                .lock()
+                .unwrap()
+                .pending
+                .remove(&self.id);
         }
     }
 }
