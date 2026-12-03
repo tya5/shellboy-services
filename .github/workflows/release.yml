@@ -7,22 +7,42 @@ permissions:
 env:
   RUST_TOOLCHAIN: 1.99.1
 jobs:
+  notices:
+    runs-on: ubuntu-22.04
+    outputs:
+      matrix: ${{ steps.targets.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Read the release target inventory
+        id: targets
+        run: echo "matrix=$(jq -ce . .github/services-release-targets.json)" >> "$GITHUB_OUTPUT"
+      - name: Generate notices from the exact release graph
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          mkdir release-notices
+          sh scripts/generate-third-party-notices.sh release-notices/THIRD-PARTY-NOTICES.html
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: third-party-notices
+          path: release-notices/THIRD-PARTY-NOTICES.html
+          if-no-files-found: error
   build:
+    needs: notices
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: macos-latest
-            target: aarch64-apple-darwin
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-          - os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
+      matrix: ${{ fromJSON(needs.notices.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: third-party-notices
+          path: release-notices
       - name: Build all binaries
         env:
           TARGET: ${{ matrix.target }}
@@ -45,15 +65,15 @@ jobs:
           while IFS= read -r bin; do
             cp "target/$TARGET/release/$bin$suffix" package/
           done < "$RUNNER_TEMP/services-bins.txt"
-          cp LICENSE package/
-          tar -czf "dist/shellboy-services-$TARGET.tar.gz" -C package .
+          cp LICENSE release-notices/THIRD-PARTY-NOTICES.html package/
+          (cd package && tar -czf "../dist/shellboy-services-$TARGET.tar.gz" *)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: ${{ matrix.target }}
+          name: services-bin-${{ matrix.target }}
           path: dist/*.tar.gz
           if-no-files-found: error
   draft:
-    needs: build
+    needs: [build, notices]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -63,16 +83,24 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
+          pattern: services-bin-*
           path: dist
           merge-multiple: true
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: third-party-notices
+          path: release-notices
       - name: Package recipes and checksums
         run: |
-          tar -czf dist/shellboy-services-recipes.tar.gz LICENSE README.md docs recipes
-          cd dist
-          sha256sum shellboy-services-aarch64-apple-darwin.tar.gz \
-            shellboy-services-x86_64-pc-windows-msvc.tar.gz \
-            shellboy-services-x86_64-unknown-linux-gnu.tar.gz \
-            shellboy-services-recipes.tar.gz > SHA256SUMS
+          cp release-notices/THIRD-PARTY-NOTICES.html .
+          tar -czf dist/shellboy-services-recipes.tar.gz LICENSE README.md docs recipes THIRD-PARTY-NOTICES.html
+          targets=$(jq -er '.include[].target' .github/services-release-targets.json)
+          assets=()
+          for target in $targets; do assets+=("shellboy-services-$target.tar.gz"); done
+          assets+=(shellboy-services-recipes.tar.gz)
+          test "$(find dist -maxdepth 1 -type f | wc -l)" -eq "${#assets[@]}"
+          (cd dist && python3 -B ../scripts/verify-release-notice.py ../THIRD-PARTY-NOTICES.html "${assets[@]}" &&
+            sha256sum "${assets[@]}" > SHA256SUMS)
       - name: Create draft release
         env:
           GH_TOKEN: ${{ github.token }}

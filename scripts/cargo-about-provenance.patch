@@ -1,0 +1,35 @@
+--- a/src/generate.rs
++++ b/src/generate.rs
+@@ -12,0 +13 @@
++    pub requirement: String,
+@@ -67,0 +69 @@
++    pub selected_requirements: BTreeMap<String, Vec<String>>,
+@@ -80,0 +83,4 @@
++    let selected_requirements = nfos.iter().zip(resolved).filter_map(|(nfo, resolution)| {
++        let resolution = resolution.as_ref()?;
++        Some((nfo.krate.id.to_string(), resolution.licenses.iter().map(ToString::to_string).collect()))
++    }).collect();
+@@ -117 +123 @@
+-                                                if did != id { return None; }
++                                                if did != id || license.addition.is_some() { return None; }
+@@ -121 +127,5 @@
+-                                                    req.req.license.id().is_some_and(|did| did == *id)
++                                                    if license.addition.is_some() {
++                                                        req.req == *license
++                                                    } else {
++                                                        req.req.license.id().is_some_and(|did| did == *id)
++                                                    }
+@@ -210 +220,2 @@
+-                license_texts
++                let requirement = license.to_string();
++                license_texts.into_iter().map(move |text| (text, requirement.clone()))
+@@ -213 +224,2 @@
+-            for license in license_iter {
++            for (license, requirement) in license_iter {
++                let path = license.source_path.clone();
+@@ -221 +233,2 @@
+-                    path: None,
++                    path,
++                    requirement,
+@@ -278,0 +292 @@
++        selected_requirements,
