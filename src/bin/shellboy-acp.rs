@@ -331,16 +331,23 @@ enum AfterRetirement {
 
 fn start_retirement(
     slot: &mut Session,
-    session: Session,
+    opened: Option<Session>,
     thread: String,
     next: AfterRetirement,
     transitions: &mut JoinSet<Effect>,
 ) {
-    let Session::Open { generation, .. } = &session else {
-        unreachable!("only acquired sessions retire")
+    let generation = match opened.as_ref().unwrap_or(slot) {
+        Session::Open { generation, .. } => **generation,
+        _ => unreachable!("only acquired sessions retire"),
     };
-    let generation = **generation;
-    *slot = Session::Closing { generation, next };
+    let closing = Session::Closing { generation, next };
+    let session = match opened {
+        Some(session) => {
+            *slot = closing;
+            session
+        }
+        None => std::mem::replace(slot, closing),
+    };
     transitions.spawn(async move { Effect::Retired(thread, generation, session.close().await) });
 }
 
@@ -815,7 +822,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                             debug_assert_eq!(**generation, g);
                             if let OpeningPhase::Retiring(close_id) = phase {
                                 let close_id = close_id.clone();
-                                start_retirement(sessions.get_mut(&thread).expect("opening reservation"), session, thread.clone(), AfterRetirement::Reply(close_id), &mut transitions);
+                                start_retirement(sessions.get_mut(&thread).expect("opening reservation"), Some(session), thread.clone(), AfterRetirement::Reply(close_id), &mut transitions);
                                 (id, Err("ACP session closed".into()))
                             } else {
                                 let reply = if is_new { json!({"sessionId":thread}) } else { json!({}) };
@@ -1020,8 +1027,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                     match sessions.entry(thread.clone()) {
                         std::collections::hash_map::Entry::Occupied(mut entry) => {
                             // Only Open can reach replacement after the admission checks.
-                            let previous = entry.insert(Session::Opening { generation: next.clone(), phase: OpeningPhase::Transition });
-                            start_retirement(entry.get_mut(), previous, thread, AfterRetirement::Replace { id, generation: next, params, load, close: None }, &mut transitions);
+                            start_retirement(entry.get_mut(), None, thread, AfterRetirement::Replace { id, generation: next, params, load, close: None }, &mut transitions);
                         }
                         std::collections::hash_map::Entry::Vacant(entry) => {
                             let phase = prepare_attach(&mut effects, id, thread, &next, params, load, client.as_ref().expect("initialized").notices);
@@ -1060,10 +1066,8 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                     _ => {}
                 }
                 if let std::collections::hash_map::Entry::Occupied(mut entry) = sessions.entry(thread.into()) {
-                    if let Session::Open { generation, .. } = entry.get() {
-                        let placeholder = Session::Opening { generation: generation.clone(), phase: OpeningPhase::Transition };
-                        let session = entry.insert(placeholder);
-                        start_retirement(entry.get_mut(), session, thread.into(), AfterRetirement::Reply(id), &mut transitions);
+                    if matches!(entry.get(), Session::Open { .. }) {
+                        start_retirement(entry.get_mut(), None, thread.into(), AfterRetirement::Reply(id), &mut transitions);
                         continue;
                     }
                     entry.remove();
@@ -1205,24 +1209,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
         .collect();
     for thread in open_threads {
         let slot = sessions.get_mut(&thread).expect("open reservation");
-        let Session::Open { generation, .. } = slot else {
-            unreachable!()
-        };
-        let generation = generation.clone();
-        let session = std::mem::replace(
-            slot,
-            Session::Opening {
-                generation,
-                phase: OpeningPhase::Transition,
-            },
-        );
-        start_retirement(
-            slot,
-            session,
-            thread,
-            AfterRetirement::Drain,
-            &mut transitions,
-        );
+        start_retirement(slot, None, thread, AfterRetirement::Drain, &mut transitions);
     }
     while let Some(effect) = transitions.join_next().await {
         match effect {
@@ -1230,7 +1217,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                 let slot = sessions.get_mut(&thread).expect("opening reservation");
                 start_retirement(
                     slot,
-                    session,
+                    Some(session),
                     thread,
                     AfterRetirement::Drain,
                     &mut transitions,
