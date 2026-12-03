@@ -392,11 +392,12 @@ def hold(name, value):
         release.read(1)
     return True
 if argv[2:4] == ['layer', 'add']:
-    for gate in ('layer-add-receipt', 'layer-eof-add-receipt'):
+    for gate in ('layer-add-receipt', 'layer-eof-add-receipt', 'layer-lost-add-receipt'):
         if (gates / gate).exists():
             result = subprocess.run([core, *argv], stdout=subprocess.PIPE)
             hold(gate, argv[argv.index('--thread') + 1])
-            sys.stdout.buffer.write(result.stdout)
+            if gate != 'layer-lost-add-receipt':
+                sys.stdout.buffer.write(result.stdout)
             sys.exit(result.returncode)
 if argv[2:4] == ['thread', 'create'] and (gates / 'new-create-receipt').exists():
     result = subprocess.run([core, *argv], stdout=subprocess.PIPE, check=True)
@@ -721,9 +722,7 @@ os.execv(core, [core, *argv])
         assert refused['error']['data'] == rejected['error'], refused
         assert refused['error']['message'] == rejected['error']['message'], refused
         assert not model_selectors(read_model_update(target['sessionId']))
-        tx('session/close', target, 'close-deleted-thread')
-        refused = output.get(timeout=35)
-        assert refused['id'] == 'close-deleted-thread' and 'error' in refused, refused
+        model_request('session/close', target)
         print('ACP model select: 1 passed (Core catalogue, next prompt, refusals, lost receipt, latest selector, catalogue outage)')
         if mcp:
             fixture = pathlib.Path(tmp) / 'acp-mcp-fixture.py'
@@ -1851,7 +1850,7 @@ for line in sys.stdin:
             assert resumed['id'] == 'terminal-resume' and 'result' in resumed, resumed
             print('ACP native terminal (retirement despite Kill refusal): 1 passed')
         acp.stdin.close()
-        assert acp.wait(timeout=10) == 1  # The deleted Thread refused retirement.
+        assert acp.wait(timeout=10) == 0
         if editor:
             # A separate client advertises no terminal capability in the normal run.
             acp = subprocess.Popen([bridge, '--shellboy', str(adapter), '--data-dir', str(data)],
@@ -2014,6 +2013,17 @@ for line in sys.stdin:
             tx('session/close', dict(sessionId=failed_thread), 'failed-retirement-close')
             frame = rx()
             assert frame['id'] == 'failed-retirement-close' and 'error' in frame, frame
+            ready, release = arm('layer-lost-add-receipt')
+            tx('session/resume', dict(sessionId=opening_thread, cwd=str(project)), 'lost-add-open')
+            assert ready.get(timeout=10) == opening_thread
+            unknown_registration, = [item['registration_id'] for item in editor_layers(opening_thread)]
+            os.write(release, b'x')
+            frame = rx()
+            assert frame['id'] == 'lost-add-open' and 'result' in frame, frame
+            tx('session/close', dict(sessionId=opening_thread), 'lost-add-close')
+            frame = rx()
+            assert frame['id'] == 'lost-add-close' and 'error' in frame, frame
+            assert [item['registration_id'] for item in editor_layers(opening_thread)] == [unknown_registration]
             acp.stdin.close()
             assert acp.wait(timeout=10) == 1
             assert [item['registration_id'] for item in editor_layers(failed_thread)] == [registration]
