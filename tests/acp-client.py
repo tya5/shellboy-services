@@ -392,11 +392,11 @@ def hold(name, value):
         release.read(1)
     return True
 if argv[2:4] == ['layer', 'add']:
-    for gate in ('layer-add-receipt', 'layer-eof-add-receipt', 'layer-lost-add-receipt'):
+    for gate in ('layer-add-receipt', 'layer-eof-add-receipt', 'layer-lost-add-receipt', 'layer-eof-lost-add-receipt'):
         if (gates / gate).exists():
             result = subprocess.run([core, *argv], stdout=subprocess.PIPE)
             hold(gate, argv[argv.index('--thread') + 1])
-            if gate != 'layer-lost-add-receipt':
+            if gate in ('layer-add-receipt', 'layer-eof-add-receipt'):
                 sys.stdout.buffer.write(result.stdout)
             sys.exit(result.returncode)
 if argv[2:4] == ['thread', 'create'] and (gates / 'new-create-receipt').exists():
@@ -2013,6 +2013,18 @@ for line in sys.stdin:
             tx('session/close', dict(sessionId=failed_thread), 'failed-retirement-close')
             frame = rx()
             assert frame['id'] == 'failed-retirement-close' and 'error' in frame, frame
+            acp.stdin.close()
+            assert acp.wait(timeout=10) == 1
+            assert [item['registration_id'] for item in editor_layers(failed_thread)] == [registration]
+
+            def fresh_layer_bridge():
+                return subprocess.Popen([bridge, '--shellboy', str(adapter), '--data-dir', str(data)],
+                                        env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+            acp = fresh_layer_bridge()
+            output = lines(acp.stdout)
+            tx('initialize', dict(protocolVersion=1, clientCapabilities={'terminal': True}), 'lost-close-init')
+            assert 'result' in rx()
             ready, release = arm('layer-lost-add-receipt')
             tx('session/resume', dict(sessionId=opening_thread, cwd=str(project)), 'lost-add-open')
             assert ready.get(timeout=10) == opening_thread
@@ -2026,7 +2038,21 @@ for line in sys.stdin:
             assert [item['registration_id'] for item in editor_layers(opening_thread)] == [unknown_registration]
             acp.stdin.close()
             assert acp.wait(timeout=10) == 1
-            assert [item['registration_id'] for item in editor_layers(failed_thread)] == [registration]
+            acp = fresh_layer_bridge()
+            output = lines(acp.stdout)
+            tx('initialize', dict(protocolVersion=1, clientCapabilities={'terminal': True}), 'lost-eof-init')
+            assert 'result' in rx()
+            eof_unknown_thread = cli('thread', 'create', '--cwd', str(project))['thread_id']
+            ready, release = arm('layer-eof-lost-add-receipt')
+            tx('session/resume', dict(sessionId=eof_unknown_thread, cwd=str(project)), 'lost-eof-open')
+            assert ready.get(timeout=10) == eof_unknown_thread
+            eof_registration, = [item['registration_id'] for item in editor_layers(eof_unknown_thread)]
+            os.write(release, b'x')
+            frame = rx()
+            assert frame['id'] == 'lost-eof-open' and 'result' in frame, frame
+            acp.stdin.close()
+            assert acp.wait(timeout=10) == 1
+            assert [item['registration_id'] for item in editor_layers(eof_unknown_thread)] == [eof_registration]
             print('ACP editor instruction layer lifecycle: 1 passed')
         targets = [json.loads(line) for line in interrupts.read_text().splitlines()]
         assert targets == [shell['turn_id'], stopped, slow, cancelled_question, admission_winner,
