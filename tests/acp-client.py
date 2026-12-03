@@ -375,11 +375,11 @@ argv = sys.argv[1:]
 gates = pathlib.Path({str(gate_dir)!r})
 if argv[2:4] == ['layer', 'add'] and (gates / 'fail-layer-add').exists():
     (gates / 'fail-layer-add').unlink()
-    print(json.dumps(dict(protocol_version=82, ok=False, error=dict(code='injected_failure'))))
+    print(json.dumps(dict(protocol_version=85, ok=False, error=dict(code='injected_failure'))))
     sys.exit(1)
 if argv[2:6] == ['thread', 'list', '--cwd', {str(pressure_project)!r}]:
     # Output traffic only: do not spend the real owner's CLI admission budget.
-    print(json.dumps(dict(protocol_version=82, ok=True, result=dict(items=[]))))
+    print(json.dumps(dict(protocol_version=85, ok=True, result=dict(items=[]))))
     sys.exit(0)
 def hold(name, value):
     marker = gates / name
@@ -408,7 +408,7 @@ if argv[2:4] == ['layer', 'remove']:
     marker = gates / 'fail-layer-remove'
     if marker.exists():
         marker.unlink()
-        print(json.dumps(dict(protocol_version=82, ok=False, error=dict(code='injected_failure'))))
+        print(json.dumps(dict(protocol_version=85, ok=False, error=dict(code='injected_failure'))))
         sys.exit(1)
     hold('layer-remove', argv[argv.index('--thread') + 1])
 def log(op, data):
