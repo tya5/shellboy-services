@@ -19,6 +19,8 @@ import threading
 import uuid
 import zlib
 
+from acp_owner import require_ready
+
 core, bridge = map(lambda p: str(pathlib.Path(p).resolve()), sys.argv[1:3])
 editor = str(pathlib.Path(sys.argv[3]).resolve()) if len(sys.argv) > 3 and sys.argv[3] != "-" else None
 mcp = str(pathlib.Path(sys.argv[4]).resolve()) if len(sys.argv) > 4 else None
@@ -261,7 +263,7 @@ with (tempfile.TemporaryDirectory() as tmp,
     git_gate = None
     try:
         owner_output = lines(owner.stdout)
-        assert owner_output.get(timeout=15)['event'] == 'ready'
+        require_ready(lambda: owner_output.get(timeout=15))
         def cli(*args):
             process = subprocess.run(base + list(args), env=env, timeout=10, capture_output=True)
             assert process.returncode == 0, (args, process.stdout, process.stderr)
@@ -1926,7 +1928,7 @@ for line in sys.stdin:
             owner.wait(timeout=10)
             owner = subprocess.Popen(base + ['serve', '--config', str(config)], env=env, stdout=subprocess.PIPE)
             owner_output = lines(owner.stdout)
-            assert owner_output.get(timeout=15)['event'] == 'ready'
+            require_ready(lambda: owner_output.get(timeout=15))
             tx('session/close', dict(sessionId=restart_thread), 'restart-close')
             assert rx()['id'] == 'restart-close'
             assert not [item for item in cli('layer', 'list', '--thread', restart_thread)['items']

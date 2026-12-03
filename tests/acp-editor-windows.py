@@ -12,6 +12,8 @@ import threading
 import uuid
 from contextlib import ExitStack
 
+from acp_owner import require_ready
+
 core, bridge, editor = (str(Path(arg).resolve()) for arg in sys.argv[1:])
 
 
@@ -97,7 +99,7 @@ with (tempfile.TemporaryDirectory() as tmp, ExitStack() as stack,
     owner_env = os.environ.copy()
     owner_env.pop('SHELLBOY_THREAD_ID', None)
     _, event = start(stack, [core, '--data-dir', data, 'serve', '--config', str(config)], env=owner_env)
-    assert event()['event'] == 'ready'
+    require_ready(event)
     command = [bridge, '--shellboy', core, '--data-dir', data]
 
     def editor_session():
