@@ -210,8 +210,8 @@ async fn add_editor_layer(args: &Args, thread: &str, generation: u64) -> Option<
 }
 
 #[cfg(any(unix, windows))]
-async fn remove_editor_layer(args: &Args, thread: &str, layer: EditorLayer) {
-    match args
+async fn remove_editor_layer(args: &Args, thread: &str, layer: EditorLayer) -> Result<()> {
+    let receipt = args
         .cli(
             &[
                 "layer",
@@ -228,16 +228,20 @@ async fn remove_editor_layer(args: &Args, thread: &str, layer: EditorLayer) {
             None,
         )
         .await
-    {
-        Ok(_) => {}
-        Err(_) => eprintln!(
-            "acp_editor_layer_remove_failed: could not remove editor instructions for Thread {thread}"
-        ),
+        .map_err(|error| {
+            format!("Could not retire editor instructions for Thread {thread}: {error}")
+        })?;
+    if !receipt["removed"].is_boolean() {
+        return Err(format!(
+            "Unconfirmed editor instruction retirement for Thread {thread}"
+        ));
     }
+    Ok(())
 }
 
 enum Session {
     Closing,
+    RetirementFailed(String),
     Opening {
         generation: Arc<u64>,
         phase: OpeningPhase,
@@ -265,7 +269,7 @@ enum OpeningPhase {
 }
 
 impl Session {
-    async fn close(self) {
+    async fn close(self) -> Result<()> {
         #[cfg(any(unix, windows))]
         if let Self::Open {
             generation,
@@ -288,9 +292,11 @@ impl Session {
                 .await;
             drop((_replies, generation));
             if let Some(layer) = editor_layer {
-                remove_editor_layer(&terminal_context.args, &terminal_context.thread, layer).await;
+                remove_editor_layer(&terminal_context.args, &terminal_context.thread, layer)
+                    .await?;
             }
         }
+        Ok(())
     }
 
     async fn open(
@@ -349,7 +355,7 @@ impl Session {
     fn active_prompt(&mut self) -> Option<&mut ActivePrompt> {
         match self {
             Self::Open { prompt, .. } => prompt.as_mut().filter(|p| !p.detach.is_closed()),
-            Self::Opening { .. } | Self::Closing => None,
+            Self::Opening { .. } | Self::Closing | Self::RetirementFailed(_) => None,
         }
     }
 }
@@ -485,8 +491,8 @@ enum Effect {
     Open(Value, Arc<u64>, Result<(String, SessionPaths)>),
     Attach(Value, String, u64, Result<SessionPaths>),
     Opened(Value, String, u64, Session, Option<(Output, Value)>, bool),
-    Reattach(Value, String, u64, Value, bool),
-    Close(Value, String),
+    Reattach(Value, String, u64, Value, bool, Result<()>),
+    Close(Value, String, Result<()>),
     Prompt(Value, String, u64, prompt::Outcome<Value>),
     ValidateModel(Value, String, u64, String, models::ModelResult<Vec<String>>),
     SetModel(Value, String, models::ModelResult<Value>),
@@ -674,7 +680,11 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                         }
                         Effect::Open(id, generation, result) => match result {
                             Ok((thread, paths)) => {
-                                sessions.insert(thread.clone(), Session::Opening {
+                                let std::collections::hash_map::Entry::Vacant(slot) = sessions.entry(thread.clone()) else {
+                                    send(&out, response(id, Err("This Thread already has an ACP session".into()))).await?;
+                                    continue;
+                                };
+                                slot.insert(Session::Opening {
                                     generation: generation.clone(), phase: OpeningPhase::Transition,
                                 });
                                 begin_open(&mut transitions, id, generation, thread, paths, client.as_ref().expect("initialized"), true);
@@ -699,13 +709,22 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                                 }
                             }
                         }
-                        Effect::Reattach(id, thread, g, params, load) => {
+                        Effect::Reattach(id, thread, g, params, load, retired) => {
                             let Some(Session::Opening { generation, phase }) = sessions.get_mut(&thread) else {
                                 unreachable!("replacement retains its reservation until retirement");
                             };
                             debug_assert_eq!(**generation, g);
-                            if let OpeningPhase::Retiring(close_id) = phase {
-                                let close_id = close_id.clone();
+                            let close_id = match phase {
+                                OpeningPhase::Retiring(id) => Some(id.clone()),
+                                _ => None,
+                            };
+                            if let Err(error) = retired {
+                                sessions.insert(thread, Session::RetirementFailed(error.clone()));
+                                if let Some(close_id) = close_id {
+                                    send(&out, response(close_id, Err(error.clone()))).await?;
+                                }
+                                (id, Err(error))
+                            } else if let Some(close_id) = close_id {
                                 sessions.remove(&thread);
                                 send(&out, response(close_id, Ok(json!({})))).await?;
                                 (id, Err("ACP session closed".into()))
@@ -723,8 +742,8 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                                 let close_id = close_id.clone();
                                 sessions.insert(thread.clone(), Session::Closing);
                                 transitions.spawn(async move {
-                                    session.close().await;
-                                    Effect::Close(close_id, thread)
+                                    let retired = session.close().await;
+                                    Effect::Close(close_id, thread, retired)
                                 });
                                 (id, Err("ACP session closed".into()))
                             } else {
@@ -765,9 +784,12 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                             }
                             continue;
                         }
-                        Effect::Close(id, thread) => {
-                            sessions.remove(&thread);
-                            (id, Ok(json!({})))
+                        Effect::Close(id, thread, retired) => {
+                            match &retired {
+                                Ok(()) => { sessions.remove(&thread); }
+                                Err(error) => { sessions.insert(thread, Session::RetirementFailed(error.clone())); }
+                            }
+                            (id, retired.map(|()| json!({})))
                         }
                         Effect::Prompt(id, thread, g, result) => {
                             let reply = if !matches!(sessions.get(&thread), Some(Session::Open { generation, .. }) if **generation == g) {
@@ -887,6 +909,10 @@ async fn serve(args: Args, out: Output) -> Result<()> {
             }
             "session/load" | "session/resume" if client.is_some() => match string(p, "sessionId") {
                 Err(error) => Err(error),
+                Ok(thread) if matches!(sessions.get(thread), Some(Session::RetirementFailed(_))) => {
+                    let Some(Session::RetirementFailed(error)) = sessions.get(thread) else { unreachable!() };
+                    Err(error.clone())
+                }
                 Ok(thread)
                     if matches!(
                         sessions.get(thread),
@@ -913,8 +939,8 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                     let phase = if let Some(previous) = sessions.remove(&thread) {
                         let thread = thread.clone();
                         transitions.spawn(async move {
-                            previous.close().await;
-                            Effect::Reattach(id, thread, g, p, load)
+                            let retired = previous.close().await;
+                            Effect::Reattach(id, thread, g, p, load, retired)
                         });
                         OpeningPhase::Transition
                     } else {
@@ -933,6 +959,10 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                     }
                 };
                 match sessions.get_mut(thread) {
+                    Some(Session::RetirementFailed(error)) => {
+                        send(&out, response(id, Err(error.clone()))).await?;
+                        continue;
+                    }
                     Some(Session::Closing | Session::Opening { phase: OpeningPhase::Retiring(_), .. }) => {
                         send(&out, response(id, Err("Session is closing".into()))).await?;
                         continue;
@@ -948,8 +978,8 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                     sessions.insert(thread.into(), Session::Closing);
                     let thread = thread.to_owned();
                     transitions.spawn(async move {
-                        closed.close().await;
-                        Effect::Close(id, thread)
+                        let retired = closed.close().await;
+                        Effect::Close(id, thread, retired)
                     });
                     continue;
                 }
@@ -992,6 +1022,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                         Some(Session::Opening { .. } | Session::Closing) => {
                             return Err("This session is already opening".into());
                         }
+                        Some(Session::RetirementFailed(error)) => return Err(error.clone()),
                         None => return Err("Unknown session".into()),
                     };
                     if prompt
@@ -1081,25 +1112,33 @@ async fn serve(args: Args, out: Output) -> Result<()> {
     effects.abort_all();
     prompts.abort_all();
     let mut closing = JoinSet::new();
+    let mut retirement = Ok(());
     for (_, session) in sessions.drain() {
-        if matches!(session, Session::Open { .. }) {
-            closing.spawn(session.close());
+        match session {
+            Session::Open { .. } => {
+                closing.spawn(session.close());
+            }
+            Session::RetirementFailed(error) => {
+                retirement = retirement.and(Err(error));
+            }
+            _ => {}
         }
     }
-    let mut retirement = Ok(());
     while let Some(effect) = transitions.join_next().await {
         match effect {
             Ok(Effect::Opened(_, _, _, session, _, _)) => {
                 closing.spawn(session.close());
             }
-            Ok(_) => {}
-            Err(_) => retirement = Err("ACP session transition failed".into()),
+            Ok(Effect::Close(_, _, retired) | Effect::Reattach(_, _, _, _, _, retired)) => {
+                retirement = retirement.and(retired);
+            }
+            Ok(_) => unreachable!("only session transitions are joined during retirement"),
+            Err(_) => retirement = retirement.and(Err("ACP session transition failed".into())),
         }
     }
     while let Some(closed) = closing.join_next().await {
-        if closed.is_err() {
-            retirement = Err("ACP session retirement failed".into());
-        }
+        let closed = closed.unwrap_or_else(|_| Err("ACP session retirement task failed".into()));
+        retirement = retirement.and(closed);
     }
     result.and(retirement)
 }
