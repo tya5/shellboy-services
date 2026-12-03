@@ -2,9 +2,10 @@
 
 
 def require_ready(receive):
-    record = receive()
-    if record is not None and record.get('event') == 'starting':
-        instance = record.get('instance_id')
-        record = receive()
-        assert instance and record is not None and record.get('instance_id') == instance, record
-    assert record is not None and record.get('event') == 'ready', record
+    starting = receive()
+    assert starting is not None and starting.get('event') == 'starting', starting
+    instance = starting.get('instance_id')
+    assert isinstance(instance, str) and instance, starting
+    ready = receive()
+    assert ready is not None and ready.get('event') == 'ready', ready
+    assert ready.get('instance_id') == instance, (starting, ready)
