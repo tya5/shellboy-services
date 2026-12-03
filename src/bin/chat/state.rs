@@ -70,23 +70,7 @@ impl Store {
         let Snapshot {
             entries,
             retired_through,
-        } = match File::open(dir.join(format!("{stem}.json"))) {
-            Ok(file) => {
-                let mut bytes = Vec::new();
-                file.take(MAX_BYTES + 1)
-                    .read_to_end(&mut bytes)
-                    .map_err(|_| "Cannot read chat state")?;
-                if bytes.len() as u64 > MAX_BYTES {
-                    return Err("Chat state exceeds size limit");
-                }
-                serde_json::from_slice(&bytes).map_err(|_| "Invalid chat state")?
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Snapshot::default(),
-            Err(_) => return Err("Cannot open chat state"),
-        };
-        if entries.len() > MAX_ENTRIES {
-            return Err("Chat state exceeds entry limit");
-        }
+        } = load_snapshot(&dir.join(format!("{stem}.json")))?;
         if entries
             .values()
             .any(|entry| matches!(entry.phase, Phase::Posting { .. }))
@@ -172,6 +156,82 @@ impl Store {
         Ok(())
     }
 }
+fn load_snapshot(path: &Path) -> Result<Snapshot> {
+    let snapshot: Snapshot = match File::open(path) {
+        Ok(file) => {
+            let mut bytes = Vec::new();
+            file.take(MAX_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| "Cannot read chat state")?;
+            if bytes.len() as u64 > MAX_BYTES {
+                return Err("Chat state exceeds size limit");
+            }
+            serde_json::from_slice(&bytes).map_err(|_| "Invalid chat state")?
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Snapshot::default(),
+        Err(_) => return Err("Cannot open chat state"),
+    };
+    if snapshot.entries.len() > MAX_ENTRIES {
+        return Err("Chat state exceeds entry limit");
+    }
+    Ok(snapshot)
+}
+
+pub fn checkpoint_size(dir: &Path, stem: &str) -> std::io::Result<u64> {
+    Ok(
+        crate::storage::file_size(&dir.join(format!("{stem}.json")))?
+            .unwrap_or(0)
+            .saturating_add(
+                crate::storage::file_size(&dir.join(format!("{stem}.tmp")))?.unwrap_or(0),
+            ),
+    )
+}
+
+pub fn remove_checkpoint(dir: &Path, stem: &str) -> std::io::Result<()> {
+    use std::{fs, io};
+    let lock_path = dir.join(format!("{stem}.lock"));
+    let checkpoint = dir.join(format!("{stem}.json"));
+    let scratch = dir.join(format!("{stem}.tmp"));
+    if crate::storage::file_size(&lock_path)?.is_none() {
+        if crate::storage::file_size(&checkpoint)?.is_none()
+            && crate::storage::file_size(&scratch)?.is_none()
+        {
+            return Ok(());
+        }
+        return Err(io::Error::other(
+            "Cannot prove inactivity: checkpoint lock is missing",
+        ));
+    }
+    let lock = options().open(&lock_path)?;
+    let metadata = lock.metadata()?;
+    if !metadata.is_file() || !crate::storage::ordinary(&metadata) {
+        return Err(io::Error::other("Checkpoint lock is not a regular file"));
+    }
+    lock.try_lock().map_err(|error| {
+        io::Error::other(format!("Cannot prove checkpoint is inactive: {error}"))
+    })?;
+    let snapshot_present = crate::storage::file_size(&checkpoint)?.is_some();
+    let scratch_present = crate::storage::file_size(&scratch)?.is_some();
+    for (path, present) in [(&checkpoint, snapshot_present), (&scratch, scratch_present)] {
+        if present
+            && load_snapshot(path)
+                .map_err(io::Error::other)?
+                .entries
+                .values()
+                .any(|entry| !matches!(entry.phase, Phase::Finished))
+        {
+            return Err(io::Error::other("Chat checkpoint contains unfinished work"));
+        }
+    }
+    if scratch_present {
+        fs::remove_file(scratch)?;
+    }
+    if snapshot_present {
+        fs::remove_file(checkpoint)?;
+    }
+    Ok(())
+}
+
 fn cutoff(now: u64, hours: u64) -> u64 {
     now.saturating_sub(hours.saturating_mul(3600))
 }
@@ -182,7 +242,13 @@ fn options() -> OpenOptions {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
     }
     opts
 }

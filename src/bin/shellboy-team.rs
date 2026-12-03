@@ -5,6 +5,8 @@ mod directory_wire;
 mod exec_bridge;
 #[path = "team/exec_route.rs"]
 mod exec_route;
+#[path = "storage/mod.rs"]
+mod storage;
 use directory_wire::Request as DirectoryRequest;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use directory_wire::{Admission, Check, Submission};
@@ -704,6 +706,7 @@ CONFIG is a JSON file. All modes require absolute shellboy and data_dir paths.
   receive-ask CONFIG      Receiver: destination thread, sender route label,
                           directory_socket with submission_lock_dir (or standalone state_dir),
                           and byte bounds.
+  storage status         Size of specified configured Team state locations.
   reach --socket PATH [--incoming]  Live directory discovery (JSON).
 
 Byte bounds are request_bytes and answer_bytes (1 through 8192).
@@ -722,6 +725,57 @@ async fn run() -> Result<()> {
         return Ok(());
     }
     let mode = mode.expect("mode checked above");
+    if mode == "storage" {
+        use clap::Parser;
+        #[derive(Parser)]
+        #[command(name = "shellboy-team storage")]
+        struct Storage {
+            #[arg(value_parser = ["status"])]
+            action: String,
+            #[arg(long)]
+            state_dir: Option<PathBuf>,
+            #[arg(long)]
+            submission_lock_dir: Option<PathBuf>,
+            #[arg(long)]
+            database: Option<PathBuf>,
+        }
+        let args = Storage::parse_from(std::iter::once("shellboy-team storage".into()).chain(args));
+        if args.state_dir.is_none() && args.submission_lock_dir.is_none() && args.database.is_none()
+        {
+            return Err("Specify at least one configured Team storage location");
+        }
+        let mut sizes = serde_json::Map::new();
+        if let Some(path) = args.state_dir {
+            let bytes = storage::sum_directory(&path, |name| {
+                name.rsplit_once('.').is_some_and(|(id, ext)| {
+                    exact(Some(id)).is_some() && matches!(ext, "op" | "message")
+                })
+            })
+            .map_err(|_| "Cannot measure Team storage")?;
+            sizes.insert("handoff_records".into(), json!(bytes));
+        }
+        if let Some(path) = args.submission_lock_dir {
+            let bytes = storage::sum_directory(&path, |name| exact(Some(name)).is_some())
+                .map_err(|_| "Cannot measure Team submission locks")?;
+            sizes.insert("submission_locks".into(), json!(bytes));
+        }
+        if let Some(path) = args.database {
+            let bytes = storage::file_size(&path)
+                .map_err(|_| "Cannot measure Team database")?
+                .unwrap_or(0)
+                .saturating_add(
+                    storage::file_size(&storage::append(&path, "-journal"))
+                        .map_err(|_| "Cannot measure Team journal")?
+                        .unwrap_or(0),
+                );
+            sizes.insert("directory_database".into(), json!(bytes));
+        }
+        println!(
+            "{}",
+            json!({"team_state": {"bytes_by_group": sizes, "removable": false, "reason": "No whole-Team inactivity proof"}})
+        );
+        return Ok(());
+    }
     if mode == "reach" {
         directory_wire::live_platform()?;
         if args.next().as_deref() != Some(std::ffi::OsStr::new("--socket")) {

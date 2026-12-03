@@ -44,6 +44,21 @@ struct Config {
     channels: BTreeMap<String, String>,
 }
 
+fn checkpoint_stem(cfg: &Config) -> Result<String> {
+    let binding = Sha256::digest(
+        serde_json::to_vec(&(&cfg.tenant, &cfg.app_id, cfg.service_url.as_str()))
+            .map_err(|_| "Cannot encode Teams binding")?,
+    );
+    Ok(format!("teams-{binding:x}"))
+}
+
+pub(super) fn checkpoint(config: &Path) -> Result<(PathBuf, String)> {
+    let cfg: Config =
+        serde_json::from_str(&read_file(config, 65536)?).map_err(|_| "Invalid Teams config")?;
+    let stem = checkpoint_stem(&cfg)?;
+    Ok((cfg.state_dir, stem))
+}
+
 pub(super) async fn run(path: &Path) -> Result<()> {
     let cfg: Config =
         serde_json::from_str(&read_file(path, 65536)?).map_err(|_| "Invalid Teams config")?;
@@ -76,11 +91,7 @@ pub(super) async fn run(path: &Path) -> Result<()> {
         return Err("Teams app secret file is empty");
     }
     let teams = Arc::new(Teams::new(&cfg, secret)?);
-    let binding = Sha256::digest(
-        serde_json::to_vec(&(&cfg.tenant, &cfg.app_id, cfg.service_url.as_str()))
-            .map_err(|_| "Cannot encode Teams binding")?,
-    );
-    let store = Store::open_named(&cfg.state_dir, &format!("teams-{binding:x}"))?;
+    let store = Store::open_named(&cfg.state_dir, &checkpoint_stem(&cfg)?)?;
     let listener = TcpListener::bind(cfg.listen)
         .await
         .map_err(|_| "Cannot bind Teams backend")?;

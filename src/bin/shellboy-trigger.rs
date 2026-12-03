@@ -1,3 +1,6 @@
+#[path = "storage/mod.rs"]
+mod storage;
+
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -168,6 +171,36 @@ fn poll_once(args: &Args) -> io::Result<PollResult> {
 }
 
 fn main() -> std::process::ExitCode {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("storage")) {
+        #[derive(Parser)]
+        #[command(name = "shellboy-trigger storage")]
+        struct Storage {
+            #[arg(value_parser = ["status"])]
+            action: String,
+            #[arg(long)]
+            cursor: PathBuf,
+        }
+        let args = Storage::parse_from(
+            std::iter::once("shellboy-trigger storage".into()).chain(std::env::args_os().skip(2)),
+        );
+        let size = storage::file_size(&args.cursor).and_then(|cursor| {
+            let next = storage::file_size(&storage::append(&args.cursor, ".next"))?;
+            Ok(cursor.unwrap_or(0).saturating_add(next.unwrap_or(0)))
+        });
+        return match size {
+            Ok(bytes) => {
+                println!(
+                    "{}",
+                    serde_json::json!({"trigger_cursor": {"bytes": bytes, "removable": false, "reason": "Trigger polls do not hold an interprocess lease"}})
+                );
+                std::process::ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("shellboy-trigger: {error}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
     let args = Args::parse();
     let interval = Duration::from_secs(args.interval_seconds);
     let runtime = match tokio::runtime::Builder::new_current_thread()

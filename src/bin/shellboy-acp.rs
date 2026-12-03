@@ -20,6 +20,8 @@ mod plan;
 mod prompt;
 #[path = "acp/questions.rs"]
 mod questions;
+#[path = "storage/mod.rs"]
+mod storage;
 use clap::Parser;
 use serde_json::{Value, json};
 use std::{
@@ -1243,6 +1245,28 @@ async fn serve(args: Args, out: Output) -> Result<()> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("storage")) {
+        #[derive(Parser)]
+        #[command(name = "shellboy-acp storage")]
+        struct Storage {
+            #[arg(value_parser = ["status"])]
+            action: String,
+        }
+        Storage::parse_from(
+            std::iter::once("shellboy-acp storage".into()).chain(std::env::args_os().skip(2)),
+        );
+        match images::storage_size() {
+            Ok(bytes) => println!(
+                "{}",
+                json!({"saved_images": {"bytes": bytes, "removable": false, "reason": "Saved prompts can still refer to image paths"}})
+            ),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     let args = Args::parse();
     if !args.data_dir.is_absolute() {
         eprintln!("--data-dir must be absolute");

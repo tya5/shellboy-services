@@ -1,3 +1,6 @@
+#[path = "storage/mod.rs"]
+mod storage;
+
 #[path = "chat/slack.rs"]
 mod slack;
 #[path = "chat/state.rs"]
@@ -76,6 +79,15 @@ fn token(path: &std::path::Path, prefix: &str) -> Result<String> {
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("storage")) {
+        return match storage_command() {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("shellboy-chat: {error}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
     let args = Args::parse();
     match run(args).await {
         Ok(()) => std::process::ExitCode::SUCCESS,
@@ -84,6 +96,71 @@ async fn main() -> std::process::ExitCode {
             std::process::ExitCode::FAILURE
         }
     }
+}
+
+fn storage_command() -> std::io::Result<()> {
+    use clap::Subcommand;
+    use std::io::Error;
+    #[derive(Parser)]
+    #[command(name = "shellboy-chat storage")]
+    struct Storage {
+        #[command(subcommand)]
+        command: Action,
+    }
+    #[derive(Subcommand)]
+    enum Action {
+        Status {
+            #[arg(long)]
+            config: PathBuf,
+            #[arg(long)]
+            teams: bool,
+        },
+        Remove {
+            #[arg(value_parser = ["checkpoints"])]
+            group: String,
+            #[arg(long)]
+            config: PathBuf,
+            #[arg(long)]
+            teams: bool,
+            /// Confirm deletion and reset of the saved replay boundary.
+            #[arg(long)]
+            confirm: bool,
+        },
+    }
+    let args = Storage::parse_from(
+        std::iter::once("shellboy-chat storage".into()).chain(std::env::args_os().skip(2)),
+    );
+    let (config, teams, remove) = match args.command {
+        Action::Status { config, teams } => (config, teams, false),
+        Action::Remove {
+            config,
+            teams,
+            confirm: true,
+            ..
+        } => (config, teams, true),
+        Action::Remove { .. } => {
+            return Err(Error::other(
+                "Pass --confirm to delete the checkpoint and reset the replay boundary",
+            ));
+        }
+    };
+    let (dir, stem) = if teams {
+        teams::checkpoint(&config).map_err(Error::other)?
+    } else {
+        let cfg: Config = serde_json::from_str(&read_file(&config, 65536).map_err(Error::other)?)?;
+        (cfg.state_dir, "chat".into())
+    };
+    if remove {
+        state::remove_checkpoint(&dir, &stem)?;
+        println!("{}", json!({"checkpoints": {"bytes": 0, "removed": true}}));
+    } else {
+        let bytes = state::checkpoint_size(&dir, &stem)?;
+        println!(
+            "{}",
+            json!({"checkpoints": {"bytes": bytes, "removal": "Requires inactivity, a finished checkpoint, and explicit confirmation"}})
+        );
+    }
+    Ok(())
 }
 
 async fn run(args: Args) -> Result<()> {
