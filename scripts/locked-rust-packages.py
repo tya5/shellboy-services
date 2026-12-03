@@ -1,4 +1,4 @@
-"""Inventory exact locked package IDs reachable from Studio's release recipes."""
+"""Inventory exact locked package IDs reachable from Services' release recipes."""
 from collections import defaultdict
 import json
 import re

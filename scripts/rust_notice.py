@@ -15,15 +15,9 @@ def reviewed_text(path, digest):
     return data.decode('utf-8')
 
 
-def supplement(pkg, identity, source, templates):
+def supplement(pkg, identity, source):
     root = Path(pkg['manifest_path']).parent
-    if 'template' in source:
-        name = source['template']
-        template = templates[name]
-        if source['licenses'] != template['licenses']:
-            raise ValueError(f'Notice template does not match the reviewed requirements: {identity}')
-        text = reviewed_text(SOURCES / name, template['sha256'])
-    elif 'package_file' in source:
+    if 'package_file' in source:
         text = reviewed_text(root / source['package_file'], source['sha256'])
     else:
         text = reviewed_text(SOURCES / source['upstream_file'], source['sha256'])
@@ -40,7 +34,6 @@ def supplement(pkg, identity, source, templates):
 
 
 def collect(report, sources, locked):
-    templates = sources['templates']
     packages = {row['package']['id']: row['package'] for row in report['crates']}
     third_party = {key for key, pkg in packages.items() if pkg['source'] is not None}
     names = {key: f"{pkg['name']} {pkg['version']}" for key, pkg in packages.items()}
@@ -76,15 +69,13 @@ def collect(report, sources, locked):
     for key in sorted(third_party, key=names.__getitem__):
         pkg, identity = packages[key], names[key]
         needed = missing[key]
-        # The combined AWS-LC notice is required even when the scanner finds
-        # constituent SPDX texts. New versions require a new source review.
-        if not needed and pkg['name'] != 'aws-lc-sys':
+        if not needed:
             continue
         source = sources['packages'].get(identity)
         if (not source
                 or pkg['source'] != source.get('source', 'registry+https://github.com/rust-lang/crates.io-index')
                 or not needed <= set(source['licenses'])):
             raise ValueError(f"No reviewed notice source for {identity}: {sorted(needed)}")
-        text = supplement(pkg, identity, source, templates)
+        text = supplement(pkg, identity, source)
         sections.append(('Upstream notice', (identity,), text))
     return sections
