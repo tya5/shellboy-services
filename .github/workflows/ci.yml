@@ -4,7 +4,7 @@ permissions:
   contents: read
 env:
   RUST_TOOLCHAIN: 1.99.1
-  ACP_CORE_TAG: v0.22.0
+  ACP_CORE_TAG: v0.23.0
 jobs:
   check:
     strategy:
