@@ -1,5 +1,6 @@
 """Witness the generation and archive boundaries with synthetic inputs."""
 from hashlib import sha256
+from html.parser import HTMLParser
 from io import BytesIO
 import json
 from pathlib import Path
@@ -10,6 +11,15 @@ import tempfile
 import unittest
 
 SCRIPTS = Path(__file__).resolve().parents[1]
+
+
+class VisibleText(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.parts = []
+
+    def handle_data(self, text):
+        self.parts.append(text)
 
 
 class ReleaseNotices(unittest.TestCase):
@@ -29,37 +39,55 @@ class ReleaseNotices(unittest.TestCase):
                               capture_output=True, text=True)
 
     def test_generator_requires_locked_packages_full_requirements_and_reviewed_bytes(self):
-        grant = b'Full reviewed fixture grant and copyright notice\n'
-        license_file = self.root / 'LICENSE'
-        license_file.write_bytes(grant)
-        pkg = {'id': 'fixture', 'name': 'fixture', 'version': '1.0.0',
-               'source': 'registry+https://github.com/rust-lang/crates.io-index',
-               'manifest_path': str(self.root / 'Cargo.toml')}
-        report = {'crates': [{'package': pkg}], 'selected_requirements': {'fixture': ['MIT']},
+        packages, associations, approved, grants = [], [], {}, {}
+        for name in ('alpha', 'beta'):
+            root = self.root / name
+            root.mkdir()
+            grant = f'Complete fixture grant and copyright for {name}\n'.encode()
+            (root / 'LICENSE').write_bytes(grant)
+            pkg = {'id': name, 'name': name, 'version': '1.0.0',
+                   'source': 'registry+https://github.com/rust-lang/crates.io-index',
+                   'manifest_path': str(root / 'Cargo.toml')}
+            packages.append({'package': pkg})
+            associations.append({'crate': pkg, 'requirement': 'MIT', 'path': None})
+            identity = f'{name} 1.0.0'
+            grants[identity] = grant.decode().strip()
+            approved[identity] = {'licenses': ['MIT'], 'package_file': 'LICENSE',
+                                  'sha256': sha256(grant).hexdigest()}
+        report = {'crates': packages, 'selected_requirements': {'alpha': ['MIT'], 'beta': ['MIT']},
                   'licenses': [{'id': 'MIT', 'name': 'MIT', 'text': 'Scanner fallback',
-                                'used_by': [{'crate': pkg, 'requirement': 'MIT', 'path': None}]}]}
-        locked = self.write('locked.json', ['fixture'])
-        sources = self.write('sources.json', {'templates': {}, 'packages': {'fixture 1.0.0': {
-            'licenses': ['MIT'], 'package_file': license_file.name, 'sha256': sha256(grant).hexdigest(),
-        }}})
+                                'used_by': associations}]}
+        locked = self.write('locked.json', ['alpha', 'beta'])
 
-        def generate(data):
+        def generate(data, rows=approved):
+            sources = self.write('sources.json', {'packages': rows})
             return self.invoke('complete-third-party-notices.py', self.write('report.json', data),
                                locked, self.output, sources)
 
         result = generate(report)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(grant, self.output.read_bytes())
+        text = VisibleText()
+        text.feed(self.output.read_text(encoding='utf-8'))
+        visible = ' '.join(''.join(text.parts).split())
+        for identity, grant in grants.items():
+            self.assertIn(f'{identity} {grant}', visible)
         self.output.unlink()
-        for incomplete in (
-            {'crates': [], 'selected_requirements': {}, 'licenses': []},
-            dict(report, selected_requirements={'fixture': ['MIT', 'Apache-2.0 WITH LLVM-exception']}),
-        ):
-            self.assertNotEqual(generate(incomplete).returncode, 0)
+
+        def refused(result):
+            self.assertNotEqual(result.returncode, 0)
             self.assertFalse(self.output.exists())
-        license_file.write_bytes(grant + b'changed')
-        self.assertNotEqual(generate(report).returncode, 0)
-        self.assertFalse(self.output.exists())
+
+        refused(generate({'crates': [], 'selected_requirements': {}, 'licenses': []}))
+        refused(generate(dict(report, selected_requirements={
+            'alpha': ['MIT', 'Apache-2.0 WITH LLVM-exception'], 'beta': ['MIT'],
+        })))
+        alpha, beta = approved['alpha 1.0.0'], approved['beta 1.0.0']
+        refused(generate(report, {'alpha 1.0.0': dict(alpha, source='git+https://example.invalid/alpha'),
+                                  'beta 1.0.0': beta}))
+        refused(generate(report, {'alpha 2.0.0': alpha, 'beta 1.0.0': beta}))
+        license_file = self.root / 'alpha' / 'LICENSE'
+        license_file.write_bytes(license_file.read_bytes() + b'changed')
+        refused(generate(report))
 
     def test_archive_requires_the_same_notice_at_its_root(self):
         notice = b'<!doctype html><p>fixture</p>\n'
