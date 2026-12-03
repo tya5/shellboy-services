@@ -391,6 +391,15 @@ def hold(name, value):
     with open(gates / (name + '.release'), 'rb') as release:
         release.read(1)
     return True
+if argv[2:4] == ['layer', 'add']:
+    for gate in ('layer-add-receipt', 'layer-eof-add-receipt'):
+        if (gates / gate).exists():
+            result = subprocess.run([core, *argv], stdout=subprocess.PIPE)
+            hold(gate, argv[argv.index('--thread') + 1])
+            sys.stdout.buffer.write(result.stdout)
+            sys.exit(result.returncode)
+if argv[2:4] == ['layer', 'remove']:
+    hold('layer-remove', argv[argv.index('--thread') + 1])
 def log(op, data):
     with open({str(witnessed)!r}, 'a') as stream:
         stream.write(json.dumps([op, data]) + '\\n')
@@ -1453,11 +1462,17 @@ for line in sys.stdin:
                     reply = duplicate_output.get(timeout=10)
                     assert reply['id'] == id and 'result' in reply, reply
                     return reply['result']
+                def registrations():
+                    return {item['registration_id'] for item in cli('layer', 'list', '--thread', session)['items']
+                            if item['owner'] == 'shellboy-acp'}
+                before_duplicate = registrations()
+                assert before_duplicate
                 duplicate_request('initialize', dict(protocolVersion=1, clientCapabilities={
                     'session': {'notices': {}}, 'plan': {}}), 1)
                 duplicate_request('session/resume', attach, 2)
                 notice = duplicate_output.get(timeout=10)['params']
                 assert notice['sessionId'] == session and notice['update']['sessionUpdate'] == 'notice'
+                assert registrations() == before_duplicate
                 # A separate Thread on the client that did not advertise fs.
                 no_fs = duplicate_request('session/new', dict(cwd=str(project), mcpServers=[]), 4)['sessionId']
                 for args, kwargs in [(('read', 'buffer.txt'), {}), (('write', 'buffer.txt'), {'input': b'not sent'})]:
@@ -1858,11 +1873,9 @@ for line in sys.stdin:
             print('ACP native terminal (no capability): 1 passed')
             # A failed layer add must not prevent a usable ACP session.
             (gate_dir / 'fail-layer-add').touch()
-            layer_failure_log = root / 'layer-failure.log'
             acp = subprocess.Popen([bridge, '--shellboy', str(adapter), '--data-dir', str(data)],
                                    env=dict(env, PATH=f'{git_bin}{os.pathsep}{env["PATH"]}'),
-                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                   stderr=layer_failure_log.open('wb'))
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE)
             output = lines(acp.stdout)
             def tx(method, params, id):
                 acp.stdin.write((json.dumps(dict(jsonrpc='2.0', id=id, method=method, params=params)) + '\n').encode())
@@ -1881,8 +1894,7 @@ for line in sys.stdin:
             assert rx()['id'] == 'fail-close'
             acp.stdin.close()
             assert acp.wait(timeout=10) == 0
-            failure_log = layer_failure_log.read_text()
-            assert failure_log.count('acp_editor_layer_add_failed:') == 1, failure_log
+            assert not (gate_dir / 'fail-layer-add').exists()
 
             # Keep a registration across an owner restart, then retire its exact ID.
             acp = subprocess.Popen([bridge, '--shellboy', str(adapter), '--data-dir', str(data)],
@@ -1918,8 +1930,40 @@ for line in sys.stdin:
                 '--id', missing[0]['id'], '--registration', missing[0]['registration_id'])
             tx('session/close', dict(sessionId=missing_thread), 'missing-registration-close')
             assert rx()['id'] == 'missing-registration-close'
+            # Core has committed the add, but the opening effect does not yet have its ID.
+            # Close must retire that exact operation without stalling unrelated ACP requests.
+            opening_thread = cli('thread', 'create', '--cwd', str(project))['thread_id']
+            ready, release = arm('layer-add-receipt')
+            tx('session/resume', dict(sessionId=opening_thread, cwd=str(project)), 'held-open')
+            assert ready.get(timeout=10) == opening_thread
+            tx('session/close', dict(sessionId=opening_thread), 'held-close')
+            tx('session/close', dict(sessionId=opening_thread), 'already-closing')
+            frame = rx()
+            assert frame['id'] == 'already-closing' and 'error' in frame, frame
+            os.write(release, b'x')
+            frame = rx()
+            assert frame['id'] == 'held-open' and 'error' in frame, frame
+            frame = rx()
+            assert frame['id'] == 'held-close' and 'result' in frame, frame
+            assert not cli('layer', 'list', '--thread', opening_thread)['items']
+
+            tx('session/new', dict(cwd=str(project), mcpServers=[]), 'eof-open')
+            eof_thread = rx()['result']['sessionId']
+            assert cli('layer', 'list', '--thread', eof_thread)['items']
+            tx('session/new', dict(cwd=str(project), mcpServers=[]), 'eof-close-open')
+            closing_thread = rx()['result']['sessionId']
+            close_ready, close_release = arm('layer-remove')
+            tx('session/close', dict(sessionId=closing_thread), 'eof-close')
+            assert close_ready.get(timeout=10) == closing_thread
+            ready, release = arm('layer-eof-add-receipt')
+            tx('session/resume', dict(sessionId=opening_thread, cwd=str(project)), 'eof-held-open')
+            assert ready.get(timeout=10) == opening_thread
             acp.stdin.close()
+            os.write(release, b'x')
+            os.write(close_release, b'x')
             assert acp.wait(timeout=10) == 0
+            for thread in (eof_thread, closing_thread, opening_thread):
+                assert not cli('layer', 'list', '--thread', thread)['items'], thread
             print('ACP editor instruction layer lifecycle: 1 passed')
         targets = [json.loads(line) for line in interrupts.read_text().splitlines()]
         assert targets == [shell['turn_id'], stopped, slow, cancelled_question, admission_winner,
