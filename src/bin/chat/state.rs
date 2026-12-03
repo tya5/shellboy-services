@@ -187,7 +187,45 @@ pub fn checkpoint_size(dir: &Path, stem: &str) -> std::io::Result<u64> {
     )
 }
 
-pub fn remove_checkpoint(dir: &Path, stem: &str) -> std::io::Result<()> {
+#[derive(Debug, Default, Serialize)]
+pub struct CheckpointRemoval {
+    removed: Vec<PathBuf>,
+    failure: Option<RemovalFailure>,
+}
+
+#[derive(Debug, Serialize)]
+struct RemovalFailure {
+    path: PathBuf,
+    reason: String,
+}
+
+impl CheckpointRemoval {
+    pub fn failed(&self) -> bool {
+        self.failure.is_some()
+    }
+}
+
+fn unlink_checkpoint_files(
+    paths: impl IntoIterator<Item = PathBuf>,
+    mut unlink: impl FnMut(&Path) -> std::io::Result<()>,
+) -> CheckpointRemoval {
+    let mut result = CheckpointRemoval::default();
+    for path in paths {
+        match unlink(&path) {
+            Ok(()) => result.removed.push(path),
+            Err(error) => {
+                result.failure = Some(RemovalFailure {
+                    path,
+                    reason: error.to_string(),
+                });
+                break;
+            }
+        }
+    }
+    result
+}
+
+pub fn remove_checkpoint(dir: &Path, stem: &str) -> std::io::Result<CheckpointRemoval> {
     use std::{fs, io};
     let lock_path = dir.join(format!("{stem}.lock"));
     let checkpoint = dir.join(format!("{stem}.json"));
@@ -196,7 +234,7 @@ pub fn remove_checkpoint(dir: &Path, stem: &str) -> std::io::Result<()> {
         if crate::storage::file_size(&checkpoint)?.is_none()
             && crate::storage::file_size(&scratch)?.is_none()
         {
-            return Ok(());
+            return Ok(CheckpointRemoval::default());
         }
         return Err(io::Error::other(
             "Cannot prove inactivity: checkpoint lock is missing",
@@ -223,13 +261,12 @@ pub fn remove_checkpoint(dir: &Path, stem: &str) -> std::io::Result<()> {
             return Err(io::Error::other("Chat checkpoint contains unfinished work"));
         }
     }
-    if scratch_present {
-        fs::remove_file(scratch)?;
-    }
-    if snapshot_present {
-        fs::remove_file(checkpoint)?;
-    }
-    Ok(())
+    Ok(unlink_checkpoint_files(
+        [(scratch, scratch_present), (checkpoint, snapshot_present)]
+            .into_iter()
+            .filter_map(|(path, present)| present.then_some(path)),
+        |path| fs::remove_file(path),
+    ))
 }
 
 fn cutoff(now: u64, hours: u64) -> u64 {
@@ -308,4 +345,25 @@ mod tests {
         assert!(!reopened.allows_new(old, now, hours + 1));
         assert!(reopened.allows_new(now, now, hours + 1));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn checkpoint_unlink_reports_partial_failure() {
+    let scratch = PathBuf::from("chat.tmp");
+    let checkpoint = PathBuf::from("chat.json");
+    let removal = unlink_checkpoint_files([scratch.clone(), checkpoint.clone()], |path| {
+        if path == scratch {
+            Ok(())
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "denied",
+            ))
+        }
+    });
+    assert_eq!(removal.removed, [scratch]);
+    let failure = removal.failure.unwrap();
+    assert_eq!(failure.path, checkpoint);
+    assert_eq!(failure.reason, "denied");
 }

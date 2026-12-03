@@ -74,7 +74,14 @@ fn chat_storage_requires_confirmation_and_shared_inactivity_proof() {
     assert!(String::from_utf8_lossy(&refused.stderr).contains("unfinished"));
     assert!(scratch.exists());
     fs::write(&checkpoint, clean).unwrap();
-    result(run(binary, &remove));
+    assert_eq!(
+        result(run(binary, &remove))["checkpoints"],
+        json!({"removed": [scratch, checkpoint], "failure": null})
+    );
+    assert_eq!(
+        result(run(binary, &remove))["checkpoints"],
+        json!({"removed": [], "failure": null})
+    );
     assert!(!checkpoint.exists() && !scratch.exists());
     assert!(lock_path.exists() && other.exists());
     assert_eq!(result(run(binary, &status))["checkpoints"]["bytes"], 0);
@@ -95,6 +102,25 @@ fn status_only_binaries_count_only_their_owned_files() {
         ))["trigger_cursor"]["bytes"],
         5
     );
+    fs::create_dir(dir.join("nested")).unwrap();
+    let relative_status = |cursor: &str| {
+        Command::new(trigger)
+            .current_dir(&dir)
+            .args(["storage", "status", "--cursor", cursor])
+            .output()
+            .unwrap()
+    };
+    for relative in ["cursor.json", "nested/../cursor.json"] {
+        assert_eq!(
+            result(relative_status(relative))["trigger_cursor"]["bytes"],
+            5
+        );
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(dir.join("nested"), dir.join("redirect")).unwrap();
+        assert!(!relative_status("redirect/../cursor.json").status.success());
+    }
     assert!(
         !run(
             trigger,
@@ -132,6 +158,13 @@ fn status_only_binaries_count_only_their_owned_files() {
     let images = dir.join("shellboy-acp/images");
     fs::create_dir_all(&images).unwrap();
     fs::write(images.join(format!("{}.png", "a".repeat(64))), b"acp").unwrap();
+    for ext in ["PNG", "jpeg", "svg+xml"] {
+        // Distinct hashes also let this run on case-insensitive filesystems.
+        fs::write(images.join(format!("{}.{ext}", "b".repeat(64))), b"ignore").unwrap();
+    }
+    for ext in ["jpg", "svg"] {
+        fs::write(images.join(format!("{}.{ext}", "c".repeat(64))), b"ok").unwrap();
+    }
     fs::write(images.join("unowned.png"), b"ignore").unwrap();
     let acp = env!("CARGO_BIN_EXE_shellboy-acp");
     let mut command = Command::new(acp);
@@ -148,7 +181,7 @@ fn status_only_binaries_count_only_their_owned_files() {
     }
     assert_eq!(
         result(command.output().unwrap())["saved_images"]["bytes"],
-        3
+        7
     );
     assert!(
         !run(acp, &["storage", "remove", "saved-images"])
