@@ -23,6 +23,11 @@ Use the editor channel attached to this Shellboy Thread to publish a plan and re
 - `shellboy-editor` available in that Thread's shell.
 - The target path must resolve inside the editor session's project. Relative paths start in the shell's current directory.
 
+ACP can register a Thread instruction for a usable editor channel and remove
+its confirmed registration on session close. Treat the instruction as guidance,
+not a liveness check. See [the editor channel guide](../../docs/acp-zed.md#editor-channel--エディターチャネル)
+for refusal and unconfirmed outcomes.
+
 ## Questions to ask the person
 
 - Which editor file should be read or changed, and what exact change do you want?
