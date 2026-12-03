@@ -398,7 +398,17 @@ if argv[2:4] == ['layer', 'add']:
             hold(gate, argv[argv.index('--thread') + 1])
             sys.stdout.buffer.write(result.stdout)
             sys.exit(result.returncode)
+if argv[2:4] == ['thread', 'create'] and (gates / 'new-create-receipt').exists():
+    result = subprocess.run([core, *argv], stdout=subprocess.PIPE, check=True)
+    hold('new-create-receipt', json.loads(result.stdout)['result']['thread_id'])
+    sys.stdout.buffer.write(result.stdout)
+    sys.exit(0)
 if argv[2:4] == ['layer', 'remove']:
+    marker = gates / 'fail-layer-remove'
+    if marker.exists():
+        marker.unlink()
+        print(json.dumps(dict(protocol_version=80, ok=False, error=dict(code='injected_failure'))))
+        sys.exit(1)
     hold('layer-remove', argv[argv.index('--thread') + 1])
 def log(op, data):
     with open({str(witnessed)!r}, 'a') as stream:
@@ -711,7 +721,9 @@ os.execv(core, [core, *argv])
         assert refused['error']['data'] == rejected['error'], refused
         assert refused['error']['message'] == rejected['error']['message'], refused
         assert not model_selectors(read_model_update(target['sessionId']))
-        model_request('session/close', target)
+        tx('session/close', target, 'close-deleted-thread')
+        refused = output.get(timeout=35)
+        assert refused['id'] == 'close-deleted-thread' and 'error' in refused, refused
         print('ACP model select: 1 passed (Core catalogue, next prompt, refusals, lost receipt, latest selector, catalogue outage)')
         if mcp:
             fixture = pathlib.Path(tmp) / 'acp-mcp-fixture.py'
@@ -1839,7 +1851,7 @@ for line in sys.stdin:
             assert resumed['id'] == 'terminal-resume' and 'result' in resumed, resumed
             print('ACP native terminal (retirement despite Kill refusal): 1 passed')
         acp.stdin.close()
-        assert acp.wait(timeout=10) == 0
+        assert acp.wait(timeout=10) == 1  # The deleted Thread refused retirement.
         if editor:
             # A separate client advertises no terminal capability in the normal run.
             acp = subprocess.Popen([bridge, '--shellboy', str(adapter), '--data-dir', str(data)],
@@ -1934,6 +1946,20 @@ for line in sys.stdin:
                 return [item for item in cli('layer', 'list', '--thread', thread)['items']
                         if item['owner'] == 'shellboy-acp']
 
+            ready, release = arm('new-create-receipt')
+            tx('session/new', dict(cwd=str(project), mcpServers=[]), 'racing-new')
+            racing_thread = ready.get(timeout=10)
+            tx('session/resume', dict(sessionId=racing_thread, cwd=str(project)), 'winning-resume')
+            assert rx()['id'] == 'winning-resume'
+            registration, = [item['registration_id'] for item in editor_layers(racing_thread)]
+            os.write(release, b'x')
+            frame = rx()
+            assert frame['id'] == 'racing-new' and 'error' in frame, frame
+            assert [item['registration_id'] for item in editor_layers(racing_thread)] == [registration]
+            tx('session/close', dict(sessionId=racing_thread), 'close-race-winner')
+            assert 'result' in rx()
+            assert not editor_layers(racing_thread)
+
             # Core has committed the add, but the opening effect does not yet have its ID.
             # Close must retire that exact operation without stalling unrelated ACP requests.
             opening_thread = cli('thread', 'create', '--cwd', str(project))['thread_id']
@@ -1970,6 +1996,27 @@ for line in sys.stdin:
             assert acp.wait(timeout=10) == 0
             for thread in (eof_thread, closing_thread, opening_thread):
                 assert not editor_layers(thread), thread
+            acp = subprocess.Popen([bridge, '--shellboy', str(adapter), '--data-dir', str(data)],
+                                   env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            output = lines(acp.stdout)
+            tx('initialize', dict(protocolVersion=1, clientCapabilities={'terminal': True}), 'failure-init')
+            assert 'result' in rx()
+            tx('session/new', dict(cwd=str(project), mcpServers=[]), 'failure-new')
+            failed_thread = rx()['result']['sessionId']
+            registration, = [item['registration_id'] for item in editor_layers(failed_thread)]
+            marker = gate_dir / 'fail-layer-remove'
+            marker.touch()
+            tx('session/resume', dict(sessionId=failed_thread, cwd=str(project)), 'failed-replacement')
+            frame = rx()
+            assert frame['id'] == 'failed-replacement' and 'error' in frame, frame
+            assert not marker.exists()
+            assert [item['registration_id'] for item in editor_layers(failed_thread)] == [registration]
+            tx('session/close', dict(sessionId=failed_thread), 'failed-retirement-close')
+            frame = rx()
+            assert frame['id'] == 'failed-retirement-close' and 'error' in frame, frame
+            acp.stdin.close()
+            assert acp.wait(timeout=10) == 1
+            assert [item['registration_id'] for item in editor_layers(failed_thread)] == [registration]
             print('ACP editor instruction layer lifecycle: 1 passed')
         targets = [json.loads(line) for line in interrupts.read_text().splitlines()]
         assert targets == [shell['turn_id'], stopped, slow, cancelled_question, admission_winner,
