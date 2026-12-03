@@ -1,0 +1,81 @@
+{
+  "packages": {
+    "chrono 0.4.45": {
+      "licenses": [
+        "MIT"
+      ],
+      "package_file": "LICENSE.txt",
+      "sha256": "946c9835d8034d24404f8cfec5f4654cee5dad17e944afc3d06d742cf2882831"
+    },
+    "ryu 1.0.23": {
+      "copyright_file": "src/f2s.rs",
+      "copyright_line": 4,
+      "copyright_sha256": "ace23f2d4459055bbb8544c2efc09753fec27ff3ce44648e8015e8aff5696b0c",
+      "licenses": [
+        "Apache-2.0"
+      ],
+      "package_file": "LICENSE-APACHE",
+      "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
+    },
+    "sync_wrapper 1.0.2": {
+      "copyright_file": "src/lib.rs",
+      "copyright_line": 2,
+      "copyright_sha256": "81898bdb0429273524efb125b8b5d3b0fc0fea0e134946b366f043708dc07b83",
+      "licenses": [
+        "Apache-2.0"
+      ],
+      "package_file": "LICENSE",
+      "sha256": "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594"
+    },
+    "windows-core 0.62.2": {
+      "licenses": [
+        "MIT"
+      ],
+      "package_file": "license-mit",
+      "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+    },
+    "windows-implement 0.60.2": {
+      "licenses": [
+        "MIT"
+      ],
+      "package_file": "license-mit",
+      "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+    },
+    "windows-interface 0.59.3": {
+      "licenses": [
+        "MIT"
+      ],
+      "package_file": "license-mit",
+      "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+    },
+    "windows-link 0.2.1": {
+      "licenses": [
+        "MIT"
+      ],
+      "package_file": "license-mit",
+      "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+    },
+    "windows-result 0.4.1": {
+      "licenses": [
+        "MIT"
+      ],
+      "package_file": "license-mit",
+      "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+    },
+    "windows-strings 0.5.1": {
+      "licenses": [
+        "MIT"
+      ],
+      "package_file": "license-mit",
+      "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+    },
+    "windows-sys 0.61.2": {
+      "licenses": [
+        "MIT"
+      ],
+      "package_file": "license-mit",
+      "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+    }
+  },
+  "templates": {}
+}

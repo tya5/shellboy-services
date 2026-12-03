@@ -22,6 +22,11 @@ jobs:
       - name: Install pinned Rust toolchain
         shell: bash
         run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt --component clippy
+      - name: Check notice source and archive fixtures
+        run: python -B -m unittest discover -s scripts/tests
+      - name: Verify locked release notices
+        if: runner.os == 'Linux'
+        run: sh scripts/generate-third-party-notices.sh "$RUNNER_TEMP/THIRD-PARTY-NOTICES.html"
       - run: cargo +"$RUST_TOOLCHAIN" fmt --all -- --check
       - run: cargo +"$RUST_TOOLCHAIN" clippy --locked --all-targets -- -D warnings
       - name: Run locked tests
