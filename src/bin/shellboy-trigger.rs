@@ -274,7 +274,7 @@ mod tests {
         let source = root.join("source.sh");
         fs::write(
             &source,
-            &format!("printf '%s' '{}'\n", output.replace('\'', "'\\''")),
+            format!("printf '%s' '{}'\n", output.replace('\'', "'\\''")),
         )
         .unwrap();
         let fake_shellboy = root.join("shellboy.sh");
@@ -282,7 +282,7 @@ mod tests {
         let log_shell = log_path.to_string_lossy().replace('\'', "'\\''");
         fs::write(
             &fake_shellboy,
-            &format!(
+            format!(
                 "[ \"$1 $2\" = 'message send' ] || exit 31\ncat >> '{log_shell}'\nprintf '\\n---\\n' >> '{log_shell}'\n"
             ),
         ).unwrap();
