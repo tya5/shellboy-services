@@ -35,35 +35,6 @@ jobs:
         if: runner.os == 'Linux' || runner.os == 'Windows'
         id: core
         run: python -B scripts/verify-release-core.py --pairing
-      - name: Identify the exact Core source build
-        if: steps.core.outputs.kind == 'commit'
-        id: core-build
-        run: |
-          target=$(rustc +"$RUST_TOOLCHAIN" -vV | sed -n 's/^host: //p' | tr -d '\r')
-          case "$RUNNER_OS/$target" in
-            Linux/x86_64-unknown-linux-gnu|Windows/x86_64-pc-windows-msvc) ;;
-            *) echo "Unexpected ACP Core build target: $RUNNER_OS/$target" >&2; exit 1 ;;
-          esac
-          echo "target=$target" >> "$GITHUB_OUTPUT"
-          digest=$(rustc +"$RUST_TOOLCHAIN" -vV | sha256sum | cut -d ' ' -f 1)
-          echo "key=services-exact-owner-v1-${{ steps.core.outputs.pin }}-$target-$ImageOS-$digest-${{ hashFiles('.github/workflows/ci.yml') }}" >> "$GITHUB_OUTPUT"
-      - name: Restore the exact Core binary
-        if: steps.core.outputs.kind == 'commit'
-        id: core-cache
-        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4
-        with:
-          path: ${{ runner.temp }}/exact-owner-bin
-          key: ${{ steps.core-build.outputs.key }}
-      - name: Build the verified Core commit on a cache miss
-        if: steps.core.outputs.kind == 'commit' && steps.core-cache.outputs.cache-hit != 'true'
-        env:
-          CORE_TARGET: ${{ steps.core-build.outputs.target }}
-        run: |
-          cargo +"$RUST_TOOLCHAIN" install --locked --profile release --target "$CORE_TARGET" --bin shellboy --path "$RUNNER_TEMP/exact-owner-source" --root "$RUNNER_TEMP/exact-owner-install"
-          mkdir "$RUNNER_TEMP/exact-owner-bin"
-          name=shellboy
-          if [ "$RUNNER_OS" = Windows ]; then name=shellboy.exe; fi
-          cp "$RUNNER_TEMP/exact-owner-install/bin/$name" "$RUNNER_TEMP/exact-owner-bin/$name"
       - name: Obtain the exact ACP pairing binary
         if: runner.os == 'Linux' || runner.os == 'Windows'
         id: core-bin
@@ -82,10 +53,12 @@ jobs:
           fi
           case "$CORE_PIN_KIND" in
             commit)
-              binary="$RUNNER_TEMP/exact-owner-bin/$name"
-              expected=$(python -c 'import sys, tomllib; m = tomllib.load(open(sys.argv[1], "rb")); v = m["package"]["version"]; print(m["workspace"]["package"]["version"] if v == {"workspace": True} else v)' "$RUNNER_TEMP/exact-owner-source/Cargo.toml" | tr -d '\r')
-              actual=$("$binary" --version | tr -d '\r')
-              test "$actual" = "shellboy $expected"
+              (
+                cd "$RUNNER_TEMP/exact-owner-source"
+                test -f rust-toolchain.toml
+                cargo build --locked --release --target "$target" --target-dir "$RUNNER_TEMP/exact-owner-build" --bin shellboy
+              )
+              binary="$RUNNER_TEMP/exact-owner-build/$target/release/$name"
               ;;
             tag)
               core_dir=$(mktemp -d)
@@ -117,12 +90,6 @@ jobs:
         run: |
           cargo +"$RUST_TOOLCHAIN" build --locked --bin shellboy-acp --bin shellboy-editor
           python -B tests/acp-editor-windows.py "$CORE_BINARY" target/debug/shellboy-acp.exe target/debug/shellboy-editor.exe
-      - name: Save the exact owner binary after pairing
-        if: success() && steps.core.outputs.kind == 'commit' && steps.core-cache.outputs.cache-hit != 'true' && github.repository == 'tya5/shellboy-services' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/land/batch')
-        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4
-        with:
-          path: ${{ runner.temp }}/exact-owner-bin
-          key: ${{ steps.core-build.outputs.key }}
       - name: Check POSIX recipes
         if: runner.os != 'Windows' # Requires POSIX shell and executable permissions.
         run: |
