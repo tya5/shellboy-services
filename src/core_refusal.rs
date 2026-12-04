@@ -21,12 +21,12 @@ mod tests {
     #[test]
     fn renders_only_core_protocol_refusals() {
         let mut receipt = json!({"ok":false,"error":{
-            "code":"protocol_mismatch","message":"Client protocol 89 does not match Core protocol 90.",
-            "hint":"Update the client to a build for protocol 90."}});
-        let shown = protocol_mismatch(&receipt).unwrap();
-        assert!(shown.contains("Client protocol 89"));
-        assert!(shown.contains("Core protocol 90"));
-        assert!(shown.contains("Update the client"));
+            "code":"protocol_mismatch","message":"supplied refusal",
+            "hint":"distinct supplied remedy"}});
+        assert_eq!(
+            protocol_mismatch(&receipt).as_deref(),
+            Some("supplied refusal distinct supplied remedy")
+        );
         receipt["error"]["code"] = json!("invalid_state");
         assert!(protocol_mismatch(&receipt).is_none());
     }

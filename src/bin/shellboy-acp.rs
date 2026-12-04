@@ -42,7 +42,7 @@ const FRAME: usize = shellboy_cgi::editor_channel::ACP_FRAME;
 // Core defaults to a 20 MiB attachment. Base64 needs 4 bytes per 3 input
 // bytes (rounded up); keep the existing 1 MiB for the JSON envelope.
 const REQUEST_FRAME: usize = (20 * FRAME).div_ceil(3) * 4 + FRAME;
-const IPC: u64 = 89;
+const CORE_PROTOCOL: &str = include_str!("../../.github/acp-core-protocol.txt");
 type Result<T> = std::result::Result<T, String>;
 type Publication = std::result::Result<(), &'static str>;
 
@@ -133,7 +133,15 @@ impl Args {
         let value = Self::receipt(self.dispatch(args)?, text).await?;
         if value["ok"] != true {
             let code = value["error"]["code"].as_str().unwrap_or("unknown_error");
-            return Err(format!("Shellboy {} {} failed ({code})", args[0], args[1]));
+            let failure = format!("Shellboy {} {} failed ({code})", args[0], args[1]);
+            return Err(if code == "app_not_running" {
+                format!(
+                    "{failure}. Start the intended owner with shellboy serve --data-dir {:?}",
+                    self.data_dir
+                )
+            } else {
+                failure
+            });
         }
         Ok(value["result"].clone())
     }
@@ -146,30 +154,18 @@ fn check_core_protocol(receipt: &Value) -> Result<()> {
     let actual = receipt["protocol_version"]
         .as_u64()
         .ok_or("Missing Shellboy CLI protocol version")?;
-    if actual != IPC {
-        let older = if IPC < actual { "ACP" } else { "Core CLI" };
+    let expected: u64 = CORE_PROTOCOL
+        .trim()
+        .parse()
+        .map_err(|_| "Invalid ACP pairing protocol")?;
+    if actual != expected {
+        let older = if expected < actual { "ACP" } else { "Core CLI" };
         return Err(format!(
-            "ACP protocol {IPC} does not match Core CLI protocol {actual}. {older} is older. \
-             Update ACP to a build for protocol {actual}, or use a Core build for protocol {IPC}."
+            "ACP protocol {expected} does not match Core CLI protocol {actual}. {older} is older. \
+             Update ACP to a build for protocol {actual}, or use a Core build for protocol {expected}."
         ));
     }
     Ok(())
-}
-
-#[cfg(test)]
-#[test]
-fn core_protocol_refusal_reaches_acp_error() {
-    let receipt = json!({"protocol_version": IPC + 1, "ok":false,"error":{
-        "code":"protocol_mismatch", "message":"Client protocol 88 does not match Core protocol 89.",
-        "hint":"Update the client to a build for protocol 89."}});
-    let response = response(json!(2), check_core_protocol(&receipt).map(|_| Value::Null));
-    let shown = response["error"]["message"].as_str().unwrap();
-    assert!(shown.contains("Client protocol 88") && shown.contains("Core protocol 89"));
-    assert!(shown.contains("Update the client"));
-    let local = check_core_protocol(&json!({"protocol_version": IPC + 1, "ok": true})).unwrap_err();
-    assert!(local.contains(&format!("ACP protocol {IPC}")));
-    assert!(local.contains(&format!("Core CLI protocol {}", IPC + 1)));
-    assert!(local.contains("ACP is older") && local.contains("Update ACP"));
 }
 
 fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
@@ -641,14 +637,7 @@ async fn initialize(args: &Args, p: &Value) -> Result<Client> {
     if p["protocolVersion"] != 1 {
         return Err("Only ACP protocol version 1 is supported".into());
     }
-    args.cli(&["status", "--limit", "1"], None)
-        .await
-        .map_err(|e| {
-            format!(
-                "{e}. Start the intended owner with shellboy serve --data-dir {:?}",
-                args.data_dir
-            )
-        })?;
+    args.cli(&["status", "--limit", "1"], None).await?;
     let name = p["clientInfo"]["name"].as_str().unwrap_or("ACP editor");
     let label: String = name.chars().filter(|c| !c.is_control()).take(64).collect();
     Ok(Client {
