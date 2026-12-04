@@ -80,6 +80,14 @@ shellboy message get --message "$SENT_ASK_ID"
 
 Manually check the named inbox at session start and after work before going idle. There is no CLI wait condition for a new named Ask; lifecycle hooks are not arrival notifications. Use the same `SKILL.md` in every agent. See [per-agent installation and tool settings](install.md). Use Shellboy only through the local shell, with the person's normal approval rules. Do not add a connector, use a browser tool to access Shellboy, or relax the sandbox to work around a refusal.
 
+### Build a Studio app with a service
+
+Read the [Studio Apps guide](https://github.com/tya5/shellboy-studio/blob/main/docs/guides/user-guide.md#apps) for app registration and service calls, the [Core CLI reference](https://github.com/tya5/shellboy/blob/main/docs/guides/cli-reference.md) for service ownership, and the [Kanban CGI recipe](../kanban-cgi/SKILL.md) for a complete read-only example and platform commands. If installing only this skill, find that example in the [Services repository](https://github.com/tya5/shellboy-services/tree/main/recipes/kanban-cgi).
+
+1. Confirm the local owner, exact target Thread, app and service folders, and permission to start a service. Create the separate frontend and backend using the guide and example; test with synthetic data and keep credentials out of the app folder.
+2. On the owner's machine, run the recipe's `shellboy service add` with the explicit target Thread, service name, working directory and approved command. This starts the backend; it does not register a Studio page. Use the same Thread ID with the recipe's `shellboy artifact add` and `shellboy-app:` URI to register the frontend.
+3. Follow the recipe's verification: check the exact service in that Thread, then have the person open Apps in Studio and exercise the harmless example. Follow the same recipe for stopping and removing it. If the required service binary, compatible app API, or owner's local filesystem access is unavailable, stop and report the gap; this skill does not provision them.
+
 ## Verification
 
 Use an isolated local fixture and harmless text, not production conversations. The requested trace is T asks `claude-a`, `claude-a` asks `codex-b` for a sub-part, `codex-b` replies, `claude-a` replies to T, and T observes settlement. **The second hop is blocked on current Core:** a person-owned terminal cannot create a named Ask. Stop there when verifying that exact trace; do not proxy through a Thread or substitute an identity. There is no direct named `message send` from that terminal either.
