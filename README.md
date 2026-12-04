@@ -23,6 +23,7 @@ Recipes are instructions, not installers or a registry. They do not grant permis
 - [Mail sorting](recipes/mail-sorting/SKILL.md): use Himalaya and a receiving trigger for mail review; verify delivery offline before configuring an account.
 - [Office documents](recipes/office-documents/SKILL.md): read, convert, and create or edit copies of local Office documents from a shell.
 
+- [Terminal agent](recipes/terminal-agent/SKILL.md): join a Shellboy team from an existing interactive Claude Code, Codex, or agy terminal.
 - [Team administration](recipes/team-admin/SKILL.md): set up separate owners, push-only health reports, and approved owner-to-owner routes.
 
 See [the recipe format](docs/recipe-format.md) before adding a recipe.
