@@ -637,7 +637,7 @@ enum Fact {
     Discovered(u64, questions::Scan, Result<Value>),
     Validated(String, Validation, Result<Value>),
     ReplyStarted(String, bool),
-    Replied(String, Result<Value>),
+    Replied(String, std::result::Result<Value, super::ExchangeError>),
 }
 
 struct Frame(Value, Option<Weak<questions::Publication>>);
@@ -1079,7 +1079,16 @@ impl State {
                     if matches!(&self.answer, Some(Answer::Dispatched { id: current }) if *current == id)
                     {
                         self.answer = None;
-                        self.notice(thread, notices, reply_notice(outcome));
+                        match outcome {
+                            Err(super::ExchangeError::Mismatch(error)) => {
+                                self.notice(thread, notices, &error.guidance)
+                            }
+                            other => self.notice(
+                                thread,
+                                notices,
+                                reply_notice(other.map_err(String::from)),
+                            ),
+                        }
                     }
                 }
             },
@@ -1211,7 +1220,9 @@ enum ValidationNext {
 impl Validation {
     async fn read(&self, args: &Args, thread: &str, turn: &str, ask: &str) -> Result<Value> {
         match self {
-            Self::Owner => Args::receipt(args.dispatch(&["status", "--limit", "1"])?, None).await,
+            Self::Owner => {
+                Ok(Args::receipt(args.dispatch(&["status", "--limit", "1"])?, None).await?)
+            }
             Self::Turn(_) => turn_state(args, thread, turn).await,
             Self::Ask(_) => args.cli(&["message", "get", "--message", ask], None).await,
         }
@@ -1310,13 +1321,17 @@ impl Actor {
                 let child = args.dispatch(&["turn", "interrupt", "--turn", &turn])?;
                 let writes = writes.clone();
                 tokio::spawn(async move {
-                    let result = Args::receipt(child, None).await.and_then(|receipt| {
-                        if receipt["ok"] == true || receipt["error"]["code"] == "invalid_state" {
-                            Ok(Fact::Interrupted)
-                        } else {
-                            Err("Shellboy did not confirm the Turn interrupt".into())
-                        }
-                    });
+                    let result = Args::receipt(child, None)
+                        .await
+                        .map_err(String::from)
+                        .and_then(|receipt| {
+                            if receipt["ok"] == true || receipt["error"]["code"] == "invalid_state"
+                            {
+                                Ok(Fact::Interrupted)
+                            } else {
+                                Err("Shellboy did not confirm the Turn interrupt".into())
+                            }
+                        });
                     let _ = writes.send(result).await;
                 });
             }

@@ -2,10 +2,10 @@
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-async fn initialize_error(root: &Path, case: &str) -> String {
+fn start_acp(root: &Path, case: &str) -> tokio::process::Child {
     let fixture =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/acp/version-check-core");
-    let mut acp = tokio::process::Command::new(env!("CARGO_BIN_EXE_shellboy-acp"))
+    tokio::process::Command::new(env!("CARGO_BIN_EXE_shellboy-acp"))
         .arg("--data-dir")
         .arg(root.join(case))
         .arg("--shellboy")
@@ -14,7 +14,11 @@ async fn initialize_error(root: &Path, case: &str) -> String {
         .stdout(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .unwrap();
+        .unwrap()
+}
+
+async fn initialize_error(root: &Path, case: &str) -> String {
+    let mut acp = start_acp(root, case);
     let mut stdin = acp.stdin.take().unwrap();
     stdin.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n").await.unwrap();
     let mut line = String::new();
@@ -63,4 +67,33 @@ async fn initialize_reports_the_matching_build_not_a_restart_on_version_skew() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn registration_refusal_reaches_the_owning_editor() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let root = tempfile::tempdir().unwrap();
+        let mut acp = start_acp(root.path(), "layer");
+        let mut input = acp.stdin.take().unwrap();
+        let mut replies = BufReader::new(acp.stdout.take().unwrap()).lines();
+        use serde_json::{Value, json};
+        for request in [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"terminal":true,"session":{"notices":{}}}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":root.path(),"mcpServers":[]}}),
+        ] {
+            input.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+            let frame: Value = serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(frame["id"], request["id"]);
+            assert!(frame.get("result").is_some(), "{frame}");
+        }
+        let frame: Value = serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(frame["method"], "session/update");
+        assert_eq!(frame["params"]["sessionId"], "test-thread");
+        let notice = &frame["params"]["update"];
+        assert_eq!(notice["sessionUpdate"], "notice");
+        let title = notice["title"].as_str().unwrap();
+        assert!(title.contains("Wire versions: CLI 91, owner 92") && title.contains("Matching-build remedy: choose 92 or 91"));
+        drop(input);
+        assert!(acp.wait().await.unwrap().success());
+    }).await.unwrap();
 }

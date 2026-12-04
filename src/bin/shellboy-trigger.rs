@@ -131,8 +131,9 @@ fn run_source(mut command: Command) -> io::Result<SourceOutput> {
     serde_json::from_slice(&output.stdout).map_err(io::Error::other)
 }
 
+const CORE_CLI_RECEIPT_BUDGET: u64 = 512 * 1024;
+
 async fn send(shellboy: Command, data_dir: &Path, thread: &str, text: &str) -> io::Result<()> {
-    const OUTPUT_LIMIT: u64 = 8 * 65_536;
     let mut child = tokio::process::Command::from(shellboy)
         .args(["message", "send", "--data-dir"])
         .arg(data_dir)
@@ -156,30 +157,31 @@ async fn send(shellboy: Command, data_dir: &Path, thread: &str, text: &str) -> i
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     let write = async move { stdin.write_all(text.as_bytes()).await };
-    let ((), (stdout, stdout_overflow), (stderr, stderr_overflow)) = tokio::try_join!(
+    let (_, stdout, stderr, status) = tokio::join!(
         write,
-        capture(stdout, OUTPUT_LIMIT),
-        capture(stderr, OUTPUT_LIMIT),
-    )?;
-    let status = child.wait().await?;
-    if !stdout_overflow
-        && let Ok(receipt) = serde_json::from_slice(&stdout)
+        capture(stdout, CORE_CLI_RECEIPT_BUDGET),
+        capture(stderr, CORE_CLI_RECEIPT_BUDGET),
+        child.wait(),
+    );
+    if status?.success() {
+        return Ok(());
+    }
+    if let Ok((bytes, false)) = &stdout
+        && let Ok(receipt) = serde_json::from_slice(bytes)
         && let Some(refusal) = shellboy_cgi::core_refusal::protocol_mismatch(&receipt)
     {
         return Err(io::Error::other(refusal));
     }
-    if !status.success() {
-        if stdout_overflow || stderr_overflow {
-            return Err(io::Error::other(
-                "Shellboy CLI failed with output over bound",
-            ));
-        }
-        return Err(io::Error::other(format!(
-            "shellboy message send failed: {}",
-            String::from_utf8_lossy(&stderr).trim()
-        )));
+    let (stderr, stderr_overflow) = stderr?;
+    if matches!(stdout, Ok((_, true))) || stderr_overflow {
+        return Err(io::Error::other(
+            "Shellboy CLI failed with output over bound",
+        ));
     }
-    Ok(())
+    Err(io::Error::other(format!(
+        "shellboy message send failed: {}",
+        String::from_utf8_lossy(&stderr).trim()
+    )))
 }
 
 async fn poll_once(
@@ -369,15 +371,18 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), "version facts matching build");
-        let large_success = command("cat >/dev/null; head -c 524289 /dev/zero");
-        send(large_success, root.path(), "thread", "text")
-            .await
-            .unwrap();
-        let large_failure = command("cat >/dev/null; head -c 524289 /dev/zero >&2; exit 1");
-        let error = send(large_failure, root.path(), "thread", "text")
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("output over bound"));
+        let oversized = CORE_CLI_RECEIPT_BUDGET + 1;
+        let output = r#"[{"id":"event","url":"https://example.org/event","title":"Mention","summary":"Please review"}]"#;
+        for (exit, delivered) in [(0, true), (1, false)] {
+            let case = tempfile::tempdir().unwrap();
+            let args = fixture(case.path(), output);
+            fs::write(&args.shellboy, format!(
+                "cat >/dev/null; head -c {oversized} /dev/zero; head -c {oversized} /dev/zero >&2; exit {exit}"
+            )).unwrap();
+            assert_eq!(poll_fixture(&args).await.is_ok(), delivered);
+            let cursor = load_cursor(&args.cursor).unwrap();
+            assert_eq!(cursor.delivered.contains("event"), delivered);
+        }
     }
 
     #[test]
