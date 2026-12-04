@@ -1,4 +1,6 @@
-use super::{Args, Output, Result, notice_update, saved_answer_update, send, string};
+use super::{
+    Args, Output, Result, notice_update, read_saved_answer, saved_answer_update, send, string,
+};
 use serde_json::{Value, json};
 use std::path::{Component, Path, PathBuf};
 
@@ -106,22 +108,32 @@ pub async fn replay(args: &Args, out: &Output, thread: &str, notices: bool) -> R
         .is_some_and(|n| n != 0);
     let mut shortened = false;
     for row in rows {
-        let assistant = match row["kind"].as_str() {
-            Some("user") => false,
-            Some("assistant_response") => true,
-            _ => continue,
-        };
-        shortened |= row["excerpt_truncated"] == true || row["excerpt_omitted"] == true;
-        if let Some(text) = row["excerpt"].as_str().filter(|s| !s.is_empty()) {
-            let id = string(row, "node_id")?;
-            let chunk = if assistant {
-                saved_answer_update(id, text)
-            } else {
-                json!({"sessionUpdate":"user_message_chunk","messageId":id,"content":{"type":"text","text":text}})
-            };
-            update(out, thread, chunk).await?;
+        let kind = row["kind"].as_str();
+        if !matches!(kind, Some("user" | "assistant_response")) {
+            continue;
+        }
+        if row["excerpt_omitted"] == true {
+            shortened = true;
+            continue;
+        }
+        let id = string(row, "node_id")?;
+        if kind == Some("assistant_response") {
+            // Generic History excerpts may render tool arguments for tool-only nodes.
+            let body = read_saved_answer(args, id, "8192").await?;
+            let text = string(&body, "text")?;
+            let end = text.char_indices().nth(2048).map_or(text.len(), |(i, _)| i);
+            shortened |= end < text.len() || !body["next_cursor"].is_null();
+            if !text.is_empty() {
+                update(out, thread, saved_answer_update(id, &text[..end])).await?;
+            }
+        } else {
+            shortened |= row["excerpt_truncated"] == true;
+            if let Some(text) = row["excerpt"].as_str().filter(|s| !s.is_empty()) {
+                update(out, thread, json!({"sessionUpdate":"user_message_chunk","messageId":id,"content":{"type":"text","text":text}})).await?;
+            }
         }
     }
+
     if earlier || shortened {
         update(
             out,

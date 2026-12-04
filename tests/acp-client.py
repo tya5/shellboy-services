@@ -950,7 +950,7 @@ for line in sys.stdin:
         answer = ''.join(chunk['content']['text'] for chunk in answers)
         nodes = {chunk['messageId'] for chunk in answers}
         assert len(nodes) == 1, nodes
-        body = cli('history', 'read', '--node', nodes.pop(), '--limit-bytes', '65536')
+        body = cli('history', 'read', '--node', nodes.pop(), '--end-message-only', '--limit-bytes', '65536')
         assert body['kind'] == 'assistant_response', body
         assert answer == body['text'] == '{"answer":"saved JSON is valid answer text"}', answer
         def saved_input(marker):
