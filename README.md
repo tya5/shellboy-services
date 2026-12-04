@@ -36,6 +36,12 @@ CI checks formatting, Clippy with warnings denied, and locked tests on Linux,
 macOS, and Windows. POSIX-only recipe checks run on Linux and macOS; Rust tests
 that require POSIX are gated with `#[cfg(unix)]`.
 
+During development, Services main may pin a commit already on Core main,
+never a Core task-branch tip. A Services release must pin an official published
+stable Core `vX.Y.Z` tag in `.github/acp-core-pin.txt`. A commit pin, draft,
+prerelease, or Git tag with no published release stops the release before
+notices or binaries are built. The guard does not change the pin.
+
 A `v*` tag builds every Cargo binary and creates a draft release with one
 `tar.gz` archive per target (Apple Silicon macOS, x86-64 Windows MSVC, and
 x86-64 GNU/Linux), a separate recipes and documentation archive, and
