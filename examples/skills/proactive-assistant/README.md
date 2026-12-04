@@ -22,7 +22,7 @@ Attach and remove are operator actions, not part of the skill's per-Turn checkli
 
 ## Count proposals and choices
 
-The skill delivers one human Ask per batch, with up to three numbered options and `none`. The Ask appears in Studio's Inbox and the Thread's question card. Only a clear human reply choosing one of that Ask's options approves an action.
+The skill delivers one human Ask per batch, with up to three numbered options and `none`. The Ask appears in Studio's Inbox and the Thread's question card. Only a clear human reply choosing one of that Ask's options approves an action. Before a new batch is sent, the skill withdraws only its own unanswered proposal Asks, leaving at most the latest batch open. It does not withdraw anything when there is no replacement to send. Withdrawn batches keep their history and count as cancelled, not accepted.
 
 Use the chosen Thread's sent human Asks and their saved reply states, not assistant answer excerpts. Query each current CLI state (follow `--cursor` as needed):
 
