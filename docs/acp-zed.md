@@ -18,10 +18,10 @@ ACP ブリッジはプロジェクトのディレクトリに Thread を作成�
 
 ## Configure / 設定
 
-Use `shellboy-acp` from a Services v0.5.1 binary archive, or build it from this
-repository with `cargo build --locked --bin shellboy-acp`. Use an already running
-owner matching the ACP CI pin (Core v0.23.0, IPC 85) for your chosen data directory,
-or start that owner explicitly with the command below.
+Build this revision with `cargo build --locked --bin shellboy-acp` and use a Core
+owner matching `.github/acp-core-pin.txt` (IPC 88) for your chosen data directory.
+For a Services release archive, follow that release's Core pairing instead.
+If the matching owner is not running, start it explicitly:
 
 ```sh
 /absolute/path/to/shellboy serve --data-dir "/absolute/path/to/owner data"
@@ -36,10 +36,10 @@ Set `command` to `shellboy-acp`, not `shellboy`; the Core binary goes after
 `--shellboy` in `args`. If `"disable_ai": true` hides the Agent Panel, change
 it to `"disable_ai": false`.
 
-Services v0.5.1 のバイナリアーカイブに含まれる `shellboy-acp` を使うか、このリポジトリで
-`cargo build --locked --bin shellboy-acp` を実行してビルドします。指定したデータディレクトリで
-ACP CI と同じ Core リリース（v0.23.0、IPC 85）のオーナーが起動済みなら、そのまま使えます。
-起動していない場合は、次のコマンドで起動します。
+このリビジョンでは `cargo build --locked --bin shellboy-acp` でビルドし、指定した
+データディレクトリで `.github/acp-core-pin.txt` と一致する Core オーナー（IPC 88）を使います。
+Services のリリースアーカイブを使う場合は、そのリリースが指定する Core を使ってください。
+対応するオーナーが起動していない場合は、次のコマンドで起動します。
 
 ```sh
 /absolute/path/to/shellboy serve --data-dir "/absolute/path/to/owner data"
