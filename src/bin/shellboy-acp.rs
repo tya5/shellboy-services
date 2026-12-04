@@ -660,13 +660,28 @@ async fn open(args: &Args, p: &Value) -> Result<(String, SessionPaths)> {
     ))
 }
 
-fn editor_notice(thread: &str, notices: bool) -> Value {
-    let title = "Shellboy editor channel unavailable for this session";
-    let update = if notices {
-        json!({"sessionUpdate":"notice","severity":"warning","title":title})
+fn saved_answer_update(id: &str, text: &str) -> Value {
+    json!({"sessionUpdate":"agent_message_chunk","messageId":id,"content":{"type":"text","text":text}})
+}
+
+fn thought_update(text: &str) -> Value {
+    json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":text}})
+}
+
+fn notice_update(notices: bool, severity: &str, text: &str) -> Value {
+    if notices {
+        json!({"sessionUpdate":"notice","severity":severity,"title":text})
     } else {
-        json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":format!("[{title}.]")}})
-    };
+        thought_update(text)
+    }
+}
+
+fn editor_notice(thread: &str, notices: bool) -> Value {
+    let update = notice_update(
+        notices,
+        "warning",
+        "Shellboy editor channel unavailable for this session",
+    );
     json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":thread,"update":update}})
 }
 
@@ -1146,8 +1161,8 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                 match start {
                     Ok((thread, g, scoped, cwd, blocks, detached, cancelled, prompt_id)) => {
                         let client = client.as_ref().expect("initialized");
-                        let (label, terminal, form) =
-                            (client.label.clone(), client.terminal, client.form);
+                        let (label, terminal, form, notices) =
+                            (client.label.clone(), client.terminal, client.form, client.notices);
                         #[cfg(any(unix, windows))]
                         let cards = match sessions.get(&thread) {
                             Some(Session::Open {
@@ -1166,6 +1181,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                                 active_thread,
                                 terminal,
                                 form,
+                                notices,
                                 forms,
                                 prompt_id,
                                 cancelled,

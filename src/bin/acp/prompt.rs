@@ -1,4 +1,7 @@
-use super::{Args, Outbound, Output, Result, questions, send, string};
+use super::{
+    Args, Outbound, Output, Result, notice_update, questions, saved_answer_update, send, string,
+    thought_update,
+};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -158,6 +161,7 @@ struct Display<'a> {
     out: &'a Output,
     thread: &'a str,
     terminal: bool,
+    notices: bool,
     #[cfg(any(unix, windows))]
     cards: super::editor_terminal::Cards,
     previews: BTreeMap<String, Preview>,
@@ -186,7 +190,7 @@ impl Display<'_> {
         if text.is_empty() {
             return Ok(());
         }
-        self.update(json!({"sessionUpdate":"agent_message_chunk","messageId":id,"content":{"type":"text","text":text}})).await
+        self.update(saved_answer_update(id, text)).await
     }
 
     async fn live(&mut self, event: &Value, args: &Args, turn: &str) -> Result<()> {
@@ -221,7 +225,7 @@ impl Display<'_> {
             }
         }
         for text in thoughts {
-            self.update(json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":text}})).await?;
+            self.update(thought_update(text)).await?;
         }
         for end in event["attempt_ends"].as_array().into_iter().flatten() {
             if end["outcome"] == "not_adopted" {
@@ -245,6 +249,9 @@ impl Display<'_> {
                 None,
             )
             .await?;
+        if body["kind"] != "assistant_response" {
+            return Ok(());
+        }
         let text = body["text"].as_str().ok_or("Missing saved answer text")?;
         let attempt = row["provenance"]["attempt_id"]
             .as_str()
@@ -255,7 +262,12 @@ impl Display<'_> {
         }
         self.chunk(id, text).await?;
         if !body["next_cursor"].is_null() {
-            self.update(json!({"sessionUpdate":"notice","severity":"info","title":"Read the remaining saved answer in Shellboy History"})).await?;
+            self.update(notice_update(
+                self.notices,
+                "info",
+                "Read the remaining saved answer in Shellboy History",
+            ))
+            .await?;
         }
         Ok(())
     }
@@ -430,6 +442,7 @@ async fn observe(
     out: &Output,
     thread: &str,
     terminal: bool,
+    notices: bool,
     admission: Admission,
     progress: watch::Sender<u64>,
     snapshot: Option<super::diffs::Snapshot>,
@@ -447,6 +460,7 @@ async fn observe(
         out,
         thread,
         terminal,
+        notices,
         #[cfg(any(unix, windows))]
         cards,
         previews: BTreeMap::new(),
@@ -571,6 +585,7 @@ pub struct Actor {
     out: Output,
     thread: String,
     terminal: bool,
+    notices: bool,
     can_form: bool,
     forms: questions::Responses,
     prompt_id: u64,
@@ -656,7 +671,6 @@ enum Answer {
     },
     Dispatched {
         id: String,
-        ask: String,
     },
 }
 
@@ -783,13 +797,9 @@ impl State {
         self.dismissal.is_some() || self.opening.is_some() || self.notice.is_some()
     }
 
-    fn notice(&mut self, thread: &str, ask: &str, text: &str) {
+    fn notice(&mut self, thread: &str, notices: bool, text: &str) {
         self.notice = Some(Frame(
-            update_frame(
-                thread,
-                json!({"sessionUpdate":"agent_message_chunk",
-            "messageId":ask,"content":{"type":"text","text":text}}),
-            ),
+            update_frame(thread, notice_update(notices, "info", text)),
             None,
         ));
     }
@@ -800,6 +810,7 @@ impl State {
         thread: &str,
         prompt: u64,
         can_form: bool,
+        notices: bool,
     ) -> Outcome<Vec<Cmd>> {
         let mut cmds = Vec::new();
         match input {
@@ -1005,7 +1016,7 @@ impl State {
                                     self.offer_dirty = false;
                                     cmds.push(Cmd::Register { id, text });
                                 } else if self.announced.insert(ask.clone()) {
-                                    self.notice(thread, &ask, &format!("Question for you: {text}\n\nReply to this question in Shellboy."));
+                                    self.notice(thread, notices, &format!("Question for you: {text}\n\nReply to this question in Shellboy."));
                                 }
                             }
                             Ok(_) => (),
@@ -1045,11 +1056,10 @@ impl State {
                             }
                             Ok(ValidationNext::Settled) => self.answer = None,
                             Err(_) => {
-                                let ask = ask.clone();
                                 self.close_questions(&mut cmds);
                                 self.notice(
                                     thread,
-                                    &ask,
+                                    notices,
                                     "No reply was sent. Check the question in Shellboy.",
                                 );
                             }
@@ -1062,22 +1072,22 @@ impl State {
                     {
                         if started {
                             self.discovery.handled(&ask);
-                            self.answer = Some(Answer::Dispatched { id, ask });
+                            self.answer = Some(Answer::Dispatched { id });
                         } else {
                             self.close_questions(&mut cmds);
                             self.notice(
                                 thread,
-                                &ask,
+                                notices,
                                 "No reply was sent. Check the question in Shellboy.",
                             );
                         }
                     }
                 }
                 Fact::Replied(id, outcome) => {
-                    if matches!(&self.answer, Some(Answer::Dispatched { id: current, .. }) if *current == id)
-                        && let Some(Answer::Dispatched { ask, .. }) = self.answer.take()
+                    if matches!(&self.answer, Some(Answer::Dispatched { id: current }) if *current == id)
                     {
-                        self.notice(thread, &ask, reply_notice(outcome));
+                        self.answer = None;
+                        self.notice(thread, notices, reply_notice(outcome));
                     }
                 }
             },
@@ -1244,6 +1254,7 @@ impl Actor {
         thread: String,
         terminal: bool,
         can_form: bool,
+        notices: bool,
         forms: questions::Responses,
         prompt_id: u64,
         cancel: oneshot::Receiver<()>,
@@ -1254,6 +1265,7 @@ impl Actor {
             out,
             thread,
             terminal,
+            notices,
             can_form,
             forms,
             prompt_id,
@@ -1366,7 +1378,13 @@ impl Actor {
         let tx = self.out.tx.clone();
         let mut permit: Option<tokio::sync::mpsc::Permit<Outbound>> = None;
         loop {
-            let commands = state.transition(input, &self.thread, self.prompt_id, self.can_form)?;
+            let commands = state.transition(
+                input,
+                &self.thread,
+                self.prompt_id,
+                self.can_form,
+                self.notices,
+            )?;
             let mut followup = None;
             for cmd in commands {
                 match cmd {
@@ -1384,6 +1402,7 @@ impl Actor {
                             self.thread.clone(),
                             self.terminal,
                         );
+                        let notices = self.notices;
                         let progress = display_progress.clone();
                         let snapshot = snapshot.take();
                         #[cfg(any(unix, windows))]
@@ -1395,6 +1414,7 @@ impl Actor {
                                     &out,
                                     &thread,
                                     terminal,
+                                    notices,
                                     admission,
                                     progress,
                                     snapshot,

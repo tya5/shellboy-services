@@ -1,4 +1,4 @@
-use super::{Args, Output, Result, send, string};
+use super::{Args, Output, Result, notice_update, saved_answer_update, send, string};
 use serde_json::{Value, json};
 use std::path::{Component, Path, PathBuf};
 
@@ -106,28 +106,33 @@ pub async fn replay(args: &Args, out: &Output, thread: &str, notices: bool) -> R
         .is_some_and(|n| n != 0);
     let mut shortened = false;
     for row in rows {
-        let role = match row["kind"].as_str() {
-            Some("user") => "user_message_chunk",
-            Some("assistant_response") => "agent_message_chunk",
+        let assistant = match row["kind"].as_str() {
+            Some("user") => false,
+            Some("assistant_response") => true,
             _ => continue,
         };
         shortened |= row["excerpt_truncated"] == true || row["excerpt_omitted"] == true;
         if let Some(text) = row["excerpt"].as_str().filter(|s| !s.is_empty()) {
-            update(out, thread, json!({"sessionUpdate":role,"messageId":string(row, "node_id")?,"content":{"type":"text","text":text}})).await?;
+            let id = string(row, "node_id")?;
+            let chunk = if assistant {
+                saved_answer_update(id, text)
+            } else {
+                json!({"sessionUpdate":"user_message_chunk","messageId":id,"content":{"type":"text","text":text}})
+            };
+            update(out, thread, chunk).await?;
         }
     }
     if earlier || shortened {
-        let title = "Earlier history and full messages are in Shellboy";
-        if notices {
-            update(
-                out,
-                thread,
-                json!({"sessionUpdate":"notice","severity":"info","title":title}),
-            )
-            .await?;
-        } else {
-            update(out, thread, json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":format!("\n\n[{title}.]")}})).await?;
-        }
+        update(
+            out,
+            thread,
+            notice_update(
+                notices,
+                "info",
+                "Earlier history and full messages are in Shellboy",
+            ),
+        )
+        .await?;
     }
     Ok(())
 }

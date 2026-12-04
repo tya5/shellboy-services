@@ -944,13 +944,15 @@ for line in sys.stdin:
                 answers.append(update)
             if update['sessionUpdate'] == 'agent_thought_chunk':
                 thoughts.append(update['content']['text'])
-                assert ''.join(thoughts) == '{"command":"provisional fixture"}', thoughts
-                allow_answer.set()
+                if ''.join(thoughts) == '{"command":"provisional fixture"}':
+                    allow_answer.set()
         assert ''.join(thoughts) == '{"command":"provisional fixture"}', thoughts
-        assert len(answers) == 1, answers
-        answer = answers[0]
-        body = cli('history', 'read', '--node', answer['messageId'], '--limit-bytes', '65536')
-        assert answer['content']['text'] == body['text'] == '{"answer":"saved JSON is valid answer text"}', answer
+        answer = ''.join(chunk['content']['text'] for chunk in answers)
+        nodes = {chunk['messageId'] for chunk in answers}
+        assert len(nodes) == 1, nodes
+        body = cli('history', 'read', '--node', nodes.pop(), '--limit-bytes', '65536')
+        assert body['kind'] == 'assistant_response', body
+        assert answer == body['text'] == '{"answer":"saved JSON is valid answer text"}', answer
         def saved_input(marker):
             cut = cli('history', 'window', '--thread', session, '--before', '32', '--after', '0')
             matches = [row for row in cut['items'] if marker in (row['excerpt'] or '')]
@@ -1491,16 +1493,38 @@ for line in sys.stdin:
                 before_duplicate = registrations()
                 assert before_duplicate
                 duplicate_request('initialize', dict(protocolVersion=1, clientCapabilities={
-                    'session': {'notices': {}}, 'plan': {}}), 1)
+                    'plan': {}}), 1)
                 duplicate_request('session/resume', attach, 2)
                 notice = duplicate_output.get(timeout=10)['params']
-                assert notice['sessionId'] == session and notice['update']['sessionUpdate'] == 'notice'
+                assert notice['sessionId'] == session and notice['update']['sessionUpdate'] == 'agent_thought_chunk'
+                assert 'editor channel unavailable' in notice['update']['content']['text']
                 assert registrations() == before_duplicate
                 # A separate Thread on the client that did not advertise fs.
                 no_fs = duplicate_request('session/new', dict(cwd=str(project), mcpServers=[]), 4)['sessionId']
                 for args, kwargs in [(('read', 'buffer.txt'), {}), (('write', 'buffer.txt'), {'input': b'not sent'})]:
                     refused = run_editor(*args, thread=no_fs, **kwargs)
                     assert refused.returncode != 0 and json.loads(refused.stdout)['error']['code'] == 'unsupported_capability'
+                allow_question_finish.clear()
+                request = dict(jsonrpc='2.0', id='no-form-question', method='session/prompt',
+                               params=dict(sessionId=no_fs, prompt=[dict(type='text', text='ACP question fixture 90')]))
+                second.stdin.write((json.dumps(request) + '\n').encode())
+                second.stdin.flush()
+                while True:
+                    frame = duplicate_output.get(timeout=35)
+                    assert frame['method'] == 'session/update', frame
+                    update = frame['params']['update']
+                    assert update['sessionUpdate'] not in ('agent_message_chunk', 'notice'), update
+                    if update['sessionUpdate'] == 'agent_thought_chunk':
+                        assert 'Which option should I use for case 90?' in update['content']['text'], update
+                        assert 'Reply to this question in Shellboy.' in update['content']['text'], update
+                        break
+                pending = cli('message', 'list', '--asked-by-thread', no_fs, '--to', 'human', '--awaiting')
+                [question] = [row for row in pending['items'] if 'case 90?' in row['excerpt']]
+                cli('message', 'reply', '--message', question['message_id'], '--text', 'Use option B.')
+                allow_question_finish.set()
+                while (frame := duplicate_output.get(timeout=35)).get('id') != 'no-form-question':
+                    assert frame['method'] == 'session/update', frame
+                assert frame['result']['stopReason'] == 'end_turn', frame
                 duplicate_request('session/close', dict(sessionId=no_fs), 5)
                 duplicate_request('session/close', dict(sessionId=session), 3)
                 tx('session/close', dict(sessionId=external_to_project), 62)
