@@ -82,7 +82,7 @@ Manually check the named inbox at session start and after work before going idle
 
 ### Build a Studio app with a service
 
-Read the [Studio Apps guide](https://github.com/tya5/shellboy-studio/blob/main/docs/guides/user-guide.md#apps-guides-and-troubleshooting) for app registration and service calls, the [Core CLI reference](https://github.com/tya5/shellboy/blob/main/docs/guides/cli-reference.md) for service ownership, and the [Kanban CGI recipe](../kanban-cgi/SKILL.md) for a complete read-only example and platform commands. If installing only this skill, find that example in the [Services repository](https://github.com/tya5/shellboy-services/tree/main/recipes/kanban-cgi).
+Read the [Studio Apps guide](https://github.com/tya5/shellboy-studio/blob/main/docs/guides/user-guide.md#apps-guides-and-troubleshooting) for app registration and service calls, the [Core CLI reference](https://github.com/tya5/shellboy/blob/main/docs/guides/cli-reference.md) for service ownership, and the [Kanban CGI recipe](https://github.com/tya5/shellboy-services/blob/main/recipes/kanban-cgi/SKILL.md) for a complete read-only example and platform commands.
 
 1. Confirm the local owner, exact target Thread, app and service folders, and permission to start a service. Create the separate frontend and backend using the guide and example; test with synthetic data and keep credentials out of the app folder.
 2. On the owner's machine, run the recipe's `shellboy service add` with the explicit target Thread, service name, working directory and approved command. This starts the backend; it does not register a Studio page. Use the same Thread ID with the recipe's `shellboy artifact add` and `shellboy-app:` URI to register the frontend.

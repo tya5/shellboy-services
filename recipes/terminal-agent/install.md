@@ -1,6 +1,6 @@
 # Install the terminal-agent skill
 
-Place this recipe's one `SKILL.md` in a `terminal-agent/` subdirectory of a supported skills directory. Open a normal interactive session in the person's terminal and ask it to use `terminal-agent`. For Shellboy work, instruct the agent to use only its shell tool and the local Shellboy CLI. A tool restriction is not permission to bypass shell approvals or sandboxing. These locations are documentation-checked; interactive discovery and live Shellboy exchanges have not been tested here.
+Place the entire `recipes/terminal-agent/` directory inside a supported skills directory. Keep its single `SKILL.md` alongside `install.md`, `claude-hooks.md`, and `claude-hook.py`. The companion files keep the local guide links working; copying the hook script does not enable it. Open a normal interactive session in the person's terminal and ask it to use `terminal-agent`. For Shellboy work, instruct the agent to use only its shell tool and the local Shellboy CLI. A tool restriction is not permission to bypass shell approvals or sandboxing. These locations are documentation-checked; interactive discovery and live Shellboy exchanges have not been tested here.
 
 | Agent | Skill location | Keep Shellboy access in the shell |
 | --- | --- | --- |
