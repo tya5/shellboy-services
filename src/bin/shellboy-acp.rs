@@ -660,6 +660,22 @@ async fn open(args: &Args, p: &Value) -> Result<(String, SessionPaths)> {
     ))
 }
 
+async fn read_saved_answer(args: &Args, id: &str, limit: &str) -> Result<Value> {
+    args.cli(
+        &[
+            "history",
+            "read",
+            "--node",
+            id,
+            "--end-message-only",
+            "--limit-bytes",
+            limit,
+        ],
+        None,
+    )
+    .await
+}
+
 fn saved_answer_update(id: &str, text: &str) -> Value {
     json!({"sessionUpdate":"agent_message_chunk","messageId":id,"content":{"type":"text","text":text}})
 }

@@ -1,6 +1,6 @@
 use super::{
-    Args, Outbound, Output, Result, notice_update, questions, saved_answer_update, send, string,
-    thought_update,
+    Args, Outbound, Output, Result, notice_update, questions, read_saved_answer,
+    saved_answer_update, send, string, thought_update,
 };
 use serde_json::{Value, json};
 use std::{
@@ -243,12 +243,7 @@ impl Display<'_> {
         if !self.seen.insert(id.into()) {
             return Ok(());
         }
-        let body = args
-            .cli(
-                &["history", "read", "--node", id, "--limit-bytes", "65536"],
-                None,
-            )
-            .await?;
+        let body = read_saved_answer(args, id, "65536").await?;
         if body["kind"] != "assistant_response" {
             return Ok(());
         }
