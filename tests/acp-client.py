@@ -1535,16 +1535,20 @@ for line in sys.stdin:
                                params=dict(sessionId=no_fs, cwd=str(project), mcpServers=[]))
                 second.stdin.write((json.dumps(request) + '\n').encode())
                 second.stdin.flush()
-                replayed = []
+                replayed = {}
                 while (frame := duplicate_output.get(timeout=35)).get('id') != 'load-question':
                     assert frame['method'] == 'session/update', frame
                     assert frame['params']['sessionId'] == no_fs, frame
                     update = frame['params']['update']
                     if update['sessionUpdate'] == 'agent_message_chunk':
-                        assert update['messageId'] != tool_node, update
-                        replayed.append(update['content']['text'])
+                        replayed.setdefault(update['messageId'], []).append(update['content']['text'])
                 assert 'result' in frame, frame
-                assert ''.join(replayed) == 'ACP saved answer', replayed
+                assert tool_node not in replayed, replayed
+                [question_turn] = [row['provenance']['turn_id'] for row in cut['items']
+                                   if row['kind'] == 'user' and row['excerpt'] == 'ACP question fixture 90']
+                answer_node = cli('turn', 'get', '--turn', question_turn)['end_message_node_id']
+                answer = cli('history', 'read', '--node', answer_node, '--end-message-only', '--limit-bytes', '65536')
+                assert ''.join(replayed[answer_node]) == answer['text'] == 'ACP saved answer', replayed
                 duplicate_request('session/close', dict(sessionId=no_fs), 'close-reload')
                 duplicate_request('session/close', dict(sessionId=session), 3)
                 tx('session/close', dict(sessionId=external_to_project), 62)
