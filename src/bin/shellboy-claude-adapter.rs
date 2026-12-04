@@ -47,7 +47,10 @@ fn invalid() -> io::Error {
 
 async fn read_text(source: impl AsyncRead + Unpin) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    source.take(FRAME as u64 + 1).read_to_end(&mut bytes).await?;
+    source
+        .take(FRAME as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await?;
     if bytes.len() > FRAME || std::str::from_utf8(&bytes).is_err() {
         return Err(invalid());
     }
