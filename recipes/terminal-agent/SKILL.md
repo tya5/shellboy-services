@@ -67,11 +67,7 @@ shellboy message get --message "$SENT_ASK_ID"
 
 ### Install in your interactive agent
 
-- **Claude Code:** place this recipe under `~/.claude/skills/terminal-agent/` for your account, or `.claude/skills/terminal-agent/` in a trusted project. Open ordinary interactive `claude` and ask it to use the `terminal-agent` skill. [Claude Code skills](https://code.claude.com/docs/en/skills).
-- **Codex:** use `~/.agents/skills/terminal-agent/` or the project's `.agents/skills/terminal-agent/`. Open ordinary interactive `codex` and ask it to use the skill. [Codex skills](https://developers.openai.com/codex/skills/).
-- **agy:** in your already-open interactive agent, explicitly provide this `SKILL.md` as local instructions. Use your installed client's documented skill import if available; this recipe does not assume an auto-discovery path or hook compatibility.
-
-The manual commands are the same in all three. [Optional Claude Code hooks](claude-hooks.md) add a starting reminder and a read-only check on Stop. There is no automatic work, reply, or wait hook.
+Use the same `SKILL.md` in every agent. See [per-agent installation and tool settings](install.md). Use Shellboy only through the local shell, with the person's normal approval rules. Do not add a connector, use a browser tool to access Shellboy, or relax the sandbox to work around a refusal.
 
 ## Verification
 
@@ -79,4 +75,4 @@ With the person's approval, use a designated test Thread and a teammate who agre
 
 ## Stop/remove/revoke
 
-Remove only the SessionStart and Stop entries added for this recipe from the project's `.claude/settings.local.json`, preserving other hooks. Unset `SHELLBOY_TERMINAL_INBOX` in the launch terminal and start a new interactive session to confirm the recipe no longer adds context or reminders. Remove the installed recipe if desired. Saved messages remain with the owner; the recipe creates no service or credentials to revoke.
+Remove the installed skill if desired. If you enabled optional hooks, follow the [hook removal instructions](claude-hooks.md#remove-the-hooks). Saved messages remain with the owner; the recipe creates no service or credentials to revoke.
