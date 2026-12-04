@@ -3,6 +3,8 @@
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::{io::AsyncWriteExt, process::Command};
 
+const PROMPT: &[u8] = b"success\nsecond line\n\n";
+const ANSWER: &[u8] = b"\xe6\xa8\xa1\xe6\x93\xac answer";
 const SESSION: &str = "74c1d539-5e0e-4281-94f3-d9dd3a90cc2a";
 
 fn adapter(vendor: &Path) -> Command {
@@ -83,9 +85,9 @@ async fn capabilities_do_not_launch_vendor() {
 
 #[tokio::test]
 async fn exact_success_is_the_only_answer_and_credentials_do_not_reach_vendor() {
-    let output = run(b"success\nsecond line", "1", SESSION).await;
+    let output = run(PROMPT, "1", SESSION).await;
     assert!(output.status.success(), "{:?}", output);
-    assert_eq!(output.stdout, b"answer\n");
+    assert_eq!(output.stdout, ANSWER);
     assert!(output.stderr.is_empty());
 }
 
@@ -101,8 +103,8 @@ async fn unsuccessful_or_invalid_vendor_output_never_becomes_an_answer() {
 #[tokio::test]
 async fn invalid_host_invocations_do_not_emit_an_answer() {
     for (input, version, session) in [
-        (&b"success\nsecond line"[..], "2", SESSION),
-        (&b"success\nsecond line"[..], "1", "invalid"),
+        (PROMPT, "2", SESSION),
+        (PROMPT, "1", "invalid"),
         (&[0xff][..], "1", SESSION),
         (&vec![b'x'; 1024 * 1024 + 1], "1", SESSION),
     ] {
@@ -117,14 +119,13 @@ async fn invalid_host_invocations_do_not_emit_an_answer() {
 #[tokio::test]
 async fn replacement_adapter_resumes_the_same_vendor_session_without_fallback() {
     let root = tempfile::tempdir().unwrap();
-    let input = b"success\nsecond line";
-    let first = run_in(root.path(), input, "1", SESSION, false).await;
+    let first = run_in(root.path(), PROMPT, "1", SESSION, false).await;
     assert!(first.status.success());
-    let next = run_in(root.path(), input, "1", SESSION, true).await;
+    let next = run_in(root.path(), PROMPT, "1", SESSION, true).await;
     assert!(next.status.success());
-    assert_eq!(next.stdout, b"answer\n");
+    assert_eq!(next.stdout, ANSWER);
     let missing = "00000000-0000-4000-8000-000000000000";
-    let refused = run_in(root.path(), input, "1", missing, true).await;
+    let refused = run_in(root.path(), PROMPT, "1", missing, true).await;
     assert!(!refused.status.success());
     assert!(refused.stdout.is_empty());
     assert_eq!(
