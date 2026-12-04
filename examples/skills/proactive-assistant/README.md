@@ -22,9 +22,26 @@ shellboy layer remove --thread THREAD_ID --id proactive
 
 Attach and remove are operator actions, not part of the skill's per-Turn checklist. Removing the layer stops the proactive pass; it does not erase History.
 
+## Answer a proposal
+
+Use the CLI; the commands below work without a Studio or TUI form. Replace `ASK_ID` with the original Ask's message ID. Inspect `answer_schema.properties.choice.oneOf` for the saved choices:
+
+```sh
+shellboy message get --message ASK_ID
+```
+
+Submit one offered value (here `1` is an example), or decline instead:
+
+```sh
+shellboy message reply --message ASK_ID --json '{"choice":"1"}'
+shellboy message reply --message ASK_ID --decline
+```
+
+Run only one reply command. Choosing `none` or declining approves nothing. Plain text does not settle a typed Ask.
+
 ## Count proposals and choices
 
-The skill delivers one human Ask per batch, with up to three numbered options and `none`. The Ask appears in Studio's Inbox and the Thread's question card. Only a saved typed acceptance selecting one of that Ask's numbered options approves an action. Before a new batch is sent, the skill withdraws only its own unanswered proposal Asks, leaving at most the latest batch open. It does not withdraw anything when there is no replacement to send. Withdrawn batches keep their history and count as cancelled, not accepted.
+The skill delivers one human Ask per batch, with up to three numbered options and `none`. Only a saved typed acceptance selecting one of that Ask's numbered options approves an action. Before a new batch is sent, the skill withdraws only its own unanswered proposal Asks, leaving at most the latest batch open. It does not withdraw anything when there is no replacement to send. Withdrawn batches keep their history and count as cancelled, not accepted.
 
 Use the chosen Thread's sent human Asks and their saved reply states, not assistant answer excerpts. Query each current CLI state (follow `--cursor` as needed):
 
