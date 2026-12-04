@@ -15,7 +15,10 @@ class CoreReleaseTests(unittest.TestCase):
         line = 'Core protocol: 85; minimum Core release: v0.23.0.'
         require(f'## English\n{line}\n', 85, 'v0.23.0')
         require('Core protocol `85` / minimum Core release `v0.23.0`', 85, 'v0.23.0')
-        for note in ('', line.replace('85', '84'), line.replace('v0.23.0', 'v0.22.0')):
+        require('Core protocol: 85. Minimum Core release: v0.23.0!', 85, 'v0.23.0')
+        for note in ('', line.replace('85', '84'), line.replace('85', '85.1'),
+                     line.replace('85', '850'), line.replace('85', '85-rc1'),
+                     line.replace('v0.23.0', 'v0.22.0')):
             with self.subTest(note=note), self.assertRaises(ValueError):
                 require(note, 85, 'v0.23.0')
 

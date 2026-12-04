@@ -1,11 +1,12 @@
 #!/bin/sh
 set -eu
 [ "$1" = --data-dir ] && [ "$#" -eq 5 ] && [ "$3 $4 $5" = 'status --limit 1' ] || exit 2
+IFS= read -r protocol < "$(dirname "$0")/../../../.github/acp-core-protocol.txt"
 case "$2" in
   */refused)
     printf '%s\n' '{"protocol_version":92,"ok":false,"error":{"code":"protocol_mismatch","message":"Wire versions: CLI 91, owner 92","hint":"Matching-build remedy: choose 92 or 91","details":{"client_protocol_version":91,"owner_protocol_version":92,"older_side":"client","request_may_have_been_applied":false}}}'
     exit 1 ;;
-  */skew) printf '%s\n' '{"protocol_version":90,"ok":true,"result":{}}' ;;
-  */absent) printf '%s\n' '{"protocol_version":89,"ok":false,"error":{"code":"app_not_running"}}'; exit 1 ;;
-  */other) printf '%s\n' '{"protocol_version":89,"ok":false,"error":{"code":"io_failed"}}'; exit 1 ;;
+  */skew) printf '{"protocol_version":%s,"ok":true,"result":{}}\n' "$((protocol + 1))" ;;
+  */absent) printf '{"protocol_version":%s,"ok":false,"error":{"code":"app_not_running"}}\n' "$protocol"; exit 1 ;;
+  */other) printf '{"protocol_version":%s,"ok":false,"error":{"code":"io_failed"}}\n' "$protocol"; exit 1 ;;
 esac

@@ -15,7 +15,7 @@ PROTOCOL_FILE = ROOT / '.github/acp-core-protocol.txt'
 
 
 def require_core_note(notes, protocol, pin):
-    version = re.compile(rf'\bCore protocol\b[\s:=`-]*{protocol}\b', re.I)
+    version = re.compile(rf'\bCore protocol\b[\s:=`-]*{protocol}(?![\w+-]|\.[\w.])', re.I)
     minimum = re.compile(rf'\bminimum Core release\b[\s:=`-]*{re.escape(pin)}(?![\w-]|\.[0-9])', re.I)
     if not any(version.search(line) and minimum.search(line) for line in notes.splitlines()):
         raise ValueError(f'Release notes must name Core protocol {protocol} and minimum Core release {pin} on one line')

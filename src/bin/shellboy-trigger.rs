@@ -142,34 +142,38 @@ async fn send(shellboy: Command, data_dir: &Path, thread: &str, text: &str) -> i
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
-    async fn capture(stream: impl tokio::io::AsyncRead + Unpin, limit: u64) -> io::Result<Vec<u8>> {
+    async fn capture(
+        mut stream: impl tokio::io::AsyncRead + Unpin,
+        limit: u64,
+    ) -> io::Result<(Vec<u8>, bool)> {
         let mut bytes = Vec::new();
-        stream.take(limit + 1).read_to_end(&mut bytes).await?;
-        if bytes.len() as u64 > limit {
-            return Err(io::Error::other("Shellboy CLI output over bound"));
-        }
-        Ok(bytes)
+        (&mut stream).take(limit).read_to_end(&mut bytes).await?;
+        // Keep draining so a large response cannot prevent the CLI from reporting its exit status.
+        let overflow = tokio::io::copy(&mut stream, &mut tokio::io::sink()).await? != 0;
+        Ok((bytes, overflow))
     }
     let mut stdin = child.stdin.take().expect("piped stdin");
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
-    let (status, stdout, stderr) = tokio::time::timeout(Duration::from_secs(20), async {
-        let write = async move { stdin.write_all(text.as_bytes()).await };
-        let ((), stdout, stderr) = tokio::try_join!(
-            write,
-            capture(stdout, OUTPUT_LIMIT),
-            capture(stderr, OUTPUT_LIMIT),
-        )?;
-        Ok::<_, io::Error>((child.wait().await?, stdout, stderr))
-    })
-    .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Shellboy CLI exchange timed out"))??;
-    if let Ok(receipt) = serde_json::from_slice(&stdout)
+    let write = async move { stdin.write_all(text.as_bytes()).await };
+    let ((), (stdout, stdout_overflow), (stderr, stderr_overflow)) = tokio::try_join!(
+        write,
+        capture(stdout, OUTPUT_LIMIT),
+        capture(stderr, OUTPUT_LIMIT),
+    )?;
+    let status = child.wait().await?;
+    if !stdout_overflow
+        && let Ok(receipt) = serde_json::from_slice(&stdout)
         && let Some(refusal) = shellboy_cgi::core_refusal::protocol_mismatch(&receipt)
     {
         return Err(io::Error::other(refusal));
     }
     if !status.success() {
+        if stdout_overflow || stderr_overflow {
+            return Err(io::Error::other(
+                "Shellboy CLI failed with output over bound",
+            ));
+        }
         return Err(io::Error::other(format!(
             "shellboy message send failed: {}",
             String::from_utf8_lossy(&stderr).trim()
@@ -351,7 +355,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn core_exchange_preserves_refusals_and_rejects_over_limit_output() {
+    async fn core_exchange_preserves_refusals_and_status_with_bounded_output() {
         let root = tempfile::tempdir().unwrap();
         let command = |script: &str| {
             let mut command = Command::new("sh");
@@ -365,15 +369,15 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), "version facts matching build");
-        for script in [
-            "cat >/dev/null; head -c 524289 /dev/zero",
-            "cat >/dev/null; head -c 524289 /dev/zero >&2; exit 1",
-        ] {
-            let error = send(command(script), root.path(), "thread", "text")
-                .await
-                .unwrap_err();
-            assert!(error.to_string().contains("output over bound"));
-        }
+        let large_success = command("cat >/dev/null; head -c 524289 /dev/zero");
+        send(large_success, root.path(), "thread", "text")
+            .await
+            .unwrap();
+        let large_failure = command("cat >/dev/null; head -c 524289 /dev/zero >&2; exit 1");
+        let error = send(large_failure, root.path(), "thread", "text")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("output over bound"));
     }
 
     #[test]
