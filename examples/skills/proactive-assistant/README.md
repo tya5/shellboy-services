@@ -1,6 +1,6 @@
 # Proactive assistant trial
 
-This Markdown-only example helps one chosen Thread notice useful next actions. It does not start new Turns, run proposals automatically, or change Core or other skills.
+This Markdown-only example helps one chosen Thread notice useful next actions. It does not start new Turns, act before a person chooses an option, or change Core or other skills.
 
 ## Attach or remove
 
@@ -20,14 +20,18 @@ shellboy layer remove --thread THREAD_ID --id proactive
 
 Attach and remove are operator actions, not part of the skill's per-Turn checklist. Removing the layer stops the proactive pass; it does not erase History.
 
-## Count proposals and approvals
+## Count proposals and choices
 
-Like the skill-usage tally, use a bounded window from the selected Thread's saved History. No new storage or index is needed:
+The skill delivers one human Ask per batch, with up to three numbered options and `none`. The Ask appears in Studio's Inbox and the Thread's question card. Only a clear human reply choosing one of that Ask's options approves an action.
+
+Use the chosen Thread's sent human Asks and their saved reply states, not assistant answer excerpts. Query each current CLI state (follow `--cursor` as needed):
 
 ```sh
-shellboy history window --thread THREAD_ID --before 170 --after 0
+for state in awaiting replied withdrawn ignored; do
+  shellboy message list --asked-by-thread THREAD_ID --to human --reply-state "$state"
+done
 ```
 
-- Count each distinct `P-ID` on a `Proposal P-ID:` line in a saved final assistant answer once. Skip tool calls, commentary, examples and quoted text. If the window excerpt is ambiguous or clipped, read the original answer using its node ID: `shellboy history read --node NODE_ID --end-message-only`.
-- Count a proposal as accepted only when a later human message in the same Thread explicitly approves that exact ID (for example, `Approve P-ID`). Ignore repeated approvals, quoted approvals, assent without a clear match, and references to proposals outside the measured window. An approval is not evidence that execution occurred.
-- Report the window and both counts together. Use the same window rule for comparisons, and report unreadable History as unknown, not zero.
+- Deduplicate by Ask message ID. Read the original question with `shellboy history read --node MESSAGE_ID` and count only questions beginning with `Proactive assistant proposals:`. Count one batch per matching Ask; for an option-level count, count its numbered actions and exclude `none`.
+- Check `shellboy message get --message MESSAGE_ID` for the saved reply state and linked `reply.node_id`. For a `replied` Ask, read `shellboy history read --node REPLY_NODE_ID` and count one accepted option only if the reply clearly selects a single numbered action in that question. `none` is a decline; unrelated or ambiguous replies, ignored or withdrawn (cancelled) Asks, and pending Asks do not count as accepted. Report missing or unreadable text as unknown, not as a decline. The CLI calls its cancellation state `withdrawn`.
+- Report the measured scope, batch and option totals, and accepted count. Acceptance is not evidence of execution. No new storage is needed.
