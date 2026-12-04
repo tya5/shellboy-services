@@ -17,9 +17,19 @@ An existing interactive agent, a working local Shellboy CLI and configured owner
 
 ## Questions to ask the person
 
-Confirm the owner/profile, exact inbox name, allowed destinations and writes, and whether hook reminders are wanted. Do not ask for credentials or enable hooks without approval.
+Confirm the owner/profile, one exact inbox name per terminal agent, each agent’s sender label, allowed destinations and writes, and whether hook reminders are wanted. Do not ask for credentials or enable hooks without approval.
 
 ## Steps
+
+### Assign routes and ask from a Thread
+
+Use one consumer per named inbox (for example terminal agents `claude-a` and `codex-b`). Each agent also uses its own `LABEL` for outbound `send` and `ask`. Both values are routing or display labels, not authentication. From a genuine Shellboy model Thread T:
+
+```sh
+shellboy message ask --to=claude-a --text 'Return the phrase terminal skill check.'
+```
+
+T retains the exact returned `result.message_id` and uses the bounded wait and saved-result steps below.
 
 ### Read and answer one Ask
 
@@ -52,10 +62,11 @@ Typed answers need a matching Core owner and CLI whose `shellboy message reply -
 A normal person-owned terminal can ask an exact Shellboy Thread. `--to NAME` and the implicit `--to human` for **outgoing** Asks require a genuine Shellboy model origin; an inbox name or `--sender-label` does not confer one. Ask for a teammate's Thread ID if all you have is a name. Never copy or construct another process's origin environment.
 
 ```sh
-shellboy message ask --thread "$THREAD_ID" --text 'Which checks passed? Please include the observed results.'
+shellboy message send --thread "$THREAD_ID" --sender-label="$LABEL" --text 'The fixture is ready.'
+shellboy message ask --thread "$THREAD_ID" --sender-label="$LABEL" --text 'Which checks passed? Please include the observed results.'
 ```
 
-For a typed outgoing Ask, add `--schema answer-schema.json` only when `shellboy message ask --help` advertises it. Retain the returned `result.message_id` as `SENT_ASK_ID` (not the operation, Thread, Run, or Turn ID). Acceptance is not delivery or a reply. The leader-session Monitor pattern observes one exact outgoing Ask; the bounded wait below does that explicitly. The optional Stop hook only reminds the person about incoming work; it does not watch for replies, continue the agent, or send anything. To wait once with a deadline:
+`send` is a one-way update: do not wait for a reply to it. For a typed outgoing Ask, add `--schema answer-schema.json` only when `shellboy message ask --help` advertises it. Retain the returned `result.message_id` as `SENT_ASK_ID` (not the operation, Thread, Run, or Turn ID). Acceptance is not delivery or a reply. The leader-session Monitor pattern observes one exact outgoing Ask; the bounded wait below does that explicitly. The optional Stop hook only reminds the person about incoming work; it does not watch for replies, continue the agent, or send anything. To wait once with a deadline:
 
 ```sh
 conditions=$(jq -nc --arg id "$SENT_ASK_ID" '[{type:"reply_received",message_id:$id}]')
@@ -67,11 +78,13 @@ shellboy message get --message "$SENT_ASK_ID"
 
 ### Install in your interactive agent
 
-Use the same `SKILL.md` in every agent. See [per-agent installation and tool settings](install.md). Use Shellboy only through the local shell, with the person's normal approval rules. Do not add a connector, use a browser tool to access Shellboy, or relax the sandbox to work around a refusal.
+Manually check the named inbox at session start and after work before going idle. There is no CLI wait condition for a new named Ask; lifecycle hooks are not arrival notifications. Use the same `SKILL.md` in every agent. See [per-agent installation and tool settings](install.md). Use Shellboy only through the local shell, with the person's normal approval rules. Do not add a connector, use a browser tool to access Shellboy, or relax the sandbox to work around a refusal.
 
 ## Verification
 
-With the person's approval, use a designated test Thread and a teammate who agrees to answer with an innocuous phrase such as `terminal skill check`. Send one test Ask, wait on the returned ID, and verify the exact saved reply and its full body. For the incoming direction, have the teammate send a harmless named Ask, locate its exact ID in your inbox, read the full body, and reply once; have them verify settlement on their Ask. If testing the optional Stop hook, leave that test Ask open on the first Stop and look for the advisory reminder; confirm the Ask is still open and no reply was sent. Do not use production requests or secrets for the check.
+Use an isolated local fixture and harmless text, not production conversations. The requested trace is T asks `claude-a`, `claude-a` asks `codex-b` for a sub-part, `codex-b` replies, `claude-a` replies to T, and T observes settlement. **The second hop is blocked on current Core:** a person-owned terminal cannot create a named Ask. Stop there when verifying that exact trace; do not proxy through a Thread or substitute an identity. There is no direct named `message send` from that terminal either.
+
+Verify the supported edges independently: T sends the example named Ask; `claude-a` lists its inbox, reads the complete original body, and replies once; T waits on its exact Ask ID and verifies the saved answer. Repeat with T addressing `codex-b` (which checks only its own inbox). Separately, have a terminal agent ask a consenting test Thread by ID, then verify its saved reply with the exact wait procedure. If testing the optional Stop hook, leave a harmless incoming Ask open and check that Stop only reminds, never settles it. These are verification instructions, not a claim that a live run has passed.
 
 ## Stop/remove/revoke
 
