@@ -181,9 +181,11 @@ class Model(http.server.BaseHTTPRequestHandler):
             self.wfile.write(f'event: {obj["type"]}\ndata: {json.dumps(obj)}\n\n'.encode())
             self.wfile.flush()
         if latest.get('role') == 'user' and 'ACP text fixture' in marker:
+            item['content'][0]['text'] = '{"answer":"saved JSON is valid answer text"}'
+            emit(dict(type='response.reasoning_summary_text.delta', delta='private reasoning fixture'))
             emit(dict(type='response.output_text.delta', item_id='fixture-answer', output_index=0,
-                      content_index=0, delta='ACP saved '))
-            assert allow_answer.wait(25), 'client never observed the live text'
+                      content_index=0, delta='{"command":"provisional fixture"}'))
+            assert allow_answer.wait(25), 'client never observed the provisional text as thought'
         if latest.get('role') == 'user' and 'ACP detach fixture' in marker:
             emit(dict(type='response.output_text.delta', item_id='fixture-answer', output_index=0,
                       content_index=0, delta='detaching'))
@@ -927,7 +929,8 @@ for line in sys.stdin:
         tx('session/prompt', dict(sessionId=session, prompt=[
             dict(type='text', text='ACP text fixture'), selection, link,
         ]), 3)
-        text = ''
+        answers = []
+        thoughts = []
         while True:
             frame = rx()
             if frame.get('id') == 3:
@@ -937,10 +940,17 @@ for line in sys.stdin:
             update = frame['params']['update']
             assert update.get('title') != 'Changed files', update  # non-Git session
             if update['sessionUpdate'] == 'agent_message_chunk':
-                text += update['content']['text']
-                if text == 'ACP saved ':
-                    allow_answer.set()
-        assert text == 'ACP saved answer', text
+                assert allow_answer.is_set(), update
+                answers.append(update)
+            if update['sessionUpdate'] == 'agent_thought_chunk':
+                thoughts.append(update['content']['text'])
+                assert ''.join(thoughts) == '{"command":"provisional fixture"}', thoughts
+                allow_answer.set()
+        assert ''.join(thoughts) == '{"command":"provisional fixture"}', thoughts
+        assert len(answers) == 1, answers
+        answer = answers[0]
+        body = cli('history', 'read', '--node', answer['messageId'], '--limit-bytes', '65536')
+        assert answer['content']['text'] == body['text'] == '{"answer":"saved JSON is valid answer text"}', answer
         def saved_input(marker):
             cut = cli('history', 'window', '--thread', session, '--before', '32', '--after', '0')
             matches = [row for row in cut['items'] if marker in (row['excerpt'] or '')]
@@ -1017,7 +1027,7 @@ for line in sys.stdin:
         prompt(20, 'ACP detach fixture')
         while True:
             frame = rx()
-            if frame.get('method') == 'session/update' and frame['params']['update'].get('content', {}).get('text') == 'detaching':
+            if frame.get('method') == 'session/update' and frame['params']['update']['sessionUpdate'] == 'agent_thought_chunk' and frame['params']['update']['content']['text'] == 'detaching':
                 break
         cut = cli('history', 'window', '--thread', session, '--before', '32', '--after', '0')
         running = next(row['provenance']['turn_id'] for row in cut['items']
@@ -1069,7 +1079,7 @@ for line in sys.stdin:
         prompt(26, 'ACP slow interrupt fixture')
         while True:
             frame = rx()
-            if frame.get('method') == 'session/update' and frame['params']['update'].get('content', {}).get('text') == 'interrupt ready':
+            if frame.get('method') == 'session/update' and frame['params']['update']['sessionUpdate'] == 'agent_thought_chunk' and frame['params']['update']['content']['text'] == 'interrupt ready':
                 break
         cut = cli('history', 'window', '--thread', session, '--before', '32', '--after', '0')
         slow = next(row['provenance']['turn_id'] for row in cut['items']

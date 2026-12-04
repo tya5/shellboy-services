@@ -1,13 +1,18 @@
 # Shellboy in Zed / Zed で Shellboy を使う
 
 The ACP bridge creates a Shellboy Thread in the open project's directory and
-runs prompts through the existing local owner. It sends streamed answer text
-and shell tool updates with output. ACP cancellation interrupts the prompt's
+runs prompts through the existing local owner. Live provisional text is sent as
+`agent_thought_chunk` (collapsible progress in supporting editors); provider
+reasoning is not forwarded. The saved assistant answer is sent separately as
+`agent_message_chunk`, and shell calls and output stay in tool updates.
+ACP cancellation interrupts the prompt's
 exact Turn, not the Run. The Thread and saved History remain after the client
 closes. The Zed display and Stop button are not yet verified in the editor.
 
 ACP ブリッジはプロジェクトのディレクトリに Thread を作成し、既存のローカル
-オーナーで依頼を処理します。回答のテキストとシェルの出力を ACP で送ります。
+オーナーで依頼を処理します。保存前のテキストは `agent_thought_chunk` として送り、
+対応するエディターでは進捗として折りたためます。モデルの推論は送りません。
+保存された回答は `agent_message_chunk`、シェルの呼び出しと出力はツール更新で送ります。
 キャンセルは対象の Turn を中断しますが Run は停止しません。終了後も Thread と
 履歴は残ります。Zed での表示と停止ボタンの動作は未確認です。
 
