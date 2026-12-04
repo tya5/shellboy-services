@@ -11,14 +11,14 @@ CORE_REMOTE = f'https://github.com/{CORE_REPO}'
 ROOT = Path(__file__).resolve().parents[1]
 PIN_FILE = ROOT / '.github/acp-core-pin.txt'
 RELEASE_NOTES = ROOT / 'docs/release-next.md'
-ACP_SOURCE = ROOT / 'src/bin/shellboy-acp.rs'
+PROTOCOL_FILE = ROOT / '.github/acp-core-protocol.txt'
 
 
 def require_core_note(notes, protocol, pin):
-    expected = f'Core protocol: {protocol}; minimum Core release: {pin}.'
-    if expected not in notes.splitlines():
-        raise ValueError(f'Release notes must contain: {expected}')
-
+    version = re.compile(rf'\bCore protocol\b[\s:=`-]*{protocol}\b', re.I)
+    minimum = re.compile(rf'\bminimum Core release\b[\s:=`-]*{re.escape(pin)}(?![\w-]|\.[0-9])', re.I)
+    if not any(version.search(line) and minimum.search(line) for line in notes.splitlines()):
+        raise ValueError(f'Release notes must name Core protocol {protocol} and minimum Core release {pin} on one line')
 
 
 def parse_pin(text):
@@ -30,7 +30,7 @@ def parse_pin(text):
     raise ValueError(f'ACP Core pin {pin!r} must be a stable Core vX.Y.Z tag or a full lowercase Core main commit')
 
 
-def require_published_core(pin, *, run=subprocess.check_output):
+def require_published_core(pin, protocol, *, run=subprocess.check_output):
     expected = f'ACP Core pin {pin.strip()!r} must be an official published stable Core vX.Y.Z tag'
     try:
         pin, kind = parse_pin(pin)
@@ -44,11 +44,23 @@ def require_published_core(pin, *, run=subprocess.check_output):
         if (release.get('tagName') != pin or release.get('isDraft') is not False
                 or release.get('isPrerelease') is not False or not release.get('publishedAt')):
             raise ValueError('Core release is not published and stable')
-        run(['git', 'ls-remote', '--exit-code', '--refs', '--tags',
-             CORE_REMOTE, f'refs/tags/{pin}'], text=True)
+        ref = f'refs/tags/{pin}'
+        tags = dict((name, oid) for oid, name in (
+            line.split() for line in run(['git', 'ls-remote', '--exit-code', '--tags',
+                                          CORE_REMOTE, ref, ref + '^{}'], text=True).splitlines()))
+        if ref not in tags:
+            raise ValueError('Core tag is absent')
+        commit = tags.get(ref + '^{}', tags[ref])
+        if not re.fullmatch(r'[0-9a-f]{40}', commit):
+            raise ValueError('Invalid Core tag object ID')
+        schema = json.loads(run(['gh', 'api', '-H', 'Accept: application/vnd.github.raw+json',
+                                 f'repos/{CORE_REPO}/contents/docs/reference/protocol.schema.json?ref={commit}'], text=True))
+        actual = schema.get('protocol_version') if isinstance(schema, dict) else None
+        if type(actual) is not int or actual != protocol:
+            raise ValueError(f'Core {pin} declares protocol {actual!r}, expected {protocol}')
     except (subprocess.CalledProcessError, OSError, ValueError) as error:
         raise ValueError(f'{expected}: {error}') from error
-    return pin
+    return pin, actual
 
 
 def checkout_core_main(pin, directory, *, remote=CORE_REMOTE):
@@ -78,12 +90,9 @@ def main():
         with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
             print(f'pin={pin}\nkind={kind}', file=output)
     else:
-        pin = require_published_core(raw)
-        declaration = re.search(r'^const IPC: u64 = ([0-9]+);$', ACP_SOURCE.read_text(encoding='utf-8'), re.M)
-        if declaration is None:
-            raise ValueError('Cannot read the expected Core protocol from ACP')
-        require_core_note(RELEASE_NOTES.read_text(encoding='utf-8'), declaration[1], pin)
-        print(f'Published Core tag: {pin}; protocol: {declaration[1]}')
+        pin, protocol = require_published_core(raw, int(PROTOCOL_FILE.read_text(encoding='utf-8')))
+        require_core_note(RELEASE_NOTES.read_text(encoding='utf-8'), protocol, pin)
+        print(f'Published Core tag: {pin}; protocol: {protocol}')
 
 
 if __name__ == '__main__':

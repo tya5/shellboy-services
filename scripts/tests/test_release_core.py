@@ -13,29 +13,34 @@ class CoreReleaseTests(unittest.TestCase):
     def test_release_note_must_match_protocol_and_tag(self):
         require = GUARD['require_core_note']
         line = 'Core protocol: 85; minimum Core release: v0.23.0.'
-        require(f'## English\n{line}\n', '85', 'v0.23.0')
+        require(f'## English\n{line}\n', 85, 'v0.23.0')
+        require('Core protocol `85` / minimum Core release `v0.23.0`', 85, 'v0.23.0')
         for note in ('', line.replace('85', '84'), line.replace('v0.23.0', 'v0.22.0')):
             with self.subTest(note=note), self.assertRaises(ValueError):
-                require(note, '85', 'v0.23.0')
+                require(note, 85, 'v0.23.0')
 
     def test_commit_and_nonstable_names_refused_before_lookup(self):
         for pin in ('a' * 40, 'main', 'v1.2.3-rc.1', ''):
             with self.subTest(pin=pin), self.assertRaises(ValueError):
-                GUARD['require_published_core'](pin, run=lambda *a, **kw: self.fail('unexpected lookup'))
+                GUARD['require_published_core'](pin, 85, run=lambda *a, **kw: self.fail('unexpected lookup'))
 
     def test_exact_public_release_and_tag_required(self):
         pin = 'v1.2.3'
         published = dict(tagName=pin, isDraft=False, isPrerelease=False, publishedAt='2026-12-04T00:00:00Z')
-        for release, has_tag, good in (
-            (published, True, True),
-            (published, False, False),
-            (None, True, False),
-            (published | {'tagName': 'v1.2.4'}, True, False),
-            (published | {'isDraft': True}, True, False),
-            (published | {'isPrerelease': True}, True, False),
-            (published | {'publishedAt': None}, True, False),
+        for release, has_tag, actual, good in (
+            (published, True, 85, True),
+            (published, True, 84, False),
+            (published, False, 85, False),
+            (None, True, 85, False),
+            (published | {'tagName': 'v1.2.4'}, True, 85, False),
+            (published | {'isDraft': True}, True, 85, False),
+            (published | {'isPrerelease': True}, True, 85, False),
+            (published | {'publishedAt': None}, True, 85, False),
         ):
             def run(argv, *, text):
+                if argv[:2] == ['gh', 'api']:
+                    self.assertTrue(argv[-1].endswith('?ref=' + 'b' * 40))
+                    return json.dumps({'protocol_version': actual})
                 if 'gh' in argv:
                     self.assertIn(pin, argv)
                     self.assertIn('tya5/shellboy', argv)
@@ -46,14 +51,14 @@ class CoreReleaseTests(unittest.TestCase):
                 self.assertIn(f'refs/tags/{pin}', argv)
                 if not has_tag:
                     raise subprocess.CalledProcessError(2, argv)
-                return f"{'a' * 40}\trefs/tags/{pin}\n"
+                return f"{'a' * 40}\trefs/tags/{pin}\n{'b' * 40}\trefs/tags/{pin}^{{}}\n"
 
             with self.subTest(release=release, has_tag=has_tag):
                 if good:
-                    GUARD['require_published_core'](pin, run=run)
+                    GUARD['require_published_core'](pin, 85, run=run)
                 else:
                     with self.assertRaises(ValueError):
-                        GUARD['require_published_core'](pin, run=run)
+                        GUARD['require_published_core'](pin, 85, run=run)
 
 
 class CorePairingTests(unittest.TestCase):

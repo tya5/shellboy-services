@@ -11,6 +11,7 @@ use std::{
     process::{Command, Stdio},
     time::Duration,
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -130,36 +131,54 @@ fn run_source(mut command: Command) -> io::Result<SourceOutput> {
     serde_json::from_slice(&output.stdout).map_err(io::Error::other)
 }
 
-fn send(mut shellboy: Command, data_dir: &Path, thread: &str, text: &str) -> io::Result<()> {
-    let mut child = shellboy
+async fn send(shellboy: Command, data_dir: &Path, thread: &str, text: &str) -> io::Result<()> {
+    const OUTPUT_LIMIT: u64 = 8 * 65_536;
+    let mut child = tokio::process::Command::from(shellboy)
         .args(["message", "send", "--data-dir"])
         .arg(data_dir)
         .args(["--thread", thread, "--text-stdin"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()?;
-    child
-        .stdin
-        .take()
-        .expect("piped stdin")
-        .write_all(text.as_bytes())?;
-    let result = child.wait_with_output()?;
-    if let Ok(receipt) = serde_json::from_slice(&result.stdout)
+    async fn capture(stream: impl tokio::io::AsyncRead + Unpin, limit: u64) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        stream.take(limit + 1).read_to_end(&mut bytes).await?;
+        if bytes.len() as u64 > limit {
+            return Err(io::Error::other("Shellboy CLI output over bound"));
+        }
+        Ok(bytes)
+    }
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let (status, stdout, stderr) = tokio::time::timeout(Duration::from_secs(20), async {
+        let write = async move { stdin.write_all(text.as_bytes()).await };
+        let ((), stdout, stderr) = tokio::try_join!(
+            write,
+            capture(stdout, OUTPUT_LIMIT),
+            capture(stderr, OUTPUT_LIMIT),
+        )?;
+        Ok::<_, io::Error>((child.wait().await?, stdout, stderr))
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Shellboy CLI exchange timed out"))??;
+    if let Ok(receipt) = serde_json::from_slice(&stdout)
         && let Some(refusal) = shellboy_cgi::core_refusal::protocol_mismatch(&receipt)
     {
         return Err(io::Error::other(refusal));
     }
-    if !result.status.success() {
+    if !status.success() {
         return Err(io::Error::other(format!(
             "shellboy message send failed: {}",
-            String::from_utf8_lossy(&result.stderr).trim()
+            String::from_utf8_lossy(&stderr).trim()
         )));
     }
     Ok(())
 }
 
-fn poll_once(
+async fn poll_once(
     args: &Args,
     source: Command,
     shellboy: impl Fn() -> Command,
@@ -168,7 +187,7 @@ fn poll_once(
     let events = match output {
         SourceOutput::Expired { auth_expired: true } => {
             let notice = "The event source authentication has expired. The receiving trigger has stopped; renew the existing login, then restart the service.";
-            if let Err(error) = send(shellboy(), &args.data_dir, &args.thread, notice) {
+            if let Err(error) = send(shellboy(), &args.data_dir, &args.thread, notice).await {
                 eprintln!(
                     "shellboy-trigger: could not deliver the one-time auth-expiry notice: {error}"
                 );
@@ -196,7 +215,7 @@ fn poll_once(
                 event.title, event.summary, event.url
             )
         };
-        send(shellboy(), &args.data_dir, &args.thread, &text)?;
+        send(shellboy(), &args.data_dir, &args.thread, &text).await?;
         cursor.delivered.insert(event.id);
         save_cursor(&args.cursor, &cursor)?;
     }
@@ -235,7 +254,7 @@ fn main() -> std::process::ExitCode {
     let args = Args::parse();
     let interval = Duration::from_secs(args.interval_seconds);
     let runtime = match tokio::runtime::Builder::new_current_thread()
-        .enable_time()
+        .enable_all()
         .build()
     {
         Ok(runtime) => runtime,
@@ -248,7 +267,9 @@ fn main() -> std::process::ExitCode {
         loop {
             match poll_once(&args, Command::new(&args.source), || {
                 Command::new(&args.shellboy)
-            }) {
+            })
+            .await
+            {
                 Ok(PollResult::Continue) => tokio::time::sleep(interval).await,
                 Ok(PollResult::StopAuthExpired) => return std::process::ExitCode::SUCCESS,
                 Err(error) => {
@@ -266,13 +287,13 @@ fn main() -> std::process::ExitCode {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    fn poll_fixture(args: &Args) -> io::Result<PollResult> {
+    async fn poll_fixture(args: &Args) -> io::Result<PollResult> {
         let shell = |path: &Path| {
             let mut command = Command::new("sh");
             command.arg(path);
             command
         };
-        poll_once(args, shell(&args.source), || shell(&args.shellboy))
+        poll_once(args, shell(&args.source), || shell(&args.shellboy)).await
     }
 
     fn fixture(root: &Path, output: &str) -> Args {
@@ -301,14 +322,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn new_events_are_delivered_with_urls_and_duplicate_ids_are_skipped_after_restart() {
+    #[tokio::test]
+    async fn new_events_are_delivered_with_urls_and_duplicate_ids_are_skipped_after_restart() {
         let root = tempfile::tempdir().unwrap();
         let output = r#"[{"id":"n-1","url":"https://github.com/notifications/1","title":"Mention","summary":"Please review"}]"#;
         let args = fixture(root.path(), output);
         let log = root.path().join("notices.log");
-        assert_eq!(poll_fixture(&args).unwrap(), PollResult::Continue);
-        assert_eq!(poll_fixture(&args).unwrap(), PollResult::Continue);
+        assert_eq!(poll_fixture(&args).await.unwrap(), PollResult::Continue);
+        assert_eq!(poll_fixture(&args).await.unwrap(), PollResult::Continue);
         let text = fs::read_to_string(log).unwrap();
         assert_eq!(text.matches("New event:").count(), 1);
         assert!(text.contains("Source: https://github.com/notifications/1"));
@@ -316,14 +337,43 @@ mod tests {
         assert!(cursor.delivered.contains("n-1"));
     }
 
-    #[test]
-    fn auth_expiry_sends_one_notice_and_returns_stop() {
+    #[tokio::test]
+    async fn auth_expiry_sends_one_notice_and_returns_stop() {
         let root = tempfile::tempdir().unwrap();
         let args = fixture(root.path(), r#"{"auth_expired":true}"#);
         let log = root.path().join("notices.log");
-        assert_eq!(poll_fixture(&args).unwrap(), PollResult::StopAuthExpired);
+        assert_eq!(
+            poll_fixture(&args).await.unwrap(),
+            PollResult::StopAuthExpired
+        );
         let text = fs::read_to_string(log).unwrap();
         assert_eq!(text.matches("authentication has expired").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn core_exchange_preserves_refusals_and_rejects_over_limit_output() {
+        let root = tempfile::tempdir().unwrap();
+        let command = |script: &str| {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]);
+            command
+        };
+        let refusal = command(
+            r#"cat >/dev/null; printf '%s' '{"ok":false,"error":{"code":"protocol_mismatch","message":"version facts","hint":"matching build"}}'; exit 1"#,
+        );
+        let error = send(refusal, root.path(), "thread", "text")
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "version facts matching build");
+        for script in [
+            "cat >/dev/null; head -c 524289 /dev/zero",
+            "cat >/dev/null; head -c 524289 /dev/zero >&2; exit 1",
+        ] {
+            let error = send(command(script), root.path(), "thread", "text")
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("output over bound"));
+        }
     }
 
     #[test]
