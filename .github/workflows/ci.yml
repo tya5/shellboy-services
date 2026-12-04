@@ -4,7 +4,6 @@ permissions:
   contents: read
 env:
   RUST_TOOLCHAIN: 1.99.1
-  ACP_CORE_TAG: v0.23.0
 jobs:
   check:
     strategy:
@@ -37,6 +36,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          ACP_CORE_TAG=$(cat .github/acp-core-pin.txt)
           core_dir=$(mktemp -d)
           trap 'rm -rf "$core_dir"' EXIT
           archive=shellboy-${ACP_CORE_TAG}-x86_64-unknown-linux-gnu.tar.gz
@@ -53,6 +53,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          ACP_CORE_TAG=$(cat .github/acp-core-pin.txt)
           core_dir=$(mktemp -d)
           trap 'rm -rf "$core_dir"' EXIT
           archive=shellboy-${ACP_CORE_TAG}-x86_64-pc-windows-msvc.zip
