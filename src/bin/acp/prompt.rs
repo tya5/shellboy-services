@@ -1,9 +1,10 @@
 use super::{
-    Args, Outbound, Output, Result, notice_update, questions, read_saved_answer,
+    Args, ExchangeError, Outbound, Output, Result, notice_update, questions, read_saved_answer,
     saved_answer_update, send, string, thought_update,
 };
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashSet},
     future::pending,
     sync::Weak,
@@ -637,7 +638,7 @@ enum Fact {
     Discovered(u64, questions::Scan, Result<Value>),
     Validated(String, Validation, Result<Value>),
     ReplyStarted(String, bool),
-    Replied(String, std::result::Result<Value, super::ExchangeError>),
+    Replied(String, std::result::Result<Value, ExchangeError>),
 }
 
 struct Frame(Value, Option<Weak<questions::Publication>>);
@@ -1079,16 +1080,7 @@ impl State {
                     if matches!(&self.answer, Some(Answer::Dispatched { id: current }) if *current == id)
                     {
                         self.answer = None;
-                        match outcome {
-                            Err(super::ExchangeError::Mismatch(error)) => {
-                                self.notice(thread, notices, &error.guidance)
-                            }
-                            other => self.notice(
-                                thread,
-                                notices,
-                                reply_notice(other.map_err(String::from)),
-                            ),
-                        }
+                        self.notice(thread, notices, &reply_notice(outcome));
                     }
                 }
             },
@@ -1186,8 +1178,17 @@ impl State {
     }
 }
 
-fn reply_notice(outcome: Result<Value>) -> &'static str {
-    match outcome {
+fn reply_notice(outcome: std::result::Result<Value, ExchangeError>) -> Cow<'static, str> {
+    const UNCONFIRMED: &str =
+        "No reply receipt was confirmed. Check the question in Shellboy before trying again.";
+    let message = match outcome {
+        Err(ExchangeError::Mismatch(error)) => {
+            return if error.not_applied {
+                error.guidance.into()
+            } else {
+                format!("{} {UNCONFIRMED}", error.guidance).into()
+            };
+        }
         Ok(value) if value["ok"] == true => "Your reply was saved.",
         Ok(value)
             if value["error"]["code"] == "invalid_state"
@@ -1201,8 +1202,28 @@ fn reply_notice(outcome: Result<Value>) -> &'static str {
         Ok(value) if value["error"]["code"].is_string() => {
             "Shellboy refused or could not confirm the reply. Check the question in Shellboy before trying again."
         }
-        _ => "No reply receipt was confirmed. Check the question in Shellboy before trying again.",
-    }
+        _ => UNCONFIRMED,
+    };
+    message.into()
+}
+
+#[cfg(test)]
+#[test]
+fn reply_notice_preserves_uncertainty_unless_non_application_is_confirmed() {
+    use super::ProtocolMismatch;
+
+    let guidance = "CLI protocol 91, owner protocol 92; use matching builds.";
+    let outcome = |not_applied| {
+        Err(ExchangeError::Mismatch(ProtocolMismatch {
+            guidance: guidance.into(),
+            not_applied,
+        }))
+    };
+    let unconfirmed = reply_notice(Err(ExchangeError::Other("missing receipt".into())));
+    let uncertain = reply_notice(outcome(false));
+    assert!(uncertain.contains(guidance));
+    assert!(uncertain.contains(unconfirmed.as_ref()));
+    assert_eq!(reply_notice(outcome(true)), guidance);
 }
 
 enum Validation {
