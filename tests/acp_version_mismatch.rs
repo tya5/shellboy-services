@@ -38,9 +38,15 @@ async fn initialize_reports_the_matching_build_not_a_restart_on_version_skew() {
             refusal,
             "Wire versions: CLI 91, owner 92 Matching-build remedy: choose 92 or 91"
         );
+        let protocol: u64 = include_str!("../.github/acp-core-protocol.txt")
+            .trim()
+            .parse()
+            .unwrap();
         let skew = initialize_error(root.path(), "skew").await;
         assert!(
-            skew.contains("89") && skew.contains("90") && skew.contains("build"),
+            skew.contains(&protocol.to_string())
+                && skew.contains(&(protocol + 1).to_string())
+                && skew.contains("build"),
             "{skew}"
         );
         assert!(!skew.contains("shellboy serve"), "{skew}");
