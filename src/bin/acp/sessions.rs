@@ -120,7 +120,7 @@ pub async fn replay(args: &Args, out: &Output, thread: &str, notices: bool) -> R
         if kind == Some("assistant_response") {
             // Generic History excerpts may render tool arguments for tool-only nodes.
             let body = read_saved_answer(args, id, "8192").await?;
-            let text = string(&body, "text")?;
+            let text = body["text"].as_str().ok_or("Missing saved answer text")?;
             let end = text.char_indices().nth(2048).map_or(text.len(), |(i, _)| i);
             shortened |= end < text.len() || !body["next_cursor"].is_null();
             if !text.is_empty() {
