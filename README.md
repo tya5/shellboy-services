@@ -37,7 +37,10 @@ macOS, and Windows. POSIX-only recipe checks run on Linux and macOS; Rust tests
 that require POSIX are gated with `#[cfg(unix)]`.
 
 During development, Services main may pin a commit already on Core main,
-never a Core task-branch tip. A Services release must pin an official published
+never a Core task-branch tip. The Linux and Windows ACP pairing jobs verify
+that a commit pin is on Core main, then build or restore that exact binary;
+for tag pins they still use checksum-verified release assets. A Services
+release must pin an official published
 stable Core `vX.Y.Z` tag in `.github/acp-core-pin.txt`. A commit pin, draft,
 prerelease, or Git tag with no published release stops the release before
 notices or binaries are built. The guard does not change the pin.
