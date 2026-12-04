@@ -122,7 +122,7 @@ impl Prompt {
                 argv.extend(["--path", path.as_str()]);
             }
             let child = args.dispatch(&argv)?;
-            let mut receipt = Args::receipt(child, None).await?;
+            let mut receipt = Args::receipt(child, None).await.map_err(String::from)?;
             if receipt["ok"] != true {
                 let error = receipt["error"].take();
                 if !error["message"].is_string() {
