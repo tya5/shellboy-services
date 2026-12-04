@@ -14,11 +14,19 @@ RELEASE_NOTES = ROOT / 'docs/release-next.md'
 PROTOCOL_FILE = ROOT / '.github/acp-core-protocol.txt'
 
 
+def note_tokens(line, label):
+    # Separators never consume signs. Strip only surrounding prose punctuation.
+    pattern = rf'\b{label}\b[ \t]*[:=]?[ \t]+([^\s;,]+)'
+    return [value.strip('`\"\'()[]{}').rstrip('.!?`\"\')]}')
+            for value in re.findall(pattern, line, re.I)]
+
+
 def require_core_note(notes, protocol, pin):
-    version = re.compile(rf'\bCore protocol\b[\s:=`-]*{protocol}(?![\w+-]|\.[\w.])', re.I)
-    minimum = re.compile(rf'\bminimum Core release\b[\s:=`-]*{re.escape(pin)}(?![\w-]|\.[0-9])', re.I)
-    if not any(version.search(line) and minimum.search(line) for line in notes.splitlines()):
-        raise ValueError(f'Release notes must name Core protocol {protocol} and minimum Core release {pin} on one line')
+    for line in notes.splitlines():
+        if (note_tokens(line, 'Core protocol') == [str(protocol)]
+                and note_tokens(line, 'minimum Core release') == [pin]):
+            return
+    raise ValueError(f'Release notes must name Core protocol {protocol} and minimum Core release {pin} on one line')
 
 
 def parse_pin(text):

@@ -44,6 +44,31 @@ const FRAME: usize = shellboy_cgi::editor_channel::ACP_FRAME;
 const REQUEST_FRAME: usize = (20 * FRAME).div_ceil(3) * 4 + FRAME;
 const CORE_PROTOCOL: &str = include_str!("../../.github/acp-core-protocol.txt");
 type Result<T> = std::result::Result<T, String>;
+
+struct ProtocolMismatch {
+    guidance: String,
+    not_applied: bool,
+}
+
+enum ExchangeError {
+    Mismatch(ProtocolMismatch),
+    Other(String),
+}
+
+impl From<&str> for ExchangeError {
+    fn from(message: &str) -> Self {
+        Self::Other(message.into())
+    }
+}
+
+impl From<ExchangeError> for String {
+    fn from(error: ExchangeError) -> Self {
+        match error {
+            ExchangeError::Mismatch(mismatch) => mismatch.guidance,
+            ExchangeError::Other(message) => message,
+        }
+    }
+}
 type Publication = std::result::Result<(), &'static str>;
 
 struct Outbound {
@@ -95,7 +120,10 @@ impl Args {
             .map_err(|_| "Cannot launch the Shellboy CLI".into())
     }
 
-    async fn receipt(mut child: tokio::process::Child, text: Option<&str>) -> Result<Value> {
+    async fn receipt(
+        mut child: tokio::process::Child,
+        text: Option<&str>,
+    ) -> std::result::Result<Value, ExchangeError> {
         let mut input = child.stdin.take().ok_or("Missing CLI stdin")?;
         let mut stdout = child
             .stdout
@@ -147,9 +175,12 @@ impl Args {
     }
 }
 
-fn check_core_protocol(receipt: &Value) -> Result<()> {
+fn check_core_protocol(receipt: &Value) -> std::result::Result<(), ExchangeError> {
     if let Some(refusal) = shellboy_cgi::core_refusal::protocol_mismatch(receipt) {
-        return Err(refusal);
+        return Err(ExchangeError::Mismatch(ProtocolMismatch {
+            guidance: refusal,
+            not_applied: receipt["error"]["details"]["request_may_have_been_applied"] == false,
+        }));
     }
     let actual = receipt["protocol_version"]
         .as_u64()
@@ -160,10 +191,13 @@ fn check_core_protocol(receipt: &Value) -> Result<()> {
         .map_err(|_| "Invalid ACP pairing protocol")?;
     if actual != expected {
         let older = if expected < actual { "ACP" } else { "Core CLI" };
-        return Err(format!(
-            "ACP protocol {expected} does not match Core CLI protocol {actual}. {older} is older. \
+        return Err(ExchangeError::Mismatch(ProtocolMismatch {
+            not_applied: false,
+            guidance: format!(
+                "ACP protocol {expected} does not match Core CLI protocol {actual}. {older} is older. \
              Update ACP to a build for protocol {actual}, or use a Core build for protocol {expected}."
-        ));
+            ),
+        }));
     }
     Ok(())
 }
@@ -213,14 +247,17 @@ enum LayerRefusal {
 enum LayerReceipt {
     Accepted(Value),
     Refused(LayerRefusal),
+    Mismatch(ProtocolMismatch),
     Unconfirmed,
 }
 
 #[cfg(any(unix, windows))]
 impl LayerReceipt {
     async fn run(child: tokio::process::Child) -> Self {
-        let Ok(value) = Args::receipt(child, None).await else {
-            return Self::Unconfirmed;
+        let value = match Args::receipt(child, None).await {
+            Ok(value) => value,
+            Err(ExchangeError::Mismatch(mismatch)) => return Self::Mismatch(mismatch),
+            Err(ExchangeError::Other(_)) => return Self::Unconfirmed,
         };
         match value["ok"].as_bool() {
             Some(true) => Self::Accepted(value["result"].clone()),
@@ -239,7 +276,7 @@ const EDITOR_LAYER_NOTE: &str =
 impl LayerRegistration {
     // The opening and retirement effects own the in-flight states. Only their
     // outcomes are handed back to the dispatcher; no second layer write races them.
-    async fn add(args: &Args, thread: &str, generation: u64) -> Self {
+    async fn add(args: &Args, thread: &str, generation: u64) -> (Self, Option<ProtocolMismatch>) {
         let id = format!("acp-editor-{}-{generation}", std::process::id());
         let next = match args.dispatch(&[
             "layer",
@@ -266,6 +303,14 @@ impl LayerRegistration {
                     None => Self::AddUnconfirmed,
                 },
                 LayerReceipt::Refused(_) => Self::AddRefused,
+                LayerReceipt::Mismatch(mismatch) => {
+                    let state = if mismatch.not_applied {
+                        Self::AddRefused
+                    } else {
+                        Self::AddUnconfirmed
+                    };
+                    return (state, Some(mismatch));
+                }
                 LayerReceipt::Unconfirmed => Self::AddUnconfirmed,
             },
         };
@@ -278,7 +323,7 @@ impl LayerRegistration {
             }
             _ => {}
         }
-        next
+        (next, None)
     }
 
     async fn retire(self, args: &Args, thread: &str) -> Result<()> {
@@ -313,6 +358,7 @@ impl LayerRegistration {
             LayerReceipt::Refused(LayerRefusal::Other) => Err(format!(
                 "Editor instruction retirement refused for Thread {thread}"
             )),
+            LayerReceipt::Mismatch(mismatch) => Err(mismatch.guidance),
             _ => Err(format!(
                 "Unconfirmed editor instruction retirement for Thread {thread}"
             )),
@@ -440,7 +486,7 @@ impl Session {
         cwd: PathBuf,
         models: models::Publisher,
         #[cfg(any(unix, windows))] context: editor::Session,
-    ) -> (Self, bool) {
+    ) -> (Self, Option<String>) {
         #[cfg(any(unix, windows))]
         let replies = context.calls.scope(*generation);
         #[cfg(any(unix, windows))]
@@ -458,17 +504,21 @@ impl Session {
         #[cfg(any(unix, windows))]
         let unavailable = editor.is_none();
         #[cfg(any(unix, windows))]
-        let editor_layer = if !unavailable
+        let (editor_layer, mismatch) = if !unavailable
             && (context.caps.terminal
                 || context.identified_plan
                 || (context.root.is_some() && (context.caps.read || context.caps.write)))
         {
             LayerRegistration::add(&context.args, &context.thread, *generation).await
         } else {
-            LayerRegistration::Vacant
+            (LayerRegistration::Vacant, None)
         };
+        #[cfg(any(unix, windows))]
+        let notice = mismatch.map(|error| error.guidance).or_else(|| {
+            unavailable.then(|| "Shellboy editor channel unavailable for this session".into())
+        });
         #[cfg(not(any(unix, windows)))]
-        let unavailable = false;
+        let notice = None;
         (
             Self::Open {
                 generation,
@@ -484,7 +534,7 @@ impl Session {
                 #[cfg(any(unix, windows))]
                 editor_layer,
             },
-            unavailable,
+            notice,
         )
     }
 
@@ -712,12 +762,8 @@ fn notice_update(notices: bool, severity: &str, text: &str) -> Value {
     }
 }
 
-fn editor_notice(thread: &str, notices: bool) -> Value {
-    let update = notice_update(
-        notices,
-        "warning",
-        "Shellboy editor channel unavailable for this session",
-    );
+fn editor_notice(thread: &str, notices: bool, text: &str) -> Value {
+    let update = notice_update(notices, "warning", text);
     json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":thread,"update":update}})
 }
 
@@ -759,7 +805,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
             let _ = root;
             let publisher = models::Publisher::new(args.clone(), thread.clone(), out.clone());
             let g = *generation;
-            let (session, unavailable) = Session::open(
+            let (session, notice) = Session::open(
                 generation,
                 cwd.clone(),
                 publisher,
@@ -779,7 +825,7 @@ async fn serve(args: Args, out: Output) -> Result<()> {
                 },
             )
             .await;
-            let notice = unavailable.then(|| (out, editor_notice(&thread, notices)));
+            let notice = notice.map(|text| (out, editor_notice(&thread, notices, &text)));
             Effect::Opened(id, thread, g, session, notice, is_new)
         });
     };

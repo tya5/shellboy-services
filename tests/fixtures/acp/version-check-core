@@ -1,9 +1,19 @@
 #!/bin/sh
 set -eu
-[ "$1" = --data-dir ] && [ "$#" -eq 5 ] && [ "$3 $4 $5" = 'status --limit 1' ] || exit 2
+[ "$1" = --data-dir ] || exit 2
 IFS= read -r protocol < "$(dirname "$0")/../../../.github/acp-core-protocol.txt"
+if [ "${2##*/}" = layer ]; then
+  case "$3 $4" in
+    'status --limit') printf '{"protocol_version":%s,"ok":true,"result":{}}\n' "$protocol" ;;
+    'thread create') printf '{"protocol_version":%s,"ok":true,"result":{"thread_id":"test-thread"}}\n' "$protocol" ;;
+    'layer add') set -- --data-dir refused status --limit 1 ;;
+    *) exit 2 ;;
+  esac
+  [ "$2" = refused ] || exit 0
+fi
+[ "$#" -eq 5 ] && [ "$3 $4 $5" = 'status --limit 1' ] || exit 2
 case "$2" in
-  */refused)
+  refused|*/refused)
     printf '%s\n' '{"protocol_version":92,"ok":false,"error":{"code":"protocol_mismatch","message":"Wire versions: CLI 91, owner 92","hint":"Matching-build remedy: choose 92 or 91","details":{"client_protocol_version":91,"owner_protocol_version":92,"older_side":"client","request_may_have_been_applied":false}}}'
     exit 1 ;;
   */skew) printf '{"protocol_version":%s,"ok":true,"result":{}}\n' "$((protocol + 1))" ;;
