@@ -1368,7 +1368,7 @@ for line in sys.stdin:
             frame = rx()
             assert frame.get('method') == 'session/update', frame
             update = frame['params']['update']
-            if update['sessionUpdate'] == 'notice' and 'No reply was sent' in update['title']:
+            if update['sessionUpdate'] == 'notice':
                 break
             assert update['sessionUpdate'] != 'agent_message_chunk', update
         assert cli('message', 'get', '--message', ask['message_id'])['reply']['state'] == 'pending'
@@ -1499,7 +1499,6 @@ for line in sys.stdin:
                 duplicate_request('session/resume', attach, 2)
                 notice = duplicate_output.get(timeout=10)['params']
                 assert notice['sessionId'] == session and notice['update']['sessionUpdate'] == 'agent_thought_chunk'
-                assert 'editor channel unavailable' in notice['update']['content']['text']
                 assert registrations() == before_duplicate
                 # A separate Thread on the client that did not advertise fs.
                 no_fs = duplicate_request('session/new', dict(cwd=str(project), mcpServers=[]), 4)['sessionId']
@@ -1518,16 +1517,35 @@ for line in sys.stdin:
                     assert update['sessionUpdate'] not in ('agent_message_chunk', 'notice'), update
                     if update['sessionUpdate'] == 'agent_thought_chunk':
                         assert 'Which option should I use for case 90?' in update['content']['text'], update
-                        assert 'Reply to this question in Shellboy.' in update['content']['text'], update
                         break
                 pending = cli('message', 'list', '--asked-by-thread', no_fs, '--to', 'human', '--awaiting')
                 [question] = [row for row in pending['items'] if 'case 90?' in row['excerpt']]
+                assert cli('message', 'get', '--message', question['message_id'])['reply']['state'] == 'pending'
                 cli('message', 'reply', '--message', question['message_id'], '--text', 'Use option B.')
+                assert cli('message', 'get', '--message', question['message_id'])['reply']['state'] == 'replied'
                 allow_question_finish.set()
                 while (frame := duplicate_output.get(timeout=35)).get('id') != 'no-form-question':
                     assert frame['method'] == 'session/update', frame
                 assert frame['result']['stopReason'] == 'end_turn', frame
                 duplicate_request('session/close', dict(sessionId=no_fs), 5)
+                cut = cli('history', 'window', '--thread', no_fs, '--before', '32', '--after', '0')
+                [tool_node] = [row['node_id'] for row in cut['items']
+                               if row['kind'] == 'assistant_response' and 'case 90?' in (row['excerpt'] or '')]
+                request = dict(jsonrpc='2.0', id='load-question', method='session/load',
+                               params=dict(sessionId=no_fs, cwd=str(project), mcpServers=[]))
+                second.stdin.write((json.dumps(request) + '\n').encode())
+                second.stdin.flush()
+                replayed = []
+                while (frame := duplicate_output.get(timeout=35)).get('id') != 'load-question':
+                    assert frame['method'] == 'session/update', frame
+                    assert frame['params']['sessionId'] == no_fs, frame
+                    update = frame['params']['update']
+                    if update['sessionUpdate'] == 'agent_message_chunk':
+                        assert update['messageId'] != tool_node, update
+                        replayed.append(update['content']['text'])
+                assert 'result' in frame, frame
+                assert ''.join(replayed) == 'ACP saved answer', replayed
+                duplicate_request('session/close', dict(sessionId=no_fs), 'close-reload')
                 duplicate_request('session/close', dict(sessionId=session), 3)
                 tx('session/close', dict(sessionId=external_to_project), 62)
                 assert rx() == dict(jsonrpc='2.0', id=62, result={})

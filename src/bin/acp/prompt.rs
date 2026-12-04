@@ -244,9 +244,6 @@ impl Display<'_> {
             return Ok(());
         }
         let body = read_saved_answer(args, id, "65536").await?;
-        if body["kind"] != "assistant_response" {
-            return Ok(());
-        }
         let text = body["text"].as_str().ok_or("Missing saved answer text")?;
         let attempt = row["provenance"]["attempt_id"]
             .as_str()
