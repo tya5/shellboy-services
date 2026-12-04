@@ -4,6 +4,8 @@ This Markdown-only example helps one chosen Thread notice useful next actions. I
 
 ## Attach or remove
 
+Use a Core build that supports `message ask --schema` and saved typed replies (Core #579). This example does not fall back to text approvals.
+
 Place the `proactive-assistant` folder in the skills source registered with the intended Shellboy owner. Confirm that the skill is visible before attaching it:
 
 ```sh
@@ -22,7 +24,7 @@ Attach and remove are operator actions, not part of the skill's per-Turn checkli
 
 ## Count proposals and choices
 
-The skill delivers one human Ask per batch, with up to three numbered options and `none`. The Ask appears in Studio's Inbox and the Thread's question card. Only a clear human reply choosing one of that Ask's options approves an action. Before a new batch is sent, the skill withdraws only its own unanswered proposal Asks, leaving at most the latest batch open. It does not withdraw anything when there is no replacement to send. Withdrawn batches keep their history and count as cancelled, not accepted.
+The skill delivers one human Ask per batch, with up to three numbered options and `none`. The Ask appears in Studio's Inbox and the Thread's question card. Only a saved typed acceptance selecting one of that Ask's numbered options approves an action. Before a new batch is sent, the skill withdraws only its own unanswered proposal Asks, leaving at most the latest batch open. It does not withdraw anything when there is no replacement to send. Withdrawn batches keep their history and count as cancelled, not accepted.
 
 Use the chosen Thread's sent human Asks and their saved reply states, not assistant answer excerpts. Query each current CLI state (follow `--cursor` as needed):
 
@@ -33,6 +35,6 @@ done
 ```
 
 - Read original bodies in bounded pages: when a body cursor is returned, repeat the same node read with `--cursor CURSOR` until you have the text needed. A metadata-only read does not return the body.
-- Deduplicate by Ask message ID. Read the original question with `shellboy history read --node MESSAGE_ID --limit-bytes 65536` and count only questions beginning with `Proactive assistant proposals:`. Count one batch per matching Ask; for an option-level count, count its numbered actions and exclude `none`.
-- Check `shellboy message get --message MESSAGE_ID` for the saved reply state and linked `reply.node_id`. For a `replied` Ask, read `shellboy history read --node REPLY_NODE_ID --limit-bytes 65536` and count one accepted option only if the reply clearly selects a single numbered action in that question. `none` is a decline; unrelated or ambiguous replies, ignored or withdrawn (cancelled) Asks, and pending Asks do not count as accepted. Report missing or unreadable text as unknown, not as a decline. The CLI calls its cancellation state `withdrawn`.
+- Deduplicate by Ask message ID. Read the original question with `shellboy history read --node MESSAGE_ID --limit-bytes 65536` and count only typed Asks beginning with `Proactive assistant proposals:`. Check `shellboy message get --message MESSAGE_ID` for the saved `answer_schema` and `reply` object. Count one batch per matching Ask; for an option-level count, count the numbered entries in `answer_schema.properties.choice.oneOf`, excluding `none`.
+- Count one accepted option only when `reply.state` is `replied`, `reply.action` is `accept`, and `reply.answer.choice` is an offered number. A typed decline or an accepted `none` approves nothing. Pending, ignored, and withdrawn (cancelled) Asks do not count as accepted. Missing or unreadable data is unknown, not a decline. Do not parse linked reply text or count pre-typed trial Asks in these totals.
 - Report the measured scope, batch and option totals, and accepted count. Acceptance is not evidence of execution. No new storage is needed.
