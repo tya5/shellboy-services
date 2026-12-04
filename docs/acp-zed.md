@@ -155,7 +155,9 @@ When the current Turn asks the human a question, a client that advertises ACP
 form elicitation can answer it in the editor. Accepting the form sends a reply
 to the exact saved question, not a new prompt. Declining leaves it pending in
 Shellboy. Use these forms for non-sensitive answers only. Without form support,
-answer in Shellboy. If another client answers first, the bridge requests form
+the bridge points to Shellboy in a notice, or in the thought stream if the client
+does not support notices. Bridge diagnostics are not part of the saved answer.
+If another client answers first, the bridge requests form
 dismissal; whether the widget closes depends on the editor. Stop still targets
 only the exact Turn, and it does not wait for the editor to dismiss the form.
 If a reply was already dispatched before Stop, Core may still save it.
@@ -163,7 +165,9 @@ If a reply was already dispatched before Stop, Core may still save it.
 現在の Turn が人間宛てに質問したとき、ACP のフォーム入力に対応するエディターで
 回答できます。フォームから送信するのは保存済みの質問への回答で、新しい依頼では
 ありません。フォームを閉じた場合や未対応のエディターでは Shellboy で回答して
-ください。機密情報の入力には使わないでください。他のクライアントで回答すると、
+ください。フォーム未対応の場合、案内は通知（通知も未対応なら進捗表示）に出ます。
+ブリッジの案内は保存された回答には含まれません。機密情報の入力には使わないでください。
+他のクライアントで回答すると、
 ブリッジはフォームの終了を通知します。実際に閉じるかはエディターによります。
 停止は対象の Turn だけを中断し、フォームの終了を待ちません。停止前に送信済みの
 回答は Core に保存されることがあります。
