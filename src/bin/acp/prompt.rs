@@ -169,7 +169,6 @@ struct Display<'a> {
 #[derive(Default)]
 struct Preview {
     offset: u64,
-    text: String,
     gap: bool,
 }
 
@@ -192,7 +191,7 @@ impl Display<'_> {
     }
 
     async fn live(&mut self, event: &Value, args: &Args, turn: &str) -> Result<()> {
-        let mut updates = Vec::new();
+        let mut thoughts = Vec::new();
         for row in event["live_text"].as_array().into_iter().flatten() {
             if row["thread_id"] != self.thread {
                 continue;
@@ -222,27 +221,20 @@ impl Display<'_> {
                 }
                 let text = delta["text"].as_str().ok_or("Missing live text")?;
                 preview.offset += text.chars().count() as u64;
-                if delta["reasoning"] != true {
-                    if preview.text.len() + text.len() > super::FRAME {
-                        preview.gap = true;
-                        break;
-                    }
-                    preview.text.push_str(text);
-                    updates.push((id.to_owned(), text.to_owned()));
+                if delta["reasoning"] != true && !text.is_empty() {
+                    thoughts.push(text);
                 }
             }
         }
-        for (id, text) in updates {
-            self.chunk(&id, &text).await?;
+        for text in thoughts {
+            self.update(json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":text}})).await?;
         }
         for end in event["attempt_ends"].as_array().into_iter().flatten() {
-            let id = string(end, "attempt_id")?;
-            if end["outcome"] == "not_adopted"
-                && let Some(preview) = self.previews.remove(id)
-                && !preview.text.is_empty()
-            {
-                self.retired.insert(id.into());
-                self.chunk(id, "\n\n[This preview was not saved.]").await?;
+            if end["outcome"] == "not_adopted" {
+                let id = string(end, "attempt_id")?;
+                if self.previews.remove(id).is_some() {
+                    self.retired.insert(id.into());
+                }
             }
         }
         Ok(())
@@ -265,26 +257,11 @@ impl Display<'_> {
             .or(body["provenance"]["attempt_id"].as_str());
         if let Some(attempt) = attempt {
             self.retired.insert(attempt.into());
+            self.previews.remove(attempt);
         }
-        if let Some(attempt) = attempt
-            && let Some(preview) = self.previews.remove(attempt)
-        {
-            if let Some(suffix) = text.strip_prefix(&preview.text) {
-                self.chunk(attempt, suffix).await?;
-            } else {
-                self.chunk(attempt, "\n\n[This preview differs from the saved answer.]")
-                    .await?;
-                self.chunk(id, text).await?;
-            }
-        } else {
-            self.chunk(id, text).await?;
-        }
+        self.chunk(id, text).await?;
         if !body["next_cursor"].is_null() {
-            self.chunk(
-                attempt.unwrap_or(id),
-                "\n\n[Read the remaining saved answer in Shellboy History.]",
-            )
-            .await?;
+            self.update(json!({"sessionUpdate":"notice","severity":"info","title":"Read the remaining saved answer in Shellboy History"})).await?;
         }
         Ok(())
     }
