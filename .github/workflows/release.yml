@@ -16,7 +16,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Require the ACP pin to name a published stable Core release
+      - name: Verify the published Core pairing and its release note
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -B scripts/verify-release-core.py
@@ -108,4 +108,4 @@ jobs:
       - name: Create draft release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/SHA256SUMS --draft --verify-tag --title "Shellboy Services $GITHUB_REF_NAME" --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/SHA256SUMS --draft --verify-tag --title "Shellboy Services $GITHUB_REF_NAME" --notes-file docs/release-next.md --generate-notes

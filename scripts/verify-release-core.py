@@ -8,7 +8,17 @@ import subprocess
 
 CORE_REPO = 'tya5/shellboy'
 CORE_REMOTE = f'https://github.com/{CORE_REPO}'
-PIN_FILE = Path(__file__).resolve().parents[1] / '.github/acp-core-pin.txt'
+ROOT = Path(__file__).resolve().parents[1]
+PIN_FILE = ROOT / '.github/acp-core-pin.txt'
+RELEASE_NOTES = ROOT / 'docs/release-next.md'
+ACP_SOURCE = ROOT / 'src/bin/shellboy-acp.rs'
+
+
+def require_core_note(notes, protocol, pin):
+    expected = f'Core protocol: {protocol}; minimum Core release: {pin}.'
+    if expected not in notes.splitlines():
+        raise ValueError(f'Release notes must contain: {expected}')
+
 
 
 def parse_pin(text):
@@ -68,7 +78,12 @@ def main():
         with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
             print(f'pin={pin}\nkind={kind}', file=output)
     else:
-        print(f'Published Core tag: {require_published_core(raw)}')
+        pin = require_published_core(raw)
+        declaration = re.search(r'^const IPC: u64 = ([0-9]+);$', ACP_SOURCE.read_text(encoding='utf-8'), re.M)
+        if declaration is None:
+            raise ValueError('Cannot read the expected Core protocol from ACP')
+        require_core_note(RELEASE_NOTES.read_text(encoding='utf-8'), declaration[1], pin)
+        print(f'Published Core tag: {pin}; protocol: {declaration[1]}')
 
 
 if __name__ == '__main__':

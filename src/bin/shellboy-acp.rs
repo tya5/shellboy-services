@@ -122,9 +122,7 @@ impl Args {
         .map_err(|_| "Shellboy CLI exchange failed")?;
         let value: Value =
             serde_json::from_slice(&bytes).map_err(|_| "Invalid Shellboy CLI response")?;
-        if value["protocol_version"] != IPC {
-            return Err(format!("Expected Shellboy IPC {IPC}"));
-        }
+        check_core_protocol(&value)?;
         if !status.success() && value["ok"] == true {
             return Err("Shellboy CLI exited unsuccessfully after reporting success".into());
         }
@@ -139,6 +137,39 @@ impl Args {
         }
         Ok(value["result"].clone())
     }
+}
+
+fn check_core_protocol(receipt: &Value) -> Result<()> {
+    if let Some(refusal) = shellboy_cgi::core_refusal::protocol_mismatch(receipt) {
+        return Err(refusal);
+    }
+    let actual = receipt["protocol_version"]
+        .as_u64()
+        .ok_or("Missing Shellboy CLI protocol version")?;
+    if actual != IPC {
+        let older = if IPC < actual { "ACP" } else { "Core CLI" };
+        return Err(format!(
+            "ACP protocol {IPC} does not match Core CLI protocol {actual}. {older} is older. \
+             Update ACP to a build for protocol {actual}, or use a Core build for protocol {IPC}."
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn core_protocol_refusal_reaches_acp_error() {
+    let receipt = json!({"protocol_version": IPC + 1, "ok":false,"error":{
+        "code":"protocol_mismatch", "message":"Client protocol 88 does not match Core protocol 89.",
+        "hint":"Update the client to a build for protocol 89."}});
+    let response = response(json!(2), check_core_protocol(&receipt).map(|_| Value::Null));
+    let shown = response["error"]["message"].as_str().unwrap();
+    assert!(shown.contains("Client protocol 88") && shown.contains("Core protocol 89"));
+    assert!(shown.contains("Update the client"));
+    let local = check_core_protocol(&json!({"protocol_version": IPC + 1, "ok": true})).unwrap_err();
+    assert!(local.contains(&format!("ACP protocol {IPC}")));
+    assert!(local.contains(&format!("Core CLI protocol {}", IPC + 1)));
+    assert!(local.contains("ACP is older") && local.contains("Update ACP"));
 }
 
 fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str> {

@@ -136,7 +136,7 @@ fn send(mut shellboy: Command, data_dir: &Path, thread: &str, text: &str) -> io:
         .arg(data_dir)
         .args(["--thread", thread, "--text-stdin"])
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
     child
@@ -145,6 +145,11 @@ fn send(mut shellboy: Command, data_dir: &Path, thread: &str, text: &str) -> io:
         .expect("piped stdin")
         .write_all(text.as_bytes())?;
     let result = child.wait_with_output()?;
+    if let Ok(receipt) = serde_json::from_slice(&result.stdout)
+        && let Some(refusal) = shellboy_cgi::core_refusal::protocol_mismatch(&receipt)
+    {
+        return Err(io::Error::other(refusal));
+    }
     if !result.status.success() {
         return Err(io::Error::other(format!(
             "shellboy message send failed: {}",
