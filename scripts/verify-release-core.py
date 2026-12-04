@@ -21,8 +21,11 @@ def parse_pin(text):
 
 
 def require_published_core(pin, *, run=subprocess.check_output):
-    pin, kind = parse_pin(pin)
-    expected = f'ACP Core pin {pin!r} must be an official published stable Core vX.Y.Z tag'
+    expected = f'ACP Core pin {pin.strip()!r} must be an official published stable Core vX.Y.Z tag'
+    try:
+        pin, kind = parse_pin(pin)
+    except ValueError as error:
+        raise ValueError(expected) from error
     if kind != 'tag':
         raise ValueError(expected)
     try:

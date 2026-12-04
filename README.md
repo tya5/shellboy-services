@@ -38,7 +38,8 @@ that require POSIX are gated with `#[cfg(unix)]`.
 
 During development, Services main may pin a commit already on Core main,
 never a Core task-branch tip. The Linux and Windows ACP pairing jobs verify
-that a commit pin is on Core main, then build or restore that exact binary;
+that a commit pin is on Core main, then build it with the toolchain declared
+by that Core checkout;
 for tag pins they still use checksum-verified release assets. A Services
 release must pin an official published
 stable Core `vX.Y.Z` tag in `.github/acp-core-pin.txt`. A commit pin, draft,
