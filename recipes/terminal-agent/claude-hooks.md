@@ -19,3 +19,7 @@ Merge these entries into the project's `.claude/settings.local.json` `hooks` obj
 ```
 
 SessionStart provides instructions, not inbox contents. Stop is advisory: skip if `stop_hook_active` is not explicitly false, otherwise do at most one short read-only check. Never return a blocking decision or ask Claude to continue automatically. If a duty is visible, emit only a generic reminder to the person; no message body, ID, or credential is passed into hook output. If Core is slow, absent, or refuses, continue without a reminder; that does not mean the inbox is empty. A hidden or absent reminder never substitutes for manually checking the named inbox.
+
+## Remove the hooks
+
+Remove only the SessionStart and Stop entries added for this recipe from `.claude/settings.local.json`, preserving other hooks. Unset `SHELLBOY_TERMINAL_INBOX` in the launch terminal and start a new interactive session to confirm the recipe no longer adds context or reminders.
