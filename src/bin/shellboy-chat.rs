@@ -275,6 +275,9 @@ impl Owner for Core<'_> {
             if bytes.len() > 1024*1024 { return Err("Core response exceeds bridge limit"); }
             let status = child.wait().await.map_err(|_| "Cannot wait for Core CLI")?;
             let value: Value = serde_json::from_slice(&bytes).map_err(|_| "Invalid Core response")?;
+            if let Some(refusal) = shellboy_cgi::core_refusal::protocol_mismatch(&value) {
+                eprintln!("shellboy-chat: {refusal}");
+            }
             if !status.success() || value["ok"] != true { return Err("Core refused operation; inspect receipt before changing the saved operation ID"); }
             value.get("result").cloned().ok_or("Missing Core result")
         }).await.map_err(|_| "Core CLI deadline expired")?

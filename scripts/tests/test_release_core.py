@@ -10,6 +10,14 @@ GUARD = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'verify-release
 
 
 class CoreReleaseTests(unittest.TestCase):
+    def test_release_note_must_match_protocol_and_tag(self):
+        require = GUARD['require_core_note']
+        line = 'Core protocol: 85; minimum Core release: v0.23.0.'
+        require(f'## English\n{line}\n', '85', 'v0.23.0')
+        for note in ('', line.replace('85', '84'), line.replace('v0.23.0', 'v0.22.0')):
+            with self.subTest(note=note), self.assertRaises(ValueError):
+                require(note, '85', 'v0.23.0')
+
     def test_commit_and_nonstable_names_refused_before_lookup(self):
         for pin in ('a' * 40, 'main', 'v1.2.3-rc.1', ''):
             with self.subTest(pin=pin), self.assertRaises(ValueError):

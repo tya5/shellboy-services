@@ -176,8 +176,12 @@ fn core_command(c: &Config, args: &[&str], op: Option<&str>) -> Command {
 }
 
 async fn cli_exchange(cmd: Command, text: &str) -> Result<Value> {
-    let value = decode(&exchange(cmd, text.as_bytes(), 8 * FRAME).await?)?;
-    if value["ok"] != true {
+    let (success, bytes) = command_output(cmd, text.as_bytes(), 8 * FRAME).await?;
+    let value = decode(&bytes)?;
+    if let Some(refusal) = shellboy_cgi::core_refusal::protocol_mismatch(&value) {
+        eprintln!("shellboy-team: {refusal}");
+    }
+    if !success || value["ok"] != true {
         return Err("local owner did not confirm operation");
     }
     Ok(value)
@@ -455,6 +459,9 @@ async fn receipt(c: &Config, operation: &str) -> Receipt {
     let Ok(value) = decode(&bytes) else {
         return Receipt::Unknown;
     };
+    if let Some(refusal) = shellboy_cgi::core_refusal::protocol_mismatch(&value) {
+        eprintln!("shellboy-team: {refusal}");
+    }
     let result = &value["result"];
     if success
         && value["ok"] == true

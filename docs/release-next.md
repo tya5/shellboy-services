@@ -1,9 +1,11 @@
-# Shellboy Services next release (draft)
-
 ## English
 
-No unreleased changes are listed yet. See [v0.5.1](release-v0.5.1.md) for the previous notes.
+Core protocol: 89. Minimum Core release: pending the first published IPC 89 release.
+
+When Core and a service use incompatible protocol versions, ACP reports the version mismatch in the editor and CLI services report it on stderr. Update them together; older protocols are not supported by a newer build.
 
 ## 日本語
 
-次回リリースの変更はまだありません。前回の変更は [v0.5.1](release-v0.5.1.md) を参照してください。
+Core プロトコル: 89。必要な最小 Core リリースは、IPC 89 に対応する最初の公開リリースが決まり次第記載します。
+
+Core とサービスのプロトコルが一致しない場合、ACP はエディターに、CLI サービスは標準エラーに不一致を表示します。Core とサービスは一緒に更新してください。新しいビルドは古いプロトコルに対応していません。
