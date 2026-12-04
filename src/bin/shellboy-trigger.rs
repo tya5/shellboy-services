@@ -157,13 +157,13 @@ async fn send(shellboy: Command, data_dir: &Path, thread: &str, text: &str) -> i
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     let write = async move { stdin.write_all(text.as_bytes()).await };
-    let (_, stdout, stderr, status) = tokio::join!(
+    let (input, stdout, stderr, status) = tokio::join!(
         write,
         capture(stdout, CORE_CLI_RECEIPT_BUDGET),
         capture(stderr, CORE_CLI_RECEIPT_BUDGET),
         child.wait(),
     );
-    if status?.success() {
+    if input.is_ok() && status.as_ref().is_ok_and(|status| status.success()) {
         return Ok(());
     }
     if let Ok((bytes, false)) = &stdout
@@ -172,6 +172,8 @@ async fn send(shellboy: Command, data_dir: &Path, thread: &str, text: &str) -> i
     {
         return Err(io::Error::other(refusal));
     }
+    status?;
+    input?;
     let (stderr, stderr_overflow) = stderr?;
     if matches!(stdout, Ok((_, true))) || stderr_overflow {
         return Err(io::Error::other(
@@ -383,6 +385,36 @@ mod tests {
             let cursor = load_cursor(&args.cursor).unwrap();
             assert_eq!(cursor.delivered.contains("event"), delivered);
         }
+    }
+
+    #[tokio::test]
+    async fn core_exchange_does_not_skip_event_when_zero_exit_closes_stdin_early() {
+        let root = tempfile::tempdir().unwrap();
+        let output = serde_json::json!([{
+            "id": "event",
+            "url": "https://example.org/event",
+            "title": "Mention",
+            // More than a pipe can buffer without a reader, regardless of scheduling.
+            "summary": "x".repeat(2 * 1024 * 1024),
+        }]);
+        let args = fixture(root.path(), &output.to_string());
+        fs::write(&args.shellboy, "exec 0<&-; exit 0\n").unwrap();
+        assert!(poll_fixture(&args).await.is_err());
+        assert!(
+            !load_cursor(&args.cursor)
+                .unwrap()
+                .delivered
+                .contains("event")
+        );
+
+        fs::write(&args.shellboy, "cat >/dev/null\n").unwrap();
+        assert_eq!(poll_fixture(&args).await.unwrap(), PollResult::Continue);
+        assert!(
+            load_cursor(&args.cursor)
+                .unwrap()
+                .delivered
+                .contains("event")
+        );
     }
 
     #[test]
