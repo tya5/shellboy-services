@@ -394,6 +394,16 @@ async fn health_and_exact_reply_across_two_disposable_owners() {
         ])["text"],
         "Exact fixture reply"
     );
+    // Forwarding the answer does not prove B's shell observed the release flag.
+    let first_run = string(&b.message(&bid)["run_id"]);
+    let settled = b.cli(&[
+        "wait",
+        "--conditions-json",
+        &json!([{"type":"run_ended","run_id":first_run}]).to_string(),
+        "--timeout-ms",
+        "12000",
+    ]);
+    assert_eq!(settled["status"], "satisfied", "{settled}");
     fs::remove_file(&backing).unwrap();
     let key = ask("ask_fixture_2");
     check(a.relay("bridge", &sender));
