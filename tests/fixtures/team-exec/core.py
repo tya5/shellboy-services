@@ -59,4 +59,4 @@ elif data.name == 'bob':
         raise AssertionError(args)
 else:
     raise AssertionError(data)
-print(json.dumps({'ok': True, 'protocol_version': 88, 'result': result}))
+print(json.dumps({'ok': True, 'protocol_version': 89, 'result': result}))
