@@ -5,33 +5,7 @@ recipe=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 fixture=$(mktemp -d)
 trap 'rm -rf "$fixture"' 0
 trap 'exit 1' HUP INT TERM
-cat >"$fixture/gh" <<'FAKE_GH'
-#!/bin/sh
-set -eu
-case "$*" in
-  'auth status') [ "$GH_FIXTURE" != expired ]; exit ;;
-esac
-[ "$#" -eq 5 ] && [ "$1 $2 $3 $4" = 'api notifications --paginate --jq' ] || exit 9
-case "$GH_FIXTURE" in
-  pages)
-    printf '%s\n' '{"id":"1","title":"A \"quote\""}' '{"id":"2","title":"B\nline"}' ;;
-  empty) ;;
-  unauthorized)
-    printf '%s\n' '{"id":"partial"}'
-    printf '%s\n' 'gh: Bad credentials (HTTP 401)' >&2
-    exit 1 ;;
-  usage)
-    printf '%s\n' 'Usage: gh api' 'Options include an authentication token' >&2
-    exit 1 ;;
-  unavailable)
-    printf '%s\n' '{"id":"partial"}'
-    printf '%s\n' 'gh: Service unavailable (HTTP 503)' >&2
-    exit 1 ;;
-  *) exit 8 ;;
-esac
-FAKE_GH
-chmod +x "$fixture/gh"
-export PATH="$fixture:$PATH"
+export PATH="$recipe/tests:$PATH"
 
 check() {
   status=0

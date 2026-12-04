@@ -51,18 +51,10 @@ mod unix_flow {
             fs::create_dir(&opener_dir).unwrap();
             let url_log = root.path().join("authorization-url");
             let opener = opener_dir.join(if cfg!(target_os = "macos") { "open" } else { "xdg-open" });
-            fs::write(&opener, r##"#!/bin/sh
-python3 - "$1" "$AUTH_URL_LOG" <<'PY'
-import sys, urllib.parse, urllib.request
-url = sys.argv[1]
-open(sys.argv[2], 'w').write(url)
-params = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
-redirect = params['redirect_uri'][0]
-callback = redirect + '?' + urllib.parse.urlencode({'code':'fake-code','state':params['state'][0],'iss':'https://issuer.test'})
-urllib.request.urlopen(callback, timeout=5).read()
-PY
-"##).unwrap();
-            fs::set_permissions(&opener, fs::Permissions::from_mode(0o700)).unwrap();
+            std::os::unix::fs::symlink(
+                concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/login-opener.sh"),
+                &opener,
+            ).unwrap();
             let store = root.path().join("private/tokens.json");
             let mut command = Command::new(env!("CARGO_BIN_EXE_shellboy-login"));
             command.env("PATH", format!("{}:{}", opener_dir.display(), std::env::var("PATH").unwrap()))

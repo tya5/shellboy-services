@@ -283,7 +283,8 @@ with (tempfile.TemporaryDirectory() as tmp,
             assert result['status'] == 'satisfied', result
         # Hold only the public send reply, after real Core has admitted it. Close
         # will be acknowledged before the ACP bridge learns this exact Turn.
-        adapter = root / 'core-fixture'
+        fixtures = pathlib.Path(__file__).resolve().parent / 'fixtures' / 'acp'
+        adapter = fixtures / 'core-fixture'
         admitted = root / 'admitted'
         release = root / 'release'
         interrupts = root / 'interrupts'
@@ -334,11 +335,11 @@ with (tempfile.TemporaryDirectory() as tmp,
         threading.Thread(target=read_display, daemon=True).start()
         # Gate Git's final inventory after it is read but before it reaches ACP.
         # The fixture directory is added to the bridge's PATH only.
-        git_bin = root / 'git-bin'
-        git_bin.mkdir()
-        git_wrapper = git_bin / 'git'
+        git_bin = fixtures / 'git-bin'
         real_git = shutil.which('git', path=env['PATH'])
         assert real_git
+        env.update(ACP_FIXTURE_ROOT=str(root), ACP_FIXTURE_CORE=core, ACP_FIXTURE_GIT=real_git,
+                   PATH=f'{pathlib.Path(sys.executable).parent}{os.pathsep}{env["PATH"]}')
         arm_git = root / 'arm-git'
         hold_inventory = root / 'hold-inventory'
         git_seen = root / 'git-seen'
@@ -351,187 +352,6 @@ with (tempfile.TemporaryDirectory() as tmp,
             with git_seen.open() as ready:
                 git_frames.put(ready.read())
         threading.Thread(target=read_git, daemon=True).start()
-        git_wrapper.write_text(f"""#!{sys.executable}
-import os, pathlib, subprocess, sys
-real = {real_git!r}
-args = sys.argv[1:]
-arm = pathlib.Path({str(arm_git)!r})
-hold = pathlib.Path({str(hold_inventory)!r})
-if '--numstat' in args and arm.exists():
-    arm.unlink()
-    hold.touch()
-if 'ls-files' in args and '--others' in args and hold.exists():
-    hold.unlink()
-    result = subprocess.run([real, *args], stdout=subprocess.PIPE)
-    with open({str(git_seen)!r}, 'w') as ready:
-        ready.write('inventory ready')
-    with open({str(git_release)!r}, 'rb') as gate:
-        gate.read(1)
-    sys.stdout.buffer.write(result.stdout)
-    sys.exit(result.returncode)
-os.execv(real, [real, *args])
-""")
-        git_wrapper.chmod(0o700)
-        adapter.write_text(f"""#!{sys.executable}
-import json, os, pathlib, subprocess, sys
-core = {core!r}
-argv = sys.argv[1:]
-gates = pathlib.Path({str(gate_dir)!r})
-if argv[2:4] == ['layer', 'add'] and (gates / 'fail-layer-add').exists():
-    (gates / 'fail-layer-add').unlink()
-    print(json.dumps(dict(protocol_version=85, ok=False, error=dict(code='injected_failure'))))
-    sys.exit(1)
-if argv[2:6] == ['thread', 'list', '--cwd', {str(pressure_project)!r}]:
-    # Output traffic only: do not spend the real owner's CLI admission budget.
-    print(json.dumps(dict(protocol_version=85, ok=True, result=dict(items=[]))))
-    sys.exit(0)
-def hold(name, value):
-    marker = gates / name
-    if not marker.exists():
-        return
-    marker.unlink()
-    with open(gates / (name + '.ready'), 'w') as ready:
-        ready.write(json.dumps(value) + '\\n')
-    with open(gates / (name + '.release'), 'rb') as release:
-        release.read(1)
-    return True
-if argv[2:4] == ['layer', 'add']:
-    for gate in ('layer-add-receipt', 'layer-eof-add-receipt', 'layer-lost-add-receipt', 'layer-eof-lost-add-receipt'):
-        if (gates / gate).exists():
-            result = subprocess.run([core, *argv], stdout=subprocess.PIPE)
-            hold(gate, argv[argv.index('--thread') + 1])
-            if gate in ('layer-add-receipt', 'layer-eof-add-receipt'):
-                sys.stdout.buffer.write(result.stdout)
-            sys.exit(result.returncode)
-if argv[2:4] == ['thread', 'create'] and (gates / 'new-create-receipt').exists():
-    result = subprocess.run([core, *argv], stdout=subprocess.PIPE, check=True)
-    hold('new-create-receipt', json.loads(result.stdout)['result']['thread_id'])
-    sys.stdout.buffer.write(result.stdout)
-    sys.exit(0)
-if argv[2:4] == ['layer', 'remove']:
-    marker = gates / 'fail-layer-remove'
-    if marker.exists():
-        marker.unlink()
-        print(json.dumps(dict(protocol_version=85, ok=False, error=dict(code='injected_failure'))))
-        sys.exit(1)
-    hold('layer-remove', argv[argv.index('--thread') + 1])
-def log(op, data):
-    with open({str(witnessed)!r}, 'a') as stream:
-        stream.write(json.dumps([op, data]) + '\\n')
-if argv[2:4] == ['events', 'wait'] and '--output' not in argv and '--change-cursor' in argv:
-    if hold('watch-failure', True):
-        sys.exit(1)
-    hold('watch-resumed', True)
-    hold('watch-before-answer', True)
-    hold('watch-before-turn-end', True)
-if argv[2:4] == ['events', 'wait'] and '--output' in argv and '--change-cursor' in argv:
-    hold('observer-before-recovery', True)
-if argv[2:5] == ['message', 'get', '--message'] and hold('offer-read-failure', argv[5]):
-    sys.exit(1)
-if argv[2:4] == ['history', 'window']:
-    hold('display-cut', True)
-    hold('recovery-display-cut', True)
-if argv[2:4] == ['history', 'read'] and (gates / 'candidate-body').exists():
-    result = subprocess.run([core, *argv], stdout=subprocess.PIPE)
-    body = json.loads(result.stdout)
-    if body.get('result', {{}}).get('text') == 'Which option should I use for case 48?':
-        hold('candidate-body', argv[5])
-    sys.stdout.buffer.write(result.stdout)
-    sys.exit(result.returncode)
-if argv[2:4] == ['config', 'get']:
-    hold('embedded-config', True)
-if argv[2:4] == ['status', '--limit']:
-    hold('validation', True)
-    if hold('validation-failure', True):
-        sys.exit(1)
-if argv[2:5] == ['model', 'list', '--thread']:
-    for gate in ('model-new-discovery', 'model-load-discovery', 'model-resume-discovery'):
-        hold(gate, argv[5])
-if argv[2:5] == ['thread', 'set', '--thread'] and any(arg.startswith('--model=') for arg in argv[6:]):
-    hold('model-before-refused-set', argv[5])
-    result = subprocess.run([core, *argv], stdout=subprocess.PIPE)
-    frame = json.loads(result.stdout)
-    if frame['ok']:
-        hold('model-after-set', frame)
-        if hold('model-lost-receipt', frame):
-            sys.exit(1)
-    else:
-        hold('model-after-set-receipt', frame)
-    sys.stdout.buffer.write(result.stdout)
-    sys.exit(result.returncode)
-if argv[2:4] == ['message', 'cancel']:
-    result = subprocess.run([core, *argv], stdout=subprocess.PIPE)
-    log('withdraw', json.loads(result.stdout))
-    sys.stdout.buffer.write(result.stdout)
-    sys.exit(result.returncode)
-if argv[2] == '--operation-id' and argv[4:6] == ['message', 'reply']:
-    log('answer', argv[7])
-    result = subprocess.run([core, *argv], stdin=sys.stdin, stdout=subprocess.PIPE)
-    hold('reply-receipt', json.loads(result.stdout))
-    sys.stdout.buffer.write(result.stdout)
-    sys.exit(result.returncode)
-if argv[2:4] == ['message', 'list']:
-    hold('candidate-rescan', True)
-    if (gates / 'one-per-page').exists():
-        argv += ['--limit', '1']
-if argv[2:4] == ['message', 'send']:
-    text = sys.stdin.buffer.read()
-    # Select Core's public deferred-delivery mode only to reach the queued branches.
-    if text == b'ACP queued fixture':
-        argv += ['--deliver', 'complete']
-    result = subprocess.run([core, *argv], input=text, stdout=subprocess.PIPE)
-    if text == b'ACP queued fixture':
-        for case in ['withdrawal', 'admission-wins']:
-            hold(case, json.loads(result.stdout))
-    if text == b'ACP Git changes fixture':
-        # Admit the prompt normally, but let the display observer start only
-        # after settlement. A concurrent question read must not arm a display
-        # gate while the display observer is still servicing a live cut.
-        accepted = json.loads(result.stdout)['result']
-        condition = json.dumps([dict(type='turn_completed', turn_id=accepted['turn_id'])])
-        waited = subprocess.run([core, *argv[:2], 'wait', '--conditions-json', condition],
-                                stdout=subprocess.PIPE, timeout=10, check=True)
-        assert json.loads(waited.stdout)['result']['status'] == 'satisfied'
-        pathlib.Path({str(terminal_seen)!r}).touch()
-    if text == b'ACP stop then close fixture':
-        with open({str(admitted)!r}, 'wb') as ready:
-            ready.write(result.stdout)
-        with open({str(release)!r}, 'rb') as gate:
-            gate.read(1)
-    sys.stdout.buffer.write(result.stdout)
-    sys.exit(result.returncode)
-if argv[2:5] == ['thread', 'get', '--thread']:
-    if (gates / 'model-old-publication').exists():
-        result = subprocess.run([core, *argv], stdout=subprocess.PIPE)
-        hold('model-old-publication', json.loads(result.stdout)['result']['model'])
-        sys.stdout.buffer.write(result.stdout)
-        sys.exit(result.returncode)
-    hold = pathlib.Path({str(hold_open)!r})
-    if hold.exists() and hold.read_text() == argv[5]:
-        hold.unlink()
-        with open({str(opening_seen)!r}, 'w') as ready:
-            json.dump(argv[5], ready)
-        with open({str(opening_release)!r}, 'rb') as gate:
-            gate.read(1)
-if argv[2:5] == ['turn', 'interrupt', '--turn']:
-    target = pathlib.Path({str(slow_target)!r})
-    if target.exists() and target.read_text() == argv[5]:
-        with open({str(interrupt_seen)!r}, 'w') as ready:
-            json.dump(argv[5], ready)
-        with open({str(interrupt_release)!r}, 'rb') as gate:
-            gate.read(1)
-    with open({str(interrupts)!r}, 'a') as log:
-        log.write(json.dumps(argv[5]) + '\\n')
-terminal = pathlib.Path({str(terminal_seen)!r})
-if argv[2:4] == ['history', 'window'] and terminal.exists():
-    terminal.unlink()
-    with open({str(display_seen)!r}, 'w') as ready:
-        ready.write('held')
-    with open({str(display_release)!r}, 'rb') as gate:
-        gate.read(1)
-os.execv(core, [core, *argv])
-""")
-        adapter.chmod(0o700)
         admitted_frames = queue.Queue()
         def read_admission():
             with admitted.open() as ready:

@@ -15,16 +15,7 @@ with tempfile.TemporaryDirectory(prefix="mail-sorting-fixture-") as temp:
     polls = root / "polls"
     messages = root / "messages"
     cursor = root / "cursor.json"
-    sink = root / "fake-shellboy"
-    sink.write_text('''#!/bin/sh
-set -eu
-[ "$1 $2 $3" = 'message send --data-dir' ]
-[ "$4" = "$MAIL_FIXTURE_DATA" ]
-[ "$5 $6 $7" = '--thread fixture-mail-thread --text-stdin' ]
-cat >> "$MAIL_FIXTURE_MESSAGES"
-printf '\\n' >> "$MAIL_FIXTURE_MESSAGES"
-''')
-    sink.chmod(0o700)
+    sink = source.with_name("fake-shellboy.sh")
     env = dict(os.environ, MAIL_FIXTURE_POLLS=str(polls),
                MAIL_FIXTURE_MESSAGES=str(messages), MAIL_FIXTURE_DATA=str(root / "data"))
     with subprocess.Popen([
