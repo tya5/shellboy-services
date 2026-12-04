@@ -5,7 +5,7 @@ IFS= read -r protocol < "$(dirname "$0")/../../../.github/acp-core-protocol.txt"
 if [ "${2##*/}" = layer ]; then
   case "$3 $4" in
     'status --limit') printf '{"protocol_version":%s,"ok":true,"result":{}}\n' "$protocol" ;;
-    'thread create') printf '{"protocol_version":%s,"ok":true,"result":{"thread_id":"test-thread"}}\n' "$protocol" ;;
+    'thread create') printf '{"protocol_version":%s,"ok":true,"result":{"thread_id":"%s"}}\n' "$protocol" "$FIXTURE_THREAD_ID" ;;
     'layer add') set -- --data-dir refused status --limit 1 ;;
     *) exit 2 ;;
   esac
