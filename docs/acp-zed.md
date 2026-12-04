@@ -19,7 +19,7 @@ ACP ブリッジはプロジェクトのディレクトリに Thread を作成�
 ## Configure / 設定
 
 Build this revision with `cargo build --locked --bin shellboy-acp` and use a Core
-owner matching `.github/acp-core-pin.txt` (IPC 88) for your chosen data directory.
+owner matching `.github/acp-core-pin.txt` (IPC 89) for your chosen data directory.
 For a Services release archive, follow that release's Core pairing instead.
 If the matching owner is not running, start it explicitly:
 
@@ -37,7 +37,7 @@ Set `command` to `shellboy-acp`, not `shellboy`; the Core binary goes after
 it to `"disable_ai": false`.
 
 このリビジョンでは `cargo build --locked --bin shellboy-acp` でビルドし、指定した
-データディレクトリで `.github/acp-core-pin.txt` と一致する Core オーナー（IPC 88）を使います。
+データディレクトリで `.github/acp-core-pin.txt` と一致する Core オーナー（IPC 89）を使います。
 Services のリリースアーカイブを使う場合は、そのリリースが指定する Core を使ってください。
 対応するオーナーが起動していない場合は、次のコマンドで起動します。
 
