@@ -1367,8 +1367,10 @@ for line in sys.stdin:
         while True:
             frame = rx()
             assert frame.get('method') == 'session/update', frame
-            if frame['params']['update'].get('messageId') == ask['message_id']:
+            update = frame['params']['update']
+            if update['sessionUpdate'] == 'notice' and 'No reply was sent' in update['title']:
                 break
+            assert update['sessionUpdate'] != 'agent_message_chunk', update
         assert cli('message', 'get', '--message', ask['message_id'])['reply']['state'] == 'pending'
         cli('thread', 'set', '--thread', session, '--title', 'Reconsider after validation failure')
         new_form = reopened_form(form, 52)
