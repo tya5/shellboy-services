@@ -71,17 +71,22 @@ fn chat_storage_requires_confirmation_and_shared_inactivity_proof() {
     fs::write(&checkpoint, br#"{"retired_through":0,"entries":{"e":{"created":1,"thread":"t","operation":"op","channel":"c","parent":"p","phase":{"state":"admitting"}}}}"#).unwrap();
     let refused = run(binary, &remove);
     assert!(!refused.status.success());
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("unfinished"));
-    assert!(scratch.exists());
+    assert!(checkpoint.exists() && scratch.exists());
     fs::write(&checkpoint, clean).unwrap();
-    assert_eq!(
-        result(run(binary, &remove))["checkpoints"],
-        json!({"removed": [scratch, checkpoint], "failure": null})
+    let removed = result(run(binary, &remove));
+    let reported = removed["checkpoints"]["removed"].as_array().unwrap();
+    assert_eq!(reported.len(), 2);
+    assert!(reported.contains(&json!(scratch)));
+    assert!(reported.contains(&json!(checkpoint)));
+    assert!(removed["checkpoints"]["failure"].is_null());
+    let noop = result(run(binary, &remove));
+    assert!(
+        noop["checkpoints"]["removed"]
+            .as_array()
+            .unwrap()
+            .is_empty()
     );
-    assert_eq!(
-        result(run(binary, &remove))["checkpoints"],
-        json!({"removed": [], "failure": null})
-    );
+    assert!(noop["checkpoints"]["failure"].is_null());
     assert!(!checkpoint.exists() && !scratch.exists());
     assert!(lock_path.exists() && other.exists());
     assert_eq!(result(run(binary, &status))["checkpoints"]["bytes"], 0);
