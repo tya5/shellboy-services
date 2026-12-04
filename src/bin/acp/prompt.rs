@@ -168,7 +168,6 @@ struct Display<'a> {
 
 #[derive(Default)]
 struct Preview {
-    offset: u64,
     gap: bool,
 }
 
@@ -214,13 +213,8 @@ impl Display<'_> {
                 if preview.gap {
                     break;
                 }
-                let offset = delta["offset"].as_u64().ok_or("Missing live text offset")?;
-                if offset != preview.offset {
-                    preview.gap = true;
-                    break;
-                }
+                // Core's change cursor orders pages; offsets include omitted reasoning.
                 let text = delta["text"].as_str().ok_or("Missing live text")?;
-                preview.offset += text.chars().count() as u64;
                 if delta["reasoning"] != true && !text.is_empty() {
                     thoughts.push(text);
                 }
