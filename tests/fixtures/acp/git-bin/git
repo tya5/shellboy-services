@@ -1,0 +1,20 @@
+#!/usr/bin/env python3
+import os, pathlib, subprocess, sys
+root = pathlib.Path(os.environ['ACP_FIXTURE_ROOT'])
+real = os.environ['ACP_FIXTURE_GIT']
+args = sys.argv[1:]
+arm = pathlib.Path(str(root / 'arm-git'))
+hold = pathlib.Path(str(root / 'hold-inventory'))
+if '--numstat' in args and arm.exists():
+    arm.unlink()
+    hold.touch()
+if 'ls-files' in args and '--others' in args and hold.exists():
+    hold.unlink()
+    result = subprocess.run([real, *args], stdout=subprocess.PIPE)
+    with open(str(root / 'git-seen'), 'w') as ready:
+        ready.write('inventory ready')
+    with open(str(root / 'git-release'), 'rb') as gate:
+        gate.read(1)
+    sys.stdout.buffer.write(result.stdout)
+    sys.exit(result.returncode)
+os.execv(real, [real, *args])

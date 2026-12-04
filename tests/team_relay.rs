@@ -544,34 +544,15 @@ async fn transactional_directory_recovers_the_three_core_boundaries() {
     assert!(String::from_utf8_lossy(&refused.stderr).contains("directory_forbidden"));
 
     // Interpose only at Core's public CLI: no directory fault switch or DB access.
-    let shim = root.join("core-cli");
+    let shim = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/team-relay-core.sh"
+    );
     fs::write(
-        &shim,
-        format!(
-            r#"#!/bin/sh
-set -eu
-root='{}'
-core='{}'
-mode=$(cat "$root/mode")
-case " $* " in
-  *' message ask '*)
-    printf '%s\n' "$4" >> "$root/attempts"
-    case "$mode" in
-      absent) exit 1;;
-      held) printf ready > "$root/held"; read -r _ < "$root/resume"; exit 1;;
-      admitted) "$core" "$@" >/dev/null; exit 1;;
-    esac;;
-  *' operation get '*)
-    if [ "$mode" = unknown ]; then exit 1; fi;;
-esac
-exec "$core" "$@"
-"#,
-            root.display(),
-            bin.display().to_string().replace('\'', "'\"'\"'")
-        ),
+        root.join("core-program"),
+        bin.as_os_str().as_encoded_bytes(),
     )
     .unwrap();
-    fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).unwrap();
     let receiver = b.config("receiver.json",json!({"shellboy":shim,"thread":bt,
         "route":"fixture/a","directory_socket":receiver_socket,"submission_lock_dir":root,"request_bytes":128,"answer_bytes":64}));
     let sender = a.config(

@@ -119,8 +119,8 @@ fn save_cursor(path: &Path, cursor: &Cursor) -> io::Result<()> {
     fs::rename(temp, path)
 }
 
-fn run_source(program: &Path) -> io::Result<SourceOutput> {
-    let output = Command::new(program).stdin(Stdio::null()).output()?;
+fn run_source(mut command: Command) -> io::Result<SourceOutput> {
+    let output = command.stdin(Stdio::null()).output()?;
     if !output.status.success() {
         return Err(io::Error::other(format!(
             "source exited with {}",
@@ -130,8 +130,8 @@ fn run_source(program: &Path) -> io::Result<SourceOutput> {
     serde_json::from_slice(&output.stdout).map_err(io::Error::other)
 }
 
-fn send(shellboy: &Path, data_dir: &Path, thread: &str, text: &str) -> io::Result<()> {
-    let mut child = Command::new(shellboy)
+fn send(mut shellboy: Command, data_dir: &Path, thread: &str, text: &str) -> io::Result<()> {
+    let mut child = shellboy
         .args(["message", "send", "--data-dir"])
         .arg(data_dir)
         .args(["--thread", thread, "--text-stdin"])
@@ -154,12 +154,16 @@ fn send(shellboy: &Path, data_dir: &Path, thread: &str, text: &str) -> io::Resul
     Ok(())
 }
 
-fn poll_once(args: &Args) -> io::Result<PollResult> {
-    let output = run_source(&args.source)?;
+fn poll_once(
+    args: &Args,
+    source: Command,
+    shellboy: impl Fn() -> Command,
+) -> io::Result<PollResult> {
+    let output = run_source(source)?;
     let events = match output {
         SourceOutput::Expired { auth_expired: true } => {
             let notice = "The event source authentication has expired. The receiving trigger has stopped; renew the existing login, then restart the service.";
-            if let Err(error) = send(&args.shellboy, &args.data_dir, &args.thread, notice) {
+            if let Err(error) = send(shellboy(), &args.data_dir, &args.thread, notice) {
                 eprintln!(
                     "shellboy-trigger: could not deliver the one-time auth-expiry notice: {error}"
                 );
@@ -187,7 +191,7 @@ fn poll_once(args: &Args) -> io::Result<PollResult> {
                 event.title, event.summary, event.url
             )
         };
-        send(&args.shellboy, &args.data_dir, &args.thread, &text)?;
+        send(shellboy(), &args.data_dir, &args.thread, &text)?;
         cursor.delivered.insert(event.id);
         save_cursor(&args.cursor, &cursor)?;
     }
@@ -237,7 +241,9 @@ fn main() -> std::process::ExitCode {
     };
     runtime.block_on(async move {
         loop {
-            match poll_once(&args) {
+            match poll_once(&args, Command::new(&args.source), || {
+                Command::new(&args.shellboy)
+            }) {
                 Ok(PollResult::Continue) => tokio::time::sleep(interval).await,
                 Ok(PollResult::StopAuthExpired) => return std::process::ExitCode::SUCCESS,
                 Err(error) => {
@@ -255,31 +261,31 @@ fn main() -> std::process::ExitCode {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
-
-    fn executable(path: &Path, contents: &str) {
-        fs::write(path, contents).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    fn poll_fixture(args: &Args) -> io::Result<PollResult> {
+        let shell = |path: &Path| {
+            let mut command = Command::new("sh");
+            command.arg(path);
+            command
+        };
+        poll_once(args, shell(&args.source), || shell(&args.shellboy))
     }
 
     fn fixture(root: &Path, output: &str) -> Args {
         let source = root.join("source.sh");
-        executable(
+        fs::write(
             &source,
-            &format!(
-                "#!/bin/sh\nprintf '%s' '{}'\n",
-                output.replace('\'', "'\\''")
-            ),
-        );
+            &format!("printf '%s' '{}'\n", output.replace('\'', "'\\''")),
+        )
+        .unwrap();
         let fake_shellboy = root.join("shellboy.sh");
         let log_path = root.join("notices.log");
         let log_shell = log_path.to_string_lossy().replace('\'', "'\\''");
-        executable(
+        fs::write(
             &fake_shellboy,
             &format!(
-                "#!/bin/sh\n[ \"$1 $2\" = 'message send' ] || exit 31\ncat >> '{log_shell}'\nprintf '\\n---\\n' >> '{log_shell}'\n"
+                "[ \"$1 $2\" = 'message send' ] || exit 31\ncat >> '{log_shell}'\nprintf '\\n---\\n' >> '{log_shell}'\n"
             ),
-        );
+        ).unwrap();
         Args {
             interval_seconds: 1,
             source,
@@ -296,8 +302,8 @@ mod tests {
         let output = r#"[{"id":"n-1","url":"https://github.com/notifications/1","title":"Mention","summary":"Please review"}]"#;
         let args = fixture(root.path(), output);
         let log = root.path().join("notices.log");
-        assert_eq!(poll_once(&args).unwrap(), PollResult::Continue);
-        assert_eq!(poll_once(&args).unwrap(), PollResult::Continue);
+        assert_eq!(poll_fixture(&args).unwrap(), PollResult::Continue);
+        assert_eq!(poll_fixture(&args).unwrap(), PollResult::Continue);
         let text = fs::read_to_string(log).unwrap();
         assert_eq!(text.matches("New event:").count(), 1);
         assert!(text.contains("Source: https://github.com/notifications/1"));
@@ -310,7 +316,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let args = fixture(root.path(), r#"{"auth_expired":true}"#);
         let log = root.path().join("notices.log");
-        assert_eq!(poll_once(&args).unwrap(), PollResult::StopAuthExpired);
+        assert_eq!(poll_fixture(&args).unwrap(), PollResult::StopAuthExpired);
         let text = fs::read_to_string(log).unwrap();
         assert_eq!(text.matches("authentication has expired").count(), 1);
     }

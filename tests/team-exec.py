@@ -32,11 +32,7 @@ with tempfile.TemporaryDirectory(prefix='sb17-', dir='/tmp') as tmp:
         endpoint(admin, kind='admin'), endpoint(relay, kind='exec_relay', **route),
         endpoint(receiver, kind='receiver', **route), endpoint(member, kind='member', member='alice'),
     ])))
-    runtime, core = (root / name for name in ('runtime.py', 'core.py'))
-    for script in (runtime, core):
-        lines = (fixture / script.name).read_text().split('\n', 1)[1]
-        script.write_text(f'#!{sys.executable}\n{lines}')
-        script.chmod(0o700)
+    runtime, core = (fixture.resolve() / name for name in ('runtime.py', 'core.py'))
     for name in ('alice', 'bob', 'lock'):
         (root / name).mkdir(mode=0o700)
     sender_cfg.write_text(json.dumps(dict(shellboy=str(core), data_dir=str(root / 'alice'),
