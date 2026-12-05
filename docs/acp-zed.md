@@ -79,44 +79,29 @@ Text selections and `@file` context are part of the saved Thread message. A
 text resource includes its content and path (with its line range, when present);
 a file reference includes only the path for the Thread to read. If embedded
 content exceeds the owner's message limit, the bridge replaces embedded blocks
-with references and notes the substitution. Audio and blob resources are not
-supported.
+with references and notes the substitution. Standalone audio blocks are not supported.
 
-Paste images directly into a Zed prompt. The bridge saves the bytes unchanged,
-using their SHA-256 and MIME-derived extension, then adds all the images to the
-Thread in one Core CLI call before sending the text. Core records those paths in
-Thread history; ACP history replay remains text-only. The ACP request frame can
-hold base64 for Core's default 20 MiB file limit plus a 1 MiB JSON envelope.
-Core refuses images that exceed its configured attachment limit. The bridge
-reports the refusal without registering any image from that batch or sending the
-prompt text. If the batch succeeds but the text is not sent or fails, the images
-remain visible in the Thread as their own source.
+Paste images or include binary embedded resources in a prompt. The bridge passes
+text and original attachment data together to Core through the CLI. Core checks
+its native attachment limits and admits the entire prompt or refuses it; the
+bridge does not store attachments, convert them, or send the text on its own.
+ACP History replay remains text-only.
 
-The files live under `shellboy-acp/images` in local application data:
-`~/Library/Application Support` (macOS), `%LOCALAPPDATA%` (Windows), or
-`$XDG_DATA_HOME` (default `~/.local/share`, Linux). New Unix files have mode
-`0600`. The bridge never deletes these files automatically. You can remove them
-manually, but any Thread that references a removed file can no longer send it.
+Images saved by older bridges stay at `shellboy-acp/images` in local application
+data (`~/Library/Application Support` on macOS, `%LOCALAPPDATA%` on Windows, or
+`$XDG_DATA_HOME` / `~/.local/share` on Linux). You can still remove them manually;
+Threads referring to removed files can no longer send those files.
 
 選択したテキストや `@file` のコンテキストは Thread のメッセージに保存されます。
-テキストリソースには内容とパス（指定されていれば行範囲も）が含まれます。
-ファイル参照にはパスだけが含まれ、Thread が必要に応じて読み取ります。
-オーナーのメッセージ上限を超える場合は、埋め込み内容を参照に置き換え、
-その旨を記載します。音声とバイナリリソースには対応していません。
+テキストリソースには内容とパスが含まれ、ファイル参照にはパスだけが含まれます。
+上限を超えるテキストリソースは参照に置き換え、その旨を記載します。
+単独の音声ブロックには対応していません。
 
-Zed のプロンプトに画像を貼り付けられます。画像は変換せず、SHA-256 と MIME
-タイプから得た拡張子で保存し、本文を送る前に 1 回の Core CLI 呼び出しで
-すべての画像をまとめて Thread に追加します。Core の履歴にはパスが残り、ACP の履歴再生はテキストのみです。
-ACP のフレーム上限は Core の既定値 20 MiB の Base64 表現に JSON 用の 1 MiB を
-加えた値です。画像が Core の設定上限を超えた場合は、そのエラーを表示し、その
-一括追加の画像は 1 枚も登録せず、本文も送信しません。一括追加の成功後に本文が
-送信されなかったり送信に失敗したりしても、画像は Thread に独立した記録として残ります。
-
-保存先はローカルアプリデータの `shellboy-acp/images` です。macOS では
-`~/Library/Application Support`、Windows では `%LOCALAPPDATA%`、Linux では
-`$XDG_DATA_HOME`（既定値 `~/.local/share`）の下に置きます。Unix の新規ファイルは
-`0600` で作成します。自動削除は行いません。手動で削除できますが、そのファイルを
-参照する Thread は画像を送信できなくなります。
+画像やバイナリリソースを含むプロンプトは、本文と元の添付データを一緒に
+CLI 経由で Core に渡します。Core が上限を適用し、全体を受け付けるか拒否します。
+ブリッジは添付を保存・変換せず、本文だけの再送もしません。履歴再生はテキストのみです。
+旧版が `shellboy-acp/images` に保存した画像はそのまま残ります。手動で削除すると、
+その画像を参照する Thread からは送信できなくなります。
 
 ACP session listing returns unarchived Threads whose saved working directory
 matches the project, including Threads created outside Zed. Reopening with

@@ -1555,10 +1555,17 @@ for line in sys.stdin:
         opened = rx()
         assert opened['id'] == 'image-session', opened
         image_thread = opened['result']['sessionId']
+        legacy_root = (root / 'Library/Application Support' if sys.platform == 'darwin' else root / 'local-data') / 'shellboy-acp/images'
+        legacy_root.mkdir(parents=True)
+        legacy_file = legacy_root / 'legacy.png'
+        legacy_file.write_bytes(b'legacy image fixture')
         png = screenshot_png()
         image = dict(type='image', mimeType='image/png', data=base64.b64encode(png).decode())
+        binary = b'\x00\x01ACP binary fixture\xff'
+        resource = dict(type='resource', resource=dict(uri=(project / 'fixture.bin').as_uri(),
+                        mimeType='application/octet-stream', blob=base64.b64encode(binary).decode()))
         tx('session/prompt', dict(sessionId=image_thread, prompt=[
-            dict(type='text', text='ACP screenshot fixture'), image,
+            dict(type='text', text='ACP screenshot fixture'), image, resource,
         ]), 'image-prompt')
         while (frame := rx()).get('id') != 'image-prompt':
             pass
@@ -1566,10 +1573,19 @@ for line in sys.stdin:
         digest = hashlib.sha256(png)
         assert server.image_seen.get(timeout=10) == digest.digest()
         refs = cli('attachment', 'list', '--thread', image_thread)['items']
-        assert len(refs) == 1 and refs[0]['kind'] == 'image', refs
-        path = pathlib.Path(refs[0]['path'])
-        assert path.name == f'{digest.hexdigest()}.png' and path.read_bytes() == png
-        assert path.stat().st_mode & 0o777 == 0o600
+        assert len(refs) == 2, refs
+        by_kind = {ref['kind']: ref for ref in refs}
+        assert by_kind.keys() == {'file', 'image'}, refs
+        assert len({ref['source_node_id'] for ref in refs}) == 1, refs
+        body = cli('history', 'read', '--node', refs[0]['source_node_id'])
+        assert body['text'] == 'ACP screenshot fixture', body
+        assert body['provenance']['sender'] == {'kind': 'external_cli', 'label': 'Zed'}, body
+        for kind, payload in [('file', binary), ('image', png)]:
+            path = pathlib.Path(by_kind[kind]['path'])
+            assert path.is_relative_to(data) and path.read_bytes() == payload, path
+        assert list(legacy_root.iterdir()) == [legacy_file]
+        assert legacy_file.read_bytes() == b'legacy image fixture'
+        attachment_ids = {ref['attachment_id'] for ref in refs}
 
         tx('session/close', dict(sessionId=image_thread), 'image-close')
         while (frame := rx()).get('id') != 'image-close':
@@ -1579,7 +1595,7 @@ for line in sys.stdin:
         while (frame := rx()).get('id') != 'image-resume':
             pass
         assert 'result' in frame and 'error' not in frame, frame
-        assert [ref['attachment_id'] for ref in cli('attachment', 'list', '--thread', image_thread)['items']] == [refs[0]['attachment_id']]
+        assert {ref['attachment_id'] for ref in cli('attachment', 'list', '--thread', image_thread)['items']} == attachment_ids
 
         limit = 3 * 1024 * 1024
         oversized = png + bytes(limit + 1 - len(png))
@@ -1594,10 +1610,11 @@ for line in sys.stdin:
         assert refusal['code'] == 'input_limit', refusal
         assert refusal['details']['actual_bytes'] == limit + 1, refusal
         assert refusal['details']['limit_bytes'] == limit, refusal
-        assert [ref['attachment_id'] for ref in cli('attachment', 'list', '--thread', image_thread)['items']] == [refs[0]['attachment_id']]
+        assert {ref['attachment_id'] for ref in cli('attachment', 'list', '--thread', image_thread)['items']} == attachment_ids
         history = cli('history', 'window', '--thread', image_thread, '--before', '16', '--after', '0')
         assert all('Must not send oversized image' not in (row['excerpt'] or '') for row in history['items'])
-        print('ACP pasted images: 1 passed (model receipt, attachment retained on Resume, typed whole-batch refusal)')
+        assert list(legacy_root.iterdir()) == [legacy_file]
+        print('ACP attachments: 1 passed (exact bytes and sender, Resume, typed whole-batch refusal, no staging)')
         terminal_interrupts = []
         if editor:
             tx('session/new', dict(cwd=str(project), mcpServers=[]), 'terminal-session')

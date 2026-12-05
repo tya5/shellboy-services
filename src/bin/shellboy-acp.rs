@@ -7,8 +7,6 @@ mod editor;
 #[cfg(any(unix, windows))]
 #[path = "acp/editor_terminal.rs"]
 mod editor_terminal;
-#[path = "acp/images.rs"]
-mod images;
 #[path = "acp/sessions.rs"]
 mod lifecycle;
 #[path = "acp/models.rs"]
@@ -20,8 +18,6 @@ mod plan;
 mod prompt;
 #[path = "acp/questions.rs"]
 mod questions;
-#[path = "storage/mod.rs"]
-mod storage;
 use clap::Parser;
 use serde_json::{Value, json};
 use std::{
@@ -39,9 +35,9 @@ use tokio::{
 };
 
 const FRAME: usize = shellboy_cgi::editor_channel::ACP_FRAME;
-// Core defaults to a 20 MiB attachment. Base64 needs 4 bytes per 3 input
-// bytes (rounded up); keep the existing 1 MiB for the JSON envelope.
-const REQUEST_FRAME: usize = (20 * FRAME).div_ceil(3) * 4 + FRAME;
+// Bound ACP framing, not attachment admission. Allow the default 40 MiB
+// Core batch in base64, plus space for the ACP envelope and text.
+const REQUEST_FRAME: usize = (40 * FRAME).div_ceil(3) * 4 + FRAME;
 const CORE_PROTOCOL: &str = include_str!("../../.github/acp-core-protocol.txt");
 type Result<T> = std::result::Result<T, String>;
 
@@ -121,8 +117,15 @@ impl Args {
     }
 
     async fn receipt(
-        mut child: tokio::process::Child,
+        child: tokio::process::Child,
         text: Option<&str>,
+    ) -> std::result::Result<Value, ExchangeError> {
+        Self::receipt_with_input(child, text.map(std::borrow::Cow::Borrowed)).await
+    }
+
+    async fn receipt_with_input(
+        mut child: tokio::process::Child,
+        text: Option<std::borrow::Cow<'_, str>>,
     ) -> std::result::Result<Value, ExchangeError> {
         let mut input = child.stdin.take().ok_or("Missing CLI stdin")?;
         let mut stdout = child
@@ -131,19 +134,19 @@ impl Args {
             .ok_or("Missing CLI stdout")?
             .take(FRAME as u64 + 1);
         let mut bytes = Vec::new();
-        let status = timeout(Duration::from_secs(40), async {
-            let write = async {
+        let (status, write) = timeout(Duration::from_secs(40), async {
+            let write = async move {
                 if let Some(text) = text {
                     input.write_all(text.as_bytes()).await?;
                 }
-                drop(input);
                 Ok::<_, std::io::Error>(())
             };
-            tokio::try_join!(write, stdout.read_to_end(&mut bytes))?;
+            let (write, read) = tokio::join!(write, stdout.read_to_end(&mut bytes));
+            read?;
             if bytes.len() > FRAME {
                 return Err(std::io::Error::other("CLI output too large"));
             }
-            child.wait().await
+            Ok((child.wait().await?, write))
         })
         .await
         .map_err(|_| "Shellboy CLI timed out")?
@@ -151,6 +154,11 @@ impl Args {
         let value: Value =
             serde_json::from_slice(&bytes).map_err(|_| "Invalid Shellboy CLI response")?;
         check_core_protocol(&value)?;
+        if let Err(error) = write
+            && (error.kind() != std::io::ErrorKind::BrokenPipe || value["ok"] != false)
+        {
+            return Err("Shellboy CLI exchange failed".into());
+        }
         if !status.success() && value["ok"] == true {
             return Err("Shellboy CLI exited unsuccessfully after reporting success".into());
         }
@@ -1343,28 +1351,6 @@ async fn serve(args: Args, out: Output) -> Result<()> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("storage")) {
-        #[derive(Parser)]
-        #[command(name = "shellboy-acp storage")]
-        struct Storage {
-            #[arg(value_parser = ["status"])]
-            action: String,
-        }
-        Storage::parse_from(
-            std::iter::once("shellboy-acp storage".into()).chain(std::env::args_os().skip(2)),
-        );
-        match images::storage_size() {
-            Ok(bytes) => println!(
-                "{}",
-                json!({"saved_images": {"bytes": bytes, "removable": false, "reason": "Saved prompts can still refer to image paths"}})
-            ),
-            Err(error) => {
-                eprintln!("{error}");
-                std::process::exit(1);
-            }
-        }
-        return;
-    }
     let args = Args::parse();
     if !args.data_dir.is_absolute() {
         eprintln!("--data-dir must be absolute");

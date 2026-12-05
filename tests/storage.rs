@@ -160,37 +160,4 @@ fn status_only_binaries_count_only_their_owned_files() {
             .status
             .success()
     );
-    let images = dir.join("shellboy-acp/images");
-    fs::create_dir_all(&images).unwrap();
-    fs::write(images.join(format!("{}.png", "a".repeat(64))), b"acp").unwrap();
-    for ext in ["PNG", "jpeg", "svg+xml"] {
-        // Distinct hashes also let this run on case-insensitive filesystems.
-        fs::write(images.join(format!("{}.{ext}", "b".repeat(64))), b"ignore").unwrap();
-    }
-    for ext in ["jpg", "svg"] {
-        fs::write(images.join(format!("{}.{ext}", "c".repeat(64))), b"ok").unwrap();
-    }
-    fs::write(images.join("unowned.png"), b"ignore").unwrap();
-    let acp = env!("CARGO_BIN_EXE_shellboy-acp");
-    let mut command = Command::new(acp);
-    command.args(["storage", "status"]);
-    if cfg!(target_os = "macos") {
-        let local = dir.join("Library/Application Support");
-        fs::create_dir_all(&local).unwrap();
-        fs::rename(dir.join("shellboy-acp"), local.join("shellboy-acp")).unwrap();
-        command.env("HOME", &dir);
-    } else if cfg!(windows) {
-        command.env("LOCALAPPDATA", &dir);
-    } else {
-        command.env("XDG_DATA_HOME", &dir);
-    }
-    assert_eq!(
-        result(command.output().unwrap())["saved_images"]["bytes"],
-        7
-    );
-    assert!(
-        !run(acp, &["storage", "remove", "saved-images"])
-            .status
-            .success()
-    );
 }
