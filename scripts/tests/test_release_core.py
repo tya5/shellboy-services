@@ -66,6 +66,14 @@ class CoreReleaseTests(unittest.TestCase):
 
 
 class CorePairingTests(unittest.TestCase):
+    def test_schema_protocol_must_match_as_an_integer(self):
+        require = GUARD['require_schema_protocol']
+        self.assertEqual(require('pin', {'protocol_version': 92}, 92), 92)
+        for schema in ({}, {'protocol_version': 91}, {'protocol_version': '92'},
+                       {'protocol_version': 92.0}, {'protocol_version': True}, []):
+            with self.subTest(schema=schema), self.assertRaisesRegex(ValueError, 'expected 92'):
+                require('pin', schema, 92)
+
     def test_shared_parser_normalizes_and_classifies_only_allowed_forms(self):
         parse = GUARD['parse_pin']
         commit = 'a' * 40
