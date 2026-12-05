@@ -4,7 +4,9 @@ Start with the manual [skill](SKILL.md). Enable this hook only for a trusted pro
 
 ## Configure
 
-Use one `Stop` entry, replacing any older advisory Stop entry from this recipe. Merge it into your own `~/.claude/settings.json` (or your project's `.claude/settings.local.json`), preserving unrelated hooks. Alternatively save the same JSON as a separate personal file and select it per launch with `claude --settings /absolute/path/to/stop-hooks.json`. The flag adds settings; it does not disable hooks already configured elsewhere. Do not configure this Stop hook in both places.
+**Enable this hook only when it is the sole Stop hook that can continue the effective Claude Code session.** `stop_hook_active` is shared: it can be true after another Stop hook continued the session, even if Shellboy never showed the inbox. Check all effective hooks, including user, project, local, managed, plugin, and launch settings. Do not use `/goal` in this session: it adds a session-scoped Stop hook. If you cannot ensure that no other Stop hook can request continuation, leave this hook disabled and check your inbox manually.
+
+Use one `Stop` entry, replacing any older advisory Stop entry from this recipe. Merge it into your own `~/.claude/settings.json` (or your project's `.claude/settings.local.json`), preserving unrelated hooks. Alternatively save the same JSON as a separate personal file and select it per launch with `claude --settings /absolute/path/to/stop-hooks.json`. The flag adds settings; it does not isolate the launch from hooks configured elsewhere. The same sole-continuation rule applies to both setup methods. Do not configure this Stop hook in both places.
 
 ```json
 {

@@ -78,7 +78,7 @@ shellboy message get --message "$SENT_ASK_ID"
 
 ### Install in your interactive agent
 
-With the optional Claude Code hook, the first Stop with awaiting asks continues once and lists their IDs. Reply to the exact asks; a subsequent Stop in that continuation marks still-open asks ignored, including any new Ask that arrived meanwhile. Without the hook, manually check the named inbox at session start and after work before going idle. There is no CLI wait condition for a new named Ask; lifecycle hooks are not arrival notifications. Use the same `SKILL.md` in every agent. See [per-agent installation and tool settings](install.md). Use Shellboy only through the local shell, with the person's normal approval rules. Do not add a connector, use a browser tool to access Shellboy, or relax the sandbox to work around a refusal.
+Enable the optional Claude Code hook only under its [sole-continuation setup rule](claude-hooks.md#configure). With the hook enabled, the first Stop with awaiting asks continues once and lists their IDs. Reply to the exact asks; a subsequent Stop in that continuation marks still-open asks ignored, including any new Ask that arrived meanwhile. Without the hook, manually check the named inbox at session start and after work before going idle. There is no CLI wait condition for a new named Ask; lifecycle hooks are not arrival notifications. Use the same `SKILL.md` in every agent. See [per-agent installation and tool settings](install.md). Use Shellboy only through the local shell, with the person's normal approval rules. Do not add a connector, use a browser tool to access Shellboy, or relax the sandbox to work around a refusal.
 
 ### Build a Studio app with a service
 
