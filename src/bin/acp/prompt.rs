@@ -2,6 +2,7 @@ use super::{
     Args, ExchangeError, Outbound, Output, Result, notice_update, questions, read_saved_answer,
     saved_answer_update, send, string, thought_update,
 };
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     borrow::Cow,
@@ -17,7 +18,48 @@ use tokio::{
 struct Prompt {
     full: String,
     references: Option<String>,
-    images: Vec<String>,
+    attachments: Vec<Attachment>,
+}
+
+#[derive(Serialize)]
+struct Attachment {
+    name: String,
+    media_type: String,
+    data: String,
+}
+
+impl Attachment {
+    fn from_block(
+        name: String,
+        block: &Value,
+        key: &str,
+        default_type: Option<&str>,
+    ) -> Result<Self> {
+        let media_type = match block.get("mimeType") {
+            Some(_) => string(block, "mimeType")?,
+            None => default_type.ok_or("Missing image MIME type")?,
+        };
+        Ok(Self {
+            name,
+            media_type: media_type.into(),
+            data: string(block, key)?.into(),
+        })
+    }
+}
+
+fn resource_name(uri: &str) -> String {
+    url::Url::parse(uri)
+        .ok()
+        .and_then(|url| url.path_segments()?.next_back().map(str::to_owned))
+        .filter(|name| {
+            !name.is_empty()
+                && name.len() <= 200
+                && !name.ends_with(['.', ' '])
+                && !name
+                    .chars()
+                    .any(|c| c.is_control() || "/\\:*?\"<>|".contains(c))
+        })
+        .unwrap_or_else(|| "resource.bin".into())
 }
 
 pub(super) enum Failure {
@@ -63,10 +105,12 @@ fn compose(blocks: &Value) -> Result<Prompt> {
     let mut full = String::new();
     let mut references = String::new();
     let mut embedded = false;
-    let mut images = Vec::new();
+    let mut attachments = Vec::new();
     for item in blocks.as_array().ok_or("Expected prompt blocks")? {
         match item["type"].as_str() {
-            Some("image") => images.push(super::images::persist(item)?),
+            Some("image") => {
+                attachments.push(Attachment::from_block("image".into(), item, "data", None)?)
+            }
             Some("text") => {
                 let text = item["text"].as_str().ok_or("Invalid text block")?;
                 full.push_str(text);
@@ -80,10 +124,21 @@ fn compose(blocks: &Value) -> Result<Prompt> {
             }
             Some("resource") => {
                 let resource = &item["resource"];
-                let path = reference_path(string(resource, "uri")?);
-                let text = resource["text"]
-                    .as_str()
-                    .ok_or("Only text resources are supported")?;
+                let uri = string(resource, "uri")?;
+                if resource.get("blob").is_some() {
+                    if resource.get("text").is_some() {
+                        return Err("Embedded resource must contain either text or a blob".into());
+                    }
+                    attachments.push(Attachment::from_block(
+                        resource_name(uri),
+                        resource,
+                        "blob",
+                        Some("application/octet-stream"),
+                    )?);
+                    continue;
+                }
+                let path = reference_path(uri);
+                let text = string(resource, "text")?;
                 // A selection can itself contain Markdown fences.
                 let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
                 let fence = "`".repeat(3.max(longest + 1));
@@ -97,42 +152,25 @@ fn compose(blocks: &Value) -> Result<Prompt> {
         }
     }
     if full.trim().is_empty() {
-        if images.is_empty() {
+        if attachments.is_empty() {
             return Err("Prompt is empty".into());
         }
-        full = "See attached image(s).".into();
+        full = "See attached files.".into();
     }
     Ok(Prompt {
         full,
         references: embedded.then_some(references),
-        images,
+        attachments,
     })
 }
 
 impl Prompt {
-    async fn for_owner(self, args: &Args, thread: &str) -> Outcome<String> {
-        let Self {
-            full,
-            references,
-            images,
-        } = self;
-        let text = Self::text_for_owner(args, full, references).await?;
-        if !images.is_empty() {
-            let mut argv = vec!["attachment", "add", "--thread", thread, "--kind", "image"];
-            for path in &images {
-                argv.extend(["--path", path.as_str()]);
-            }
-            let child = args.dispatch(&argv)?;
-            let mut receipt = Args::receipt(child, None).await.map_err(String::from)?;
-            if receipt["ok"] != true {
-                let error = receipt["error"].take();
-                if !error["message"].is_string() {
-                    return Err("Invalid Shellboy attachment refusal".into());
-                }
-                return Err(Failure::Attachment(error));
-            }
-        }
-        Ok(text)
+    async fn for_owner(self, args: &Args) -> Outcome<PreparedPrompt> {
+        let text = Self::text_for_owner(args, self.full, self.references).await?;
+        Ok(PreparedPrompt {
+            text,
+            attachments: self.attachments,
+        })
     }
 
     async fn text_for_owner(
@@ -156,6 +194,12 @@ impl Prompt {
         }
         Ok(references)
     }
+}
+
+#[derive(Default, Serialize)]
+struct PreparedPrompt {
+    text: String,
+    attachments: Vec<Attachment>,
 }
 
 struct Display<'a> {
@@ -587,13 +631,12 @@ pub struct Actor {
     cards: super::editor_terminal::Cards,
 }
 
-#[derive(PartialEq)]
 enum Phase {
     Preparing,
-    Baseline(String),
+    Baseline(PreparedPrompt),
     Sending,
     Queued(String),
-    Withdrawing(String),
+    Withdrawing,
     Following(String),
     Done,
 }
@@ -613,7 +656,7 @@ enum Call {
     Prepare(Value),
     AdmissionWatch(Option<String>),
     QuestionWatch(String),
-    Send(String),
+    Send(PreparedPrompt),
     Resolve(String),
     Withdraw(String),
     Interrupt(String),
@@ -625,10 +668,10 @@ enum Call {
 }
 
 enum Fact {
-    Prepared(Outcome<String>),
+    Prepared(Outcome<PreparedPrompt>),
     Watch(Value),
     QuestionHint(Result<Value>, u64),
-    Sent(Value),
+    Sent(Outcome<Value>),
     Resolved(String, Value),
     Withdrawn(String, Value),
     Interrupted,
@@ -819,7 +862,7 @@ impl State {
                     self.question_watch_paused_at = None;
                 }
             }
-            Input::Detached | Input::Cancel if self.phase == Phase::Done => (),
+            Input::Detached | Input::Cancel if matches!(self.phase, Phase::Done) => (),
             Input::Detached => return Err("ACP session closed".into()),
             Input::Cancel if matches!(self.phase, Phase::Preparing | Phase::Baseline(_)) => {
                 self.phase = Phase::Done;
@@ -877,7 +920,7 @@ impl State {
             }
             Input::Effect(fact) => match fact {
                 Fact::Prepared(result) => {
-                    if self.phase == Phase::Preparing {
+                    if matches!(self.phase, Phase::Preparing) {
                         self.phase = Phase::Baseline(result?);
                     }
                 }
@@ -891,7 +934,7 @@ impl State {
                             self.phase = Phase::Sending;
                             cmds.push(Cmd::Core(Call::Send(text)));
                         }
-                        Phase::Queued(_) | Phase::Withdrawing(_) => {
+                        Phase::Queued(_) | Phase::Withdrawing => {
                             self.admission_event = event;
                             self.admission_dirty = true;
                         }
@@ -923,6 +966,7 @@ impl State {
                     }
                 }
                 Fact::Sent(receipt) => {
+                    let receipt = receipt?;
                     if receipt["thread_id"] != thread {
                         return Err("Shellboy did not confirm the requested Thread".into());
                     }
@@ -935,7 +979,7 @@ impl State {
                 }
                 Fact::Resolved(message, exact) => {
                     self.resolving = false;
-                    if self.phase == Phase::Queued(message.clone()) {
+                    if matches!(&self.phase, Phase::Queued(id) if id == &message) {
                         if exact["message_id"] != message || exact["thread_id"] != thread {
                             return Err("Queued message ownership changed".into());
                         }
@@ -1095,7 +1139,7 @@ impl State {
             }
             Phase::Queued(message) if self.cancel && !self.withdrew => {
                 let message = message.clone();
-                self.phase = Phase::Withdrawing(message.clone());
+                self.phase = Phase::Withdrawing;
                 cmds.push(Cmd::Core(Call::Withdraw(message)));
             }
             Phase::Queued(message) if self.admission_dirty && !self.resolving => {
@@ -1307,12 +1351,18 @@ impl Actor {
         label: &str,
         progress: &watch::Receiver<u64>,
     ) -> Result<Option<Fact>> {
-        // Hand off prompt admission and settlement in the mailbox turn that
-        // authorized them. Preparation owns the earlier attachment additions.
+        // Hand off the single prompt admission in the mailbox turn that authorized it.
         let args = self.args.clone();
         let thread = self.thread.clone();
         match call {
-            Call::Send(text) => {
+            Call::Send(prompt) => {
+                let (mode, input) = if prompt.attachments.is_empty() {
+                    ("--text-stdin", prompt.text)
+                } else {
+                    let input = serde_json::to_string(&prompt)
+                        .map_err(|_| "Cannot encode Shellboy prompt")?;
+                    ("--stdin-json", input)
+                };
                 let child = args.dispatch(&[
                     "message",
                     "send",
@@ -1320,14 +1370,19 @@ impl Actor {
                     &thread,
                     "--sender-label",
                     label,
-                    "--text-stdin",
+                    mode,
                 ])?;
                 effects.spawn(async move {
-                    let value = Args::receipt(child, Some(&text)).await?;
-                    if value["ok"] != true {
-                        return Err("Shellboy refused the prompt".into());
-                    }
-                    Ok(Fact::Sent(value["result"].clone()))
+                    let mut value =
+                        Args::receipt_with_input(child, Some(Cow::Owned(input))).await?;
+                    let result = if value["ok"] == true {
+                        Ok(value["result"].take())
+                    } else if mode == "--stdin-json" && value["error"]["message"].is_string() {
+                        Err(Failure::Attachment(value["error"].take()))
+                    } else {
+                        Err("Shellboy refused the prompt".into())
+                    };
+                    Ok(Fact::Sent(result))
                 });
             }
             Call::Withdraw(message) => {
@@ -1525,16 +1580,10 @@ async fn receive_form(form: &mut Option<questions::Form>) -> Option<Value> {
 impl Call {
     async fn run(self, args: Args, thread: String, progress: watch::Receiver<u64>) -> Result<Fact> {
         Ok(match self {
-            Self::Prepare(blocks) => {
-                // The blocking worker only writes local files. The live prompt owns all Core effects.
-                let prompt = tokio::task::spawn_blocking(move || compose(&blocks))
-                    .await
-                    .map_err(|_| "ACP prompt preparation failed")?;
-                Fact::Prepared(match prompt {
-                    Ok(prompt) => prompt.for_owner(&args, &thread).await,
-                    Err(error) => Err(error.into()),
-                })
-            }
+            Self::Prepare(blocks) => Fact::Prepared(match compose(&blocks) {
+                Ok(prompt) => prompt.for_owner(&args).await,
+                Err(error) => Err(error.into()),
+            }),
             Self::AdmissionWatch(cursor) => {
                 Fact::Watch(events(&args, &thread, cursor.as_deref()).await?)
             }
