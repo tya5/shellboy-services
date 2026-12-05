@@ -1239,11 +1239,11 @@ fn reply_notice(outcome: std::result::Result<Value, ExchangeError>) -> Cow<'stat
 #[cfg(test)]
 #[test]
 fn reply_notice_preserves_uncertainty_unless_non_application_is_confirmed() {
-    use super::ProtocolMismatch;
+    use super::VersionMismatch;
 
     let guidance = "CLI protocol 91, owner protocol 92; use matching builds.";
     let outcome = |not_applied| {
-        Err(ExchangeError::Mismatch(ProtocolMismatch {
+        Err(ExchangeError::Mismatch(VersionMismatch {
             guidance: guidance.into(),
             not_applied,
         }))

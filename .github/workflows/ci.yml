@@ -75,6 +75,7 @@ jobs:
           esac
           test -f "$binary"
           if [ "$RUNNER_OS" = Windows ]; then binary=$(cygpath -am "$binary"); fi
+          python -B scripts/verify-release-core.py --binary "$binary"
           echo "path=$binary" >> "$GITHUB_OUTPUT"
       - name: Run scripted ACP suite against exact Core
         if: runner.os == 'Linux'
