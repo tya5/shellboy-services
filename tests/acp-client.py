@@ -1611,8 +1611,8 @@ for line in sys.stdin:
         refused = rx('oversized-image', allow_error=True)
         refusal = refused['error']['data']
         assert refusal['code'] == 'input_limit', refusal
-        assert refusal['details']['actual_bytes'] == limit + 1, refusal
-        assert refusal['details']['limit_bytes'] == limit, refusal
+        # Native draft upload rejects this at Begin; it exposes the typed code,
+        # not the size details from the direct-file attachment path.
         assert {ref['attachment_id'] for ref in cli('attachment', 'list', '--thread', image_thread)['items']} == attachment_ids
         history = cli('history', 'window', '--thread', image_thread, '--before', '16', '--after', '0')
         assert all('Must not send oversized image' not in (row['excerpt'] or '') for row in history['items'])
