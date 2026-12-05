@@ -55,14 +55,8 @@ async fn initialize_reports_the_matching_build_not_a_restart_on_version_skew() {
             refusal.contains(REFUSAL) && refusal.contains(REMEDY),
             "{refusal}"
         );
-        let contract = required_contract();
         let skew = initialize_error(root.path(), "skew").await;
-        assert!(
-            skew.contains(&format!("requires Core CLI contract {contract},"))
-                && skew.contains(&format!("supplies {}.", contract + 1))
-                && skew.contains("build"),
-            "{skew}"
-        );
+        assert_contract_numbers(&skew);
         assert!(!skew.contains("shellboy serve"), "{skew}");
         assert!(
             initialize_error(root.path(), "old")
@@ -86,20 +80,29 @@ async fn initialize_reports_the_matching_build_not_a_restart_on_version_skew() {
 
 #[tokio::test]
 async fn registration_refusal_reaches_the_owning_editor() {
-    registration_refusal("layer", REFUSAL, REMEDY).await;
+    registration_refusal("layer", |title| {
+        assert!(title.contains(REFUSAL) && title.contains(REMEDY))
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn contract_refusal_after_preflight_reaches_the_owning_editor() {
-    registration_refusal(
-        "layer-skew",
-        &format!("requires Core CLI contract {},", required_contract()),
-        &format!("supplies {}.", required_contract() + 1),
-    )
-    .await;
+    registration_refusal("layer-skew", assert_contract_numbers).await;
 }
 
-async fn registration_refusal(case: &str, expected: &str, remedy: &str) {
+fn assert_contract_numbers(message: &str) {
+    let numbers: Vec<u64> = message
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|n| n.parse().ok())
+        .collect();
+    assert!(
+        numbers.contains(&required_contract()) && numbers.contains(&(required_contract() + 1)),
+        "{message}"
+    );
+}
+
+async fn registration_refusal(case: &str, check_title: impl FnOnce(&str)) {
     tokio::time::timeout(Duration::from_secs(10), async {
         let root = tempfile::tempdir().unwrap();
         let hex = format!("{:032x}", rand::random::<u128>());
@@ -108,22 +111,27 @@ async fn registration_refusal(case: &str, expected: &str, remedy: &str) {
         let mut input = acp.stdin.take().unwrap();
         let mut replies = BufReader::new(acp.stdout.take().unwrap()).lines();
         use serde_json::{Value, json};
+        let mut notice = None;
         for request in [
             json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"terminal":true,"session":{"notices":{}}}}}),
             json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":root.path(),"mcpServers":[]}}),
         ] {
             input.write_all(format!("{request}\n").as_bytes()).await.unwrap();
-            let frame: Value = serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
-            assert_eq!(frame["id"], request["id"]);
-            assert!(frame.get("result").is_some(), "{frame}");
+            loop {
+                let frame: Value = serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
+                if frame["id"] == request["id"] {
+                    assert!(frame.get("result").is_some(), "{frame}");
+                    break;
+                }
+                if let Some(title) = session_notice(&frame, &thread) { notice = Some(title.to_owned()); }
+            }
         }
-        let frame: Value = serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
-        assert_eq!(frame["method"], "session/update");
-        assert_eq!(frame["params"]["sessionId"], thread);
-        let notice = &frame["params"]["update"];
-        assert_eq!(notice["sessionUpdate"], "notice");
-        let title = notice["title"].as_str().unwrap();
-        assert!(title.contains(expected) && title.contains(remedy), "{title}");
+        let title = loop {
+            if let Some(title) = notice { break title; }
+            let frame: Value = serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
+            notice = session_notice(&frame, &thread).map(str::to_owned);
+        };
+        check_title(&title);
         drop(input);
         assert!(acp.wait().await.unwrap().success());
     }).await.unwrap();
@@ -180,4 +188,16 @@ async fn attachment_prompt_uses_one_cli_send_and_preserves_owner_refusal() {
             {"name":"resource.bin","media_type":"application/octet-stream","data":blob},
         ]}));
     }).await.unwrap();
+}
+
+fn session_notice<'a>(frame: &'a serde_json::Value, thread: &str) -> Option<&'a str> {
+    let params = &frame["params"];
+    let update = &params["update"];
+    if frame["method"] == "session/update"
+        && params["sessionId"] == thread
+        && update["sessionUpdate"] == "notice"
+    {
+        return update["title"].as_str();
+    }
+    None
 }

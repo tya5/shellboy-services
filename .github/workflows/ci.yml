@@ -61,15 +61,7 @@ jobs:
               binary="$RUNNER_TEMP/exact-owner-build/$target/release/$name"
               ;;
             tag)
-              core_dir=$(mktemp -d)
-              archive=shellboy-${CORE_PIN}-${target}.${ext}
-              gh release download "$CORE_PIN" -R tya5/shellboy -p "$archive" -p SHA256SUMS -D "$core_dir"
-              (
-                cd "$core_dir"
-                awk -v name="$archive" '$2 == name {print; n++} END {if (n != 1) exit 1}' SHA256SUMS | sha256sum --strict -c -
-                if [ "$ext" = zip ]; then unzip -q "$archive"; else tar -xzf "$archive"; fi
-              )
-              binary="$core_dir/${archive%.$ext}/$name"
+              binary=$(sh scripts/obtain-published-core.sh "$CORE_PIN" "$target" "$ext")
               ;;
             *) exit 1 ;;
           esac

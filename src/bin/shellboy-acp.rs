@@ -136,29 +136,36 @@ impl Args {
             .ok_or("Missing CLI stdout")?
             .take(FRAME as u64 + 1);
         let mut bytes = Vec::new();
-        let (status, write) = timeout(Duration::from_secs(40), async {
-            let write = async move {
-                if let Some(text) = text {
-                    input.write_all(text.as_bytes()).await?;
-                }
-                Ok::<_, std::io::Error>(())
+        let (status, write_result) = timeout(Duration::from_secs(40), async {
+            let write = async {
+                let result = match text {
+                    Some(text) => input.write_all(text.as_bytes()).await,
+                    None => Ok(()),
+                };
+                drop(input);
+                Ok(result)
             };
-            let (write, read) = tokio::join!(write, stdout.read_to_end(&mut bytes));
-            read?;
-            if bytes.len() > FRAME {
-                return Err(std::io::Error::other("CLI output too large"));
-            }
-            Ok((child.wait().await?, write))
+            let read = async {
+                stdout.read_to_end(&mut bytes).await?;
+                if bytes.len() > FRAME {
+                    return Err(std::io::Error::other("CLI output too large"));
+                }
+                child.wait().await
+            };
+            let (write_result, status) = tokio::try_join!(write, read)?;
+            Ok::<_, std::io::Error>((status, write_result))
         })
         .await
         .map_err(|_| "Shellboy CLI timed out")?
         .map_err(|_| "Shellboy CLI exchange failed")?;
         let value: Value =
             serde_json::from_slice(&bytes).map_err(|_| "Invalid Shellboy CLI response")?;
-        if let Some(refusal) = core_version_refusal(&value) {
+        if let Some(refusal) = core_version_refusal(&value)
+            && (write_result.is_ok() || refusal.not_applied)
+        {
             return Err(ExchangeError::Mismatch(refusal));
         }
-        if let Err(error) = write
+        if let Err(error) = write_result
             && (error.kind() != std::io::ErrorKind::BrokenPipe || value["ok"] != false)
         {
             return Err("Shellboy CLI exchange failed".into());
@@ -1469,5 +1476,32 @@ mod tests {
         reader.read_to_end(&mut bytes).await.unwrap();
         assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), update);
         drop(generation);
+    }
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn interrupted_cli_input_preserves_only_definite_version_refusal() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/acp/version-check-core");
+    let body = "x".repeat(FRAME);
+    for (case, refused) in [("pipe-skew", true), ("pipe-success", false)] {
+        let args = Args {
+            data_dir: case.into(),
+            shellboy: fixture.clone(),
+        };
+        let child = args.dispatch(&["message", "send"]).unwrap();
+        let result = Args::receipt(child, Some(&body)).await;
+        if refused {
+            assert!(matches!(
+                result,
+                Err(ExchangeError::Mismatch(VersionMismatch {
+                    not_applied: true,
+                    ..
+                }))
+            ));
+        } else {
+            assert!(matches!(result, Err(ExchangeError::Other(_))));
+        }
     }
 }
