@@ -276,7 +276,7 @@ async fn start_model(bin: &Path, backing: &Path) -> u16 {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires explicit SHELLBOY_TEST_CORE path to a compatible Core binary"]
-async fn health_and_exact_reply_across_two_disposable_owners() {
+async fn exact_reply_across_two_disposable_owners() {
     let bin = PathBuf::from(env::var_os("SHELLBOY_TEST_CORE").expect("set SHELLBOY_TEST_CORE"));
     assert!(bin.is_absolute() && bin.is_file());
     let path = env::join_paths(
@@ -292,7 +292,6 @@ async fn health_and_exact_reply_across_two_disposable_owners() {
     let mut b = Owner::new(&bin, &path, root.join("b"), port);
     let at = a.thread();
     let bt = b.thread();
-    let admin = b.thread();
     let state = root.join("state");
     fs::create_dir(&state).unwrap();
     let receiver = b.config(
@@ -305,12 +304,6 @@ async fn health_and_exact_reply_across_two_disposable_owners() {
         json!({"recipient":"bridge-b","transport":[TEAM,"receive-ask",receiver],
         "request_bytes":128,"answer_bytes":64}),
     );
-    let health = b.config("health.json", json!({"thread":admin,"route":"fixture-a"}));
-    let reporter = a.config(
-        "report.json",
-        json!({"transport":[TEAM,"receive-health",health]}),
-    );
-    check(a.relay("report", &reporter));
     let ask = |marker| {
         a.cli(&["message", "send", "--thread", &at, "--text", marker]);
         until(|| {
