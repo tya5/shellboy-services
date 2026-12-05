@@ -207,8 +207,33 @@ async fn remote(c: &Config, request: Value) -> Result<Value> {
     }
 }
 
+fn valid_health_version(version: &str) -> bool {
+    version.len() <= 64
+        && version.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".+-".contains(&b))
+}
+
+fn parse_core_version(line: &[u8]) -> Option<(&str, u32)> {
+    let line = std::str::from_utf8(line)
+        .ok()?
+        .trim_end_matches(['\r', '\n']);
+    let (version, protocol) = line
+        .strip_prefix("shellboy ")?
+        .strip_suffix(')')?
+        .split_once(" (protocol ")?;
+    if !valid_health_version(version)
+        || protocol.is_empty()
+        || !protocol.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((version, protocol.parse().ok()?))
+}
+
 async fn collect(c: &Config) -> Result<Value> {
-    let status = cli(c, &["status", "--limit", "1"], "", None).await?;
+    cli(c, &["status", "--limit", "1"], "", None).await?;
     let storage = cli(c, &["storage", "status"], "", None).await?;
     let mut facts = serde_json::Map::new();
     for key in STORAGE {
@@ -233,11 +258,9 @@ async fn collect(c: &Config) -> Result<Value> {
     let mut cmd = Command::new(&c.shellboy);
     cmd.arg("--version");
     let version = exchange(cmd, b"", 128).await?;
-    let version = std::str::from_utf8(&version)
-        .map_err(|_| "invalid local version")?
-        .trim();
+    let (version, protocol) = parse_core_version(&version).ok_or("invalid local version")?;
     Ok(
-        json!({"kind":"health", "version":version, "protocol":status["protocol_version"],
+        json!({"kind":"health", "version":version, "protocol":protocol,
              "storage":facts, "service_failures":failures}),
     )
 }
@@ -249,20 +272,11 @@ fn fields(value: &Value, keys: &[&str]) -> bool {
 }
 
 async fn receive_health(c: &Config, m: Value) -> Result<Value> {
-    let valid_version = m["version"]
-        .as_str()
-        .and_then(|s| s.strip_prefix("shellboy "))
-        .is_some_and(|s| {
-            s.len() <= 64
-                && s.as_bytes().first().is_some_and(u8::is_ascii_digit)
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b".+-".contains(&b))
-        });
     if !fields(
         &m,
         &["kind", "version", "protocol", "storage", "service_failures"],
     ) || m["kind"] != "health"
-        || !valid_version
+        || !m["version"].as_str().is_some_and(valid_health_version)
         || m["protocol"].as_u64().is_none()
         || !m["storage"].as_object().is_some_and(|s| {
             s.iter()
@@ -859,5 +873,37 @@ async fn main() {
     if let Err(e) = run().await {
         eprintln!("{e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn core_version_line_yields_separate_health_facts() {
+        assert_eq!(
+            parse_core_version(b"shellboy 0.24.0 (protocol 95)\n"),
+            Some(("0.24.0", 95))
+        );
+        assert_eq!(
+            parse_core_version(b"shellboy 1.2.3-rc.1+build (protocol 101)\r\n"),
+            Some(("1.2.3-rc.1+build", 101))
+        );
+        assert!(!valid_health_version("shellboy 0.24.0 (protocol 95)"));
+    }
+
+    #[test]
+    fn rejects_malformed_core_version_lines() {
+        for line in [
+            "shellboy 0.24.0",
+            "shellboy 0.24.0 (protocol +95)",
+            "shellboy 0.24.0 (protocol 4294967296)",
+            "shellboy 0.24.0 (protocol 95) extra",
+            "shellboy 0.24.0 (protocol 95)\nextra",
+            "shellboy 0.24.0 bad (protocol 95)",
+        ] {
+            assert_eq!(parse_core_version(line.as_bytes()), None, "{line}");
+        }
     }
 }
