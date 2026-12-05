@@ -66,7 +66,11 @@ class CorePairingTests(unittest.TestCase):
         require = GUARD['require_binary_contract']
         for output in ('1\n', '2\n', '1.0\n', '1\nignored\n'):
             def run(argv, *, text):
-                self.assertEqual(argv, ['exact-core', '--require-cli-contract', '1', 'protocol', 'cli-contract'])
+                self.assertEqual(argv[0], 'exact-core')
+                args = argv[1:]
+                index = args.index('--require-cli-contract')
+                self.assertEqual(args[index + 1], '1')
+                self.assertEqual(args[:index] + args[index + 2:], ['protocol', 'cli-contract'])
                 self.assertTrue(text)
                 return output
             if output == '1\n':

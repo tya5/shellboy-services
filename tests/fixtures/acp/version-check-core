@@ -1,10 +1,28 @@
 #!/bin/sh
 set -eu
-[ "$1" = --data-dir ] || exit 2
 IFS= read -r contract < "$(dirname "$0")/../../../.github/acp-core-cli-contract.txt"
-[ "$3" = --require-cli-contract ] && [ "$4" = "$contract" ] || exit 2
-data=$2
-shift 4
+data= required= pending=
+for arg do
+  shift
+  case "$pending" in
+    data) data=$arg; pending=; continue ;;
+    contract) required=$arg; pending=; continue ;;
+  esac
+  case "$arg" in
+    --data-dir) pending=data ;;
+    --data-dir=*) data=${arg#*=} ;;
+    --require-cli-contract) pending=contract ;;
+    --require-cli-contract=*) required=${arg#*=} ;;
+    *) set -- "$@" "$arg" ;;
+  esac
+done
+[ -z "$pending" ] && [ -n "$data" ] && [ "$required" = "$contract" ] || exit 2
+case "${data##*/}" in
+  pipe-skew)
+    printf '{"ok":false,"error":{"code":"invalid_argument","details":{"required_cli_contract":%s,"current_cli_contract":%s,"request_may_have_been_applied":false}}}\n' "$contract" "$((contract + 1))"
+    exit 1 ;;
+  pipe-success) printf '{"ok":true,"result":{}}\n'; exit 0 ;;
+esac
 protocol=123
 if [ "${data##*/}" = attachments ]; then
   emit() { printf '{"protocol_version":%s,%s}\n' "$protocol" "$1"; }

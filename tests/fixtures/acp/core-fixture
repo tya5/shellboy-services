@@ -3,9 +3,20 @@ import json, os, pathlib, subprocess, sys
 root = pathlib.Path(os.environ['ACP_FIXTURE_ROOT'])
 core = os.environ['ACP_FIXTURE_CORE']
 contract = (pathlib.Path(__file__).resolve().parents[3] / '.github/acp-core-cli-contract.txt').read_text().strip()
-prefix = sys.argv[1:5]
-assert prefix[0] == '--data-dir' and prefix[2:] == ['--require-cli-contract', contract]
-argv = [*prefix[:2], *sys.argv[5:]]
+original = sys.argv[1:]
+remaining = iter(original)
+globals = {}
+command = []
+for arg in remaining:
+    name, sep, value = arg.partition('=')
+    if name in ('--data-dir', '--require-cli-contract'):
+        assert name not in globals
+        globals[name] = value if sep else next(remaining)
+    else:
+        command.append(arg)
+assert globals['--require-cli-contract'] == contract
+prefix = ['--data-dir', globals['--data-dir'], '--require-cli-contract', globals['--require-cli-contract']]
+argv = [*prefix[:2], *command]
 gates = pathlib.Path(str(root / 'cli-gates'))
 if argv[2:4] == ['layer', 'add'] and (gates / 'fail-layer-add').exists():
     (gates / 'fail-layer-add').unlink()
