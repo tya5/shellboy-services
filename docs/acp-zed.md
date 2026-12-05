@@ -48,7 +48,7 @@ which it reports with `shellboy protocol cli-contract`. ACP checks it during
 initialization and on every command. Core still requires the executable and the
 owner for the selected data directory to match on native IPC. The
 [Core pin](../.github/acp-core-pin.txt) identifies the exact test build, not a
-runtime version requirement. For a release, see its minimum Core release.
+runtime version requirement. For released builds, see the [release notes](https://github.com/tya5/shellboy-services/releases) for the minimum Core release.
 If the matching owner is not running, start it explicitly:
 
 ```sh
@@ -70,7 +70,7 @@ it to `"disable_ai": false`.
 ACP は初期化時とコマンド実行ごとに契約を確認します。Core 実行ファイルと指定した
 データディレクトリのオーナーのネイティブ IPC は、引き続き一致が必要です。
 [Core のピン](../.github/acp-core-pin.txt) はテスト対象を示し、実行時のバージョンを
-固定するものではありません。リリースを使う場合は、必要な最小 Core リリースを確認してください。
+固定するものではありません。リリースを使う場合は、[リリースノート](https://github.com/tya5/shellboy-services/releases)で必要な最小 Core リリースを確認してください。
 対応するオーナーが起動していない場合は、次のコマンドで起動します。
 
 ```sh
