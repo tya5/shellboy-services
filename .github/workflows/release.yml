@@ -19,7 +19,17 @@ jobs:
       - name: Verify the published Core pairing and its release note
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 -B scripts/verify-release-core.py
+        run: |
+          pin=$(python3 -B scripts/verify-release-core.py)
+          archive="shellboy-${pin}-x86_64-unknown-linux-gnu.tar.gz"
+          core_dir=$(mktemp -d)
+          gh release download "$pin" -R tya5/shellboy -p "$archive" -p SHA256SUMS -D "$core_dir"
+          (
+            cd "$core_dir"
+            awk -v name="$archive" '$2 == name {print; n++} END {if (n != 1) exit 1}' SHA256SUMS | sha256sum --strict -c -
+            tar -xzf "$archive"
+          )
+          python3 -B scripts/verify-release-core.py --binary "$core_dir/${archive%.tar.gz}/shellboy"
       - name: Read the release target inventory
         id: targets
         run: echo "matrix=$(jq -ce . .github/services-release-targets.json)" >> "$GITHUB_OUTPUT"

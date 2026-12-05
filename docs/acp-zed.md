@@ -16,12 +16,25 @@ ACP ブリッジはプロジェクトのディレクトリに Thread を作成�
 キャンセルは対象の Turn を中断しますが Run は停止しません。終了後も Thread と
 履歴は残ります。Zed での表示と停止ボタンの動作は未確認です。
 
+## Core CLI dependency
+
+ACP uses `status --limit 1` for owner readiness. It depends on the documented
+flags, stdin, and JSON receipts for Thread and session selection, model and
+config reads, editor-layer registration, image attachments, prompt and Ask
+writes, Turn interruption, and event and History reads. In particular, it
+uses registration and operation IDs, explicit refusal versus uncertain outcome,
+and event and History cursors. The CLI contract covers these behaviors; the
+native IPC number in a receipt does not qualify it for use by ACP.
+
 ## Configure / 設定
 
-Build this revision with `cargo build --locked --bin shellboy-acp` and use a Core
-owner matching [the Core pin](../.github/acp-core-pin.txt) and
-[the expected IPC version](../.github/acp-core-protocol.txt) for your chosen data directory.
-For a Services release archive, follow that release's Core pairing instead.
+Build this revision with `cargo build --locked --bin shellboy-acp`. The configured
+Core executable must support [the required CLI contract](../.github/acp-core-cli-contract.txt),
+which it reports with `shellboy protocol cli-contract`. ACP checks it during
+initialization and on every command. Core still requires the executable and the
+owner for the selected data directory to match on native IPC. The
+[Core pin](../.github/acp-core-pin.txt) identifies the exact test build, not a
+runtime version requirement. For a release, see its minimum Core release.
 If the matching owner is not running, start it explicitly:
 
 ```sh
@@ -37,10 +50,13 @@ Set `command` to `shellboy-acp`, not `shellboy`; the Core binary goes after
 `--shellboy` in `args`. If `"disable_ai": true` hides the Agent Panel, change
 it to `"disable_ai": false`.
 
-このリビジョンでは `cargo build --locked --bin shellboy-acp` でビルドし、指定した
-データディレクトリで [Core のピン](../.github/acp-core-pin.txt) と
-[必要な IPC バージョン](../.github/acp-core-protocol.txt) の両方に一致する Core オーナーを使います。
-Services のリリースアーカイブを使う場合は、そのリリースが指定する Core を使ってください。
+このリビジョンは `cargo build --locked --bin shellboy-acp` でビルドします。
+指定する Core 実行ファイルは [必要な CLI 契約](../.github/acp-core-cli-contract.txt)
+に対応している必要があります。番号は `shellboy protocol cli-contract` で確認できます。
+ACP は初期化時とコマンド実行ごとに契約を確認します。Core 実行ファイルと指定した
+データディレクトリのオーナーのネイティブ IPC は、引き続き一致が必要です。
+[Core のピン](../.github/acp-core-pin.txt) はテスト対象を示し、実行時のバージョンを
+固定するものではありません。リリースを使う場合は、必要な最小 Core リリースを確認してください。
 対応するオーナーが起動していない場合は、次のコマンドで起動します。
 
 ```sh

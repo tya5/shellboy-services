@@ -3,7 +3,7 @@ import json
 import sys
 from pathlib import Path
 
-protocol = int((Path(__file__).resolve().parents[3] / '.github/acp-core-protocol.txt').read_text())
+protocol = 94
 
 ask = '00000000-0000-0000-0000-000000000003'
 other = '00000000-0000-0000-0000-000000000007'

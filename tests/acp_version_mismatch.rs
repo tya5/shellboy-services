@@ -39,8 +39,8 @@ async fn initialize_error(root: &Path, case: &str) -> String {
     reply["error"]["message"].as_str().unwrap().into()
 }
 
-fn pairing_protocol() -> u64 {
-    include_str!("../.github/acp-core-protocol.txt")
+fn required_contract() -> u64 {
+    include_str!("../.github/acp-core-cli-contract.txt")
         .trim()
         .parse()
         .unwrap()
@@ -55,15 +55,20 @@ async fn initialize_reports_the_matching_build_not_a_restart_on_version_skew() {
             refusal.contains(REFUSAL) && refusal.contains(REMEDY),
             "{refusal}"
         );
-        let protocol = pairing_protocol();
+        let contract = required_contract();
         let skew = initialize_error(root.path(), "skew").await;
         assert!(
-            skew.contains(&protocol.to_string())
-                && skew.contains(&(protocol + 1).to_string())
+            skew.contains(&format!("requires Core CLI contract {contract},"))
+                && skew.contains(&format!("supplies {}.", contract + 1))
                 && skew.contains("build"),
             "{skew}"
         );
         assert!(!skew.contains("shellboy serve"), "{skew}");
+        assert!(
+            initialize_error(root.path(), "old")
+                .await
+                .contains("invalid_argument")
+        );
         assert!(
             initialize_error(root.path(), "absent")
                 .await
@@ -81,11 +86,25 @@ async fn initialize_reports_the_matching_build_not_a_restart_on_version_skew() {
 
 #[tokio::test]
 async fn registration_refusal_reaches_the_owning_editor() {
+    registration_refusal("layer", REFUSAL, REMEDY).await;
+}
+
+#[tokio::test]
+async fn contract_refusal_after_preflight_reaches_the_owning_editor() {
+    registration_refusal(
+        "layer-skew",
+        &format!("requires Core CLI contract {},", required_contract()),
+        &format!("supplies {}.", required_contract() + 1),
+    )
+    .await;
+}
+
+async fn registration_refusal(case: &str, expected: &str, remedy: &str) {
     tokio::time::timeout(Duration::from_secs(10), async {
         let root = tempfile::tempdir().unwrap();
         let hex = format!("{:032x}", rand::random::<u128>());
         let thread = format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]);
-        let mut acp = start_acp(root.path(), "layer", &thread);
+        let mut acp = start_acp(root.path(), case, &thread);
         let mut input = acp.stdin.take().unwrap();
         let mut replies = BufReader::new(acp.stdout.take().unwrap()).lines();
         use serde_json::{Value, json};
@@ -104,7 +123,7 @@ async fn registration_refusal_reaches_the_owning_editor() {
         let notice = &frame["params"]["update"];
         assert_eq!(notice["sessionUpdate"], "notice");
         let title = notice["title"].as_str().unwrap();
-        assert!(title.contains(REFUSAL) && title.contains(REMEDY), "{title}");
+        assert!(title.contains(expected) && title.contains(remedy), "{title}");
         drop(input);
         assert!(acp.wait().await.unwrap().success());
     }).await.unwrap();

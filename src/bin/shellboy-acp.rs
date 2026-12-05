@@ -37,16 +37,16 @@ use tokio::{
 const FRAME: usize = shellboy_cgi::editor_channel::ACP_FRAME;
 // Independent transport ceiling on the complete encoded ACP request frame.
 const REQUEST_FRAME: usize = 64 * 1024 * 1024;
-const CORE_PROTOCOL: &str = include_str!("../../.github/acp-core-protocol.txt");
+const CORE_CLI_CONTRACT: &str = include_str!("../../.github/acp-core-cli-contract.txt");
 type Result<T> = std::result::Result<T, String>;
 
-struct ProtocolMismatch {
+struct VersionMismatch {
     guidance: String,
     not_applied: bool,
 }
 
 enum ExchangeError {
-    Mismatch(ProtocolMismatch),
+    Mismatch(VersionMismatch),
     Other(String),
 }
 
@@ -100,7 +100,10 @@ struct Args {
 impl Args {
     fn dispatch(&self, args: &[&str]) -> Result<tokio::process::Child> {
         let mut cmd = Command::new(&self.shellboy);
-        cmd.arg("--data-dir").arg(&self.data_dir).args(args);
+        cmd.arg("--data-dir")
+            .arg(&self.data_dir)
+            .args(["--require-cli-contract", CORE_CLI_CONTRACT.trim()])
+            .args(args);
         // Do not inherit a caller's model Origin or owner selector.
         for (key, _) in std::env::vars_os() {
             if key.to_string_lossy().starts_with("SHELLBOY_") {
@@ -152,7 +155,9 @@ impl Args {
         .map_err(|_| "Shellboy CLI exchange failed")?;
         let value: Value =
             serde_json::from_slice(&bytes).map_err(|_| "Invalid Shellboy CLI response")?;
-        check_core_protocol(&value)?;
+        if let Some(refusal) = core_version_refusal(&value) {
+            return Err(ExchangeError::Mismatch(refusal));
+        }
         if let Err(error) = write
             && (error.kind() != std::io::ErrorKind::BrokenPipe || value["ok"] != false)
         {
@@ -182,31 +187,29 @@ impl Args {
     }
 }
 
-fn check_core_protocol(receipt: &Value) -> std::result::Result<(), ExchangeError> {
-    if let Some(refusal) = shellboy_cgi::core_refusal::protocol_mismatch(receipt) {
-        return Err(ExchangeError::Mismatch(ProtocolMismatch {
-            guidance: refusal,
-            not_applied: receipt["error"]["details"]["request_may_have_been_applied"] == false,
-        }));
-    }
-    let actual = receipt["protocol_version"]
-        .as_u64()
-        .ok_or("Missing Shellboy CLI protocol version")?;
-    let expected: u64 = CORE_PROTOCOL
-        .trim()
-        .parse()
-        .map_err(|_| "Invalid ACP pairing protocol")?;
-    if actual != expected {
-        let older = if expected < actual { "ACP" } else { "Core CLI" };
-        return Err(ExchangeError::Mismatch(ProtocolMismatch {
-            not_applied: false,
-            guidance: format!(
-                "ACP protocol {expected} does not match Core CLI protocol {actual}. {older} is older. \
-             Update ACP to a build for protocol {actual}, or use a Core build for protocol {expected}."
-            ),
-        }));
-    }
-    Ok(())
+fn core_version_refusal(receipt: &Value) -> Option<VersionMismatch> {
+    let error = &receipt["error"];
+    let details = &error["details"];
+    let guidance = if let Some(refusal) = shellboy_cgi::core_refusal::protocol_mismatch(receipt) {
+        refusal
+    } else {
+        let required = details["required_cli_contract"].as_u64()?;
+        let current = details["current_cli_contract"].as_u64()?;
+        if receipt["ok"] != false
+            || error["code"] != "invalid_argument"
+            || required.to_string() != CORE_CLI_CONTRACT.trim()
+            || current == required
+        {
+            return None;
+        }
+        format!(
+            "ACP requires Core CLI contract {required}, but this Core CLI supplies {current}. Use matching ACP and Core CLI builds."
+        )
+    };
+    Some(VersionMismatch {
+        guidance,
+        not_applied: details["request_may_have_been_applied"] == false,
+    })
 }
 
 fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
@@ -254,7 +257,7 @@ enum LayerRefusal {
 enum LayerReceipt {
     Accepted(Value),
     Refused(LayerRefusal),
-    Mismatch(ProtocolMismatch),
+    Mismatch(VersionMismatch),
     Unconfirmed,
 }
 
@@ -283,7 +286,7 @@ const EDITOR_LAYER_NOTE: &str =
 impl LayerRegistration {
     // The opening and retirement effects own the in-flight states. Only their
     // outcomes are handed back to the dispatcher; no second layer write races them.
-    async fn add(args: &Args, thread: &str, generation: u64) -> (Self, Option<ProtocolMismatch>) {
+    async fn add(args: &Args, thread: &str, generation: u64) -> (Self, Option<VersionMismatch>) {
         let id = format!("acp-editor-{}-{generation}", std::process::id());
         let next = match args.dispatch(&[
             "layer",

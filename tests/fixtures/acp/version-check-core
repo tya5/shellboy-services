@@ -1,17 +1,21 @@
 #!/bin/sh
 set -eu
 [ "$1" = --data-dir ] || exit 2
-IFS= read -r protocol < "$(dirname "$0")/../../../.github/acp-core-protocol.txt"
-if [ "${2##*/}" = attachments ]; then
+IFS= read -r contract < "$(dirname "$0")/../../../.github/acp-core-cli-contract.txt"
+[ "$3" = --require-cli-contract ] && [ "$4" = "$contract" ] || exit 2
+data=$2
+shift 4
+protocol=123
+if [ "${data##*/}" = attachments ]; then
   emit() { printf '{"protocol_version":%s,%s}\n' "$protocol" "$1"; }
-  case "$3 $4" in
+  case "$1 $2" in
     'status --limit') emit '"ok":true,"result":{}' ;;
     'thread create') emit "\"ok\":true,\"result\":{\"thread_id\":\"$FIXTURE_THREAD_ID\"}" ;;
     'model list') emit '"ok":true,"result":{"models":[]}' ;;
     'events wait') emit '"ok":true,"result":{"status":"timeout","change_cursor":"fixture-cursor"}' ;;
     'message send')
-      dir=$2
-      shift 4
+      dir=$data
+      shift 2
       thread= label= mode=
       while [ "$#" -gt 0 ]; do
         case "$1" in
@@ -30,23 +34,32 @@ if [ "${2##*/}" = attachments ]; then
   esac
   exit 0
 fi
-if [ "${2##*/}" = layer ]; then
-  case "$3 $4" in
+case "${data##*/}" in
+layer|layer-skew)
+  case "$1 $2" in
     'status --limit') printf '{"protocol_version":%s,"ok":true,"result":{}}\n' "$protocol" ;;
     'thread create') printf '{"protocol_version":%s,"ok":true,"result":{"thread_id":"%s"}}\n' "$protocol" "$FIXTURE_THREAD_ID" ;;
-    'layer add') set -- --data-dir refused status --limit 1 ;;
+    'layer add')
+      case "${data##*/}" in
+        layer) data=/refused ;;
+        layer-skew) data=/skew ;;
+      esac
+      set -- status --limit 1 ;;
     *) exit 2 ;;
   esac
-  [ "$2" = refused ] || exit 0
-fi
-[ "$#" -eq 5 ] && [ "$3 $4 $5" = 'status --limit 1' ] || exit 2
-case "$2" in
-  refused|*/refused)
+  case "$data" in /refused|/skew) ;; *) exit 0 ;; esac ;;
+esac
+[ "$#" -eq 3 ] && [ "$1 $2 $3" = 'status --limit 1' ] || exit 2
+case "$data" in
+  */refused)
     newer=$((protocol + 1))
     printf '{"protocol_version":%s,"ok":false,"error":{"code":"protocol_mismatch","message":"%s","hint":"%s","details":{"client_protocol_version":%s,"owner_protocol_version":%s,"older_side":"client","request_may_have_been_applied":false}}}\n' \
       "$newer" "$FIXTURE_REFUSAL" "$FIXTURE_REMEDY" "$protocol" "$newer"
     exit 1 ;;
-  */skew) printf '{"protocol_version":%s,"ok":true,"result":{}}\n' "$((protocol + 1))" ;;
+  */skew)
+    printf '{"ok":false,"error":{"code":"invalid_argument","details":{"required_cli_contract":%s,"current_cli_contract":%s,"request_may_have_been_applied":false}}}\n' "$contract" "$((contract + 1))"
+    exit 1 ;;
+  */old) printf '{"ok":false,"error":{"code":"invalid_argument"}}\n'; exit 1 ;;
   */absent) printf '{"protocol_version":%s,"ok":false,"error":{"code":"app_not_running"}}\n' "$protocol"; exit 1 ;;
   */other) printf '{"protocol_version":%s,"ok":false,"error":{"code":"io_failed"}}\n' "$protocol"; exit 1 ;;
 esac

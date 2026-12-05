@@ -2,16 +2,18 @@
 import json, os, pathlib, subprocess, sys
 root = pathlib.Path(os.environ['ACP_FIXTURE_ROOT'])
 core = os.environ['ACP_FIXTURE_CORE']
-protocol = int((pathlib.Path(__file__).resolve().parents[3] / '.github/acp-core-protocol.txt').read_text())
-argv = sys.argv[1:]
+contract = (pathlib.Path(__file__).resolve().parents[3] / '.github/acp-core-cli-contract.txt').read_text().strip()
+prefix = sys.argv[1:5]
+assert prefix[0] == '--data-dir' and prefix[2:] == ['--require-cli-contract', contract]
+argv = [*prefix[:2], *sys.argv[5:]]
 gates = pathlib.Path(str(root / 'cli-gates'))
 if argv[2:4] == ['layer', 'add'] and (gates / 'fail-layer-add').exists():
     (gates / 'fail-layer-add').unlink()
-    print(json.dumps(dict(protocol_version=protocol, ok=False, error=dict(code='injected_failure'))))
+    print(json.dumps(dict(ok=False, error=dict(code='injected_failure'))))
     sys.exit(1)
 if argv[2:6] == ['thread', 'list', '--cwd', str(root / 'pressure-project')]:
     # Output traffic only: do not spend the real owner's CLI admission budget.
-    print(json.dumps(dict(protocol_version=protocol, ok=True, result=dict(items=[]))))
+    print(json.dumps(dict(ok=True, result=dict(items=[]))))
     sys.exit(0)
 def hold(name, value):
     marker = gates / name
@@ -26,13 +28,13 @@ def hold(name, value):
 if argv[2:4] == ['layer', 'add']:
     for gate in ('layer-add-receipt', 'layer-eof-add-receipt', 'layer-lost-add-receipt', 'layer-eof-lost-add-receipt'):
         if (gates / gate).exists():
-            result = subprocess.run([core, *argv], stdout=subprocess.PIPE)
+            result = subprocess.run([core, *prefix, *argv[2:]], stdout=subprocess.PIPE)
             hold(gate, argv[argv.index('--thread') + 1])
             if gate in ('layer-add-receipt', 'layer-eof-add-receipt'):
                 sys.stdout.buffer.write(result.stdout)
             sys.exit(result.returncode)
 if argv[2:4] == ['thread', 'create'] and (gates / 'new-create-receipt').exists():
-    result = subprocess.run([core, *argv], stdout=subprocess.PIPE, check=True)
+    result = subprocess.run([core, *prefix, *argv[2:]], stdout=subprocess.PIPE, check=True)
     hold('new-create-receipt', json.loads(result.stdout)['result']['thread_id'])
     sys.stdout.buffer.write(result.stdout)
     sys.exit(0)
@@ -40,7 +42,7 @@ if argv[2:4] == ['layer', 'remove']:
     marker = gates / 'fail-layer-remove'
     if marker.exists():
         marker.unlink()
-        print(json.dumps(dict(protocol_version=protocol, ok=False, error=dict(code='injected_failure'))))
+        print(json.dumps(dict(ok=False, error=dict(code='injected_failure'))))
         sys.exit(1)
     hold('layer-remove', argv[argv.index('--thread') + 1])
 def log(op, data):
@@ -60,7 +62,7 @@ if argv[2:4] == ['history', 'window']:
     hold('display-cut', True)
     hold('recovery-display-cut', True)
 if argv[2:4] == ['history', 'read'] and (gates / 'candidate-body').exists():
-    result = subprocess.run([core, *argv], stdout=subprocess.PIPE)
+    result = subprocess.run([core, *prefix, *argv[2:]], stdout=subprocess.PIPE)
     body = json.loads(result.stdout)
     if body.get('result', {}).get('text') == 'Which option should I use for case 48?':
         hold('candidate-body', argv[5])
@@ -77,7 +79,7 @@ if argv[2:5] == ['model', 'list', '--thread']:
         hold(gate, argv[5])
 if argv[2:5] == ['thread', 'set', '--thread'] and any(arg.startswith('--model=') for arg in argv[6:]):
     hold('model-before-refused-set', argv[5])
-    result = subprocess.run([core, *argv], stdout=subprocess.PIPE)
+    result = subprocess.run([core, *prefix, *argv[2:]], stdout=subprocess.PIPE)
     frame = json.loads(result.stdout)
     if frame['ok']:
         hold('model-after-set', frame)
@@ -88,13 +90,13 @@ if argv[2:5] == ['thread', 'set', '--thread'] and any(arg.startswith('--model=')
     sys.stdout.buffer.write(result.stdout)
     sys.exit(result.returncode)
 if argv[2:4] == ['message', 'cancel']:
-    result = subprocess.run([core, *argv], stdout=subprocess.PIPE)
+    result = subprocess.run([core, *prefix, *argv[2:]], stdout=subprocess.PIPE)
     log('withdraw', json.loads(result.stdout))
     sys.stdout.buffer.write(result.stdout)
     sys.exit(result.returncode)
 if argv[2] == '--operation-id' and argv[4:6] == ['message', 'reply']:
     log('answer', argv[7])
-    result = subprocess.run([core, *argv], stdin=sys.stdin, stdout=subprocess.PIPE)
+    result = subprocess.run([core, *prefix, *argv[2:]], stdin=sys.stdin, stdout=subprocess.PIPE)
     hold('reply-receipt', json.loads(result.stdout))
     sys.stdout.buffer.write(result.stdout)
     sys.exit(result.returncode)
@@ -107,7 +109,7 @@ if argv[2:4] == ['message', 'send']:
     # Select Core's public deferred-delivery mode only to reach the queued branches.
     if text == b'ACP queued fixture':
         argv += ['--deliver', 'complete']
-    result = subprocess.run([core, *argv], input=text, stdout=subprocess.PIPE)
+    result = subprocess.run([core, *prefix, *argv[2:]], input=text, stdout=subprocess.PIPE)
     if text == b'ACP queued fixture':
         for case in ['withdrawal', 'admission-wins']:
             hold(case, json.loads(result.stdout))
@@ -117,7 +119,7 @@ if argv[2:4] == ['message', 'send']:
         # gate while the display observer is still servicing a live cut.
         accepted = json.loads(result.stdout)['result']
         condition = json.dumps([dict(type='turn_completed', turn_id=accepted['turn_id'])])
-        waited = subprocess.run([core, *argv[:2], 'wait', '--conditions-json', condition],
+        waited = subprocess.run([core, *prefix, 'wait', '--conditions-json', condition],
                                 stdout=subprocess.PIPE, timeout=10, check=True)
         assert json.loads(waited.stdout)['result']['status'] == 'satisfied'
         pathlib.Path(str(root / 'terminal-seen')).touch()
@@ -130,7 +132,7 @@ if argv[2:4] == ['message', 'send']:
     sys.exit(result.returncode)
 if argv[2:5] == ['thread', 'get', '--thread']:
     if (gates / 'model-old-publication').exists():
-        result = subprocess.run([core, *argv], stdout=subprocess.PIPE)
+        result = subprocess.run([core, *prefix, *argv[2:]], stdout=subprocess.PIPE)
         hold('model-old-publication', json.loads(result.stdout)['result']['model'])
         sys.stdout.buffer.write(result.stdout)
         sys.exit(result.returncode)
@@ -157,4 +159,4 @@ if argv[2:4] == ['history', 'window'] and terminal.exists():
         ready.write('held')
     with open(str(root / 'display-release'), 'rb') as gate:
         gate.read(1)
-os.execv(core, [core, *argv])
+os.execv(core, [core, *prefix, *argv[2:]])
