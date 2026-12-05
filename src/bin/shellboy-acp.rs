@@ -160,10 +160,12 @@ impl Args {
         .map_err(|_| "Shellboy CLI exchange failed")?;
         let value: Value =
             serde_json::from_slice(&bytes).map_err(|_| "Invalid Shellboy CLI response")?;
-        if let Some(refusal) = core_version_refusal(&value)
-            && (write_result.is_ok() || refusal.not_applied)
-        {
-            return Err(ExchangeError::Mismatch(refusal));
+        if let Some(refusal) = core_version_refusal(&value) {
+            return Err(if write_result.is_ok() || refusal.not_applied {
+                ExchangeError::Mismatch(refusal)
+            } else {
+                "Shellboy CLI exchange failed".into()
+            });
         }
         if let Err(error) = write_result
             && (error.kind() != std::io::ErrorKind::BrokenPipe || value["ok"] != false)
