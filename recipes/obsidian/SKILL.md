@@ -23,9 +23,8 @@ configure existing Obsidian plugins or sync; they may react to an approved edit.
 
 ## Prerequisites
 
-- Shellboy Core v0.19.0 or later with `docs source` and `docs search`. Use the
-  intended running local owner, its data directory, and its configuration. Do
-  not use another owner's data directory or configuration.
+- Shellboy Core v0.23.0 or later, with the owner Docs registry and guarded
+  source removal. Select the intended running local owner by its data directory.
 - The official [Obsidian CLI](https://help.obsidian.md/cli), registered from
   **Settings > General > Command line interface** by the person. Obsidian
   [introduced the CLI in desktop 1.12.4](https://obsidian.md/changelog/2026-02-27-desktop-v1.12.4/);
@@ -41,7 +40,7 @@ configure existing Obsidian plugins or sync; they may react to an approved edit.
 ## Questions to ask the person
 
 1. Which Thread, exact vault name or ID, and absolute vault path should be used?
-   Which running Shellboy owner and config may be used to add or remove a Docs source?
+   Which running Shellboy owner and data directory may be used to register a Docs source?
 2. Which folders and notes are approved to read, and which are off-limits? May
    matching paths, excerpts, or opened note content enter the Thread and its
    model context? Default to a dedicated approved subfolder rather than the
@@ -72,15 +71,16 @@ configure existing Obsidian plugins or sync; they may react to an approved edit.
    ```
 
    Run `open` only if the person approved bringing that note into view.
-3. Register the approved Markdown directory as a Docs source. This edits the
-   selected Shellboy configuration; it does not edit any note. Use a new source
-   name, and stop if it is already assigned to another directory. The `--source`
-   flag scopes the Docs lookup, not the CLI or shell's file permissions.
+3. Register the approved Markdown directory as a Docs source. Core saves the
+   registration in the selected owner's database; it does not edit any note.
+   Use a new source name. Save the exact `result.source.path` returned by Add
+   for guarded removal; it may differ from the input path. The `--source` flag
+   scopes the Docs lookup, not the CLI or shell's file permissions.
 
    ```sh
-   shellboy --data-dir '/absolute/path/to/owner-data' --config '/absolute/path/config.toml' docs source add --name obsidian-shared --path '/absolute/path/Recipe Test/Shared'
-   shellboy --data-dir '/absolute/path/to/owner-data' --config '/absolute/path/config.toml' docs list --source obsidian-shared
-   shellboy --data-dir '/absolute/path/to/owner-data' --config '/absolute/path/config.toml' docs search --source obsidian-shared --query 'recipe-canary'
+   shellboy --data-dir '/absolute/path/to/owner-data' docs source add --name obsidian-shared --path '/absolute/path/Recipe Test/Shared'
+   shellboy --data-dir '/absolute/path/to/owner-data' docs list --source obsidian-shared
+   shellboy --data-dir '/absolute/path/to/owner-data' docs search --source obsidian-shared --query 'recipe-canary'
    ```
 
    For disjoint approved folders, use separate source names and roots. Avoid
@@ -103,7 +103,9 @@ configure existing Obsidian plugins or sync; they may react to an approved edit.
   ran with a disposable owner and synthetic Markdown. Source add, list, scoped
   keyword search, and source removal passed. Search returned `obsidian-shared/Check.md`
   from the approved `Shared` folder, not the sibling note containing the same marker.
-  After removal the source registry was empty and both notes remained.
+  After removal the source registry was empty and both notes remained. A separate
+  scripted check confirmed that a mismatched path left the source registered
+  and the exact saved path removed it.
 - **Obsidian desktop: not yet verified.** No official Obsidian CLI version was
   tried. The app was not launched and vault search, note open, and heading
   append were not exercised. The heading example uses syntax documented for
@@ -112,7 +114,7 @@ configure existing Obsidian plugins or sync; they may react to an approved edit.
 - With the disposable vault, check that `version` succeeds and the scoped
   Obsidian and Docs searches both find `Check.md`. Verify the exact path in each
   result; if either fails or exposes an unexpected folder, stop and check the
-  selected vault, source root, configuration and desktop session.
+  selected vault, source root, owner data directory and desktop session.
 - If write verification was approved, inspect the note in Obsidian. The new
   line should occur once under `Scratch`, with the rest unchanged. Confirm the
   line is now findable through Docs. Record the actual Obsidian version, Core
@@ -121,14 +123,17 @@ configure existing Obsidian plugins or sync; they may react to an approved edit.
 
 ## Stop/remove/revoke
 
-Unregister only the source created for this recipe, using the same config:
+Unregister only this recipe's source from the same owner's registry. Substitute
+exactly the saved `result.source.path` from Add:
 
 ```sh
-shellboy --data-dir '/absolute/path/to/owner-data' --config '/absolute/path/config.toml' docs source remove --name obsidian-shared
-shellboy --data-dir '/absolute/path/to/owner-data' --config '/absolute/path/config.toml' docs source list
+shellboy --data-dir '/absolute/path/to/owner-data' docs source remove --name obsidian-shared --expected-path '/exact/saved/source/path'
+shellboy --data-dir '/absolute/path/to/owner-data' docs source list
 ```
 
-Confirm the source is gone. The vault and any approved note edits remain; do not
+If Core reports `state: "changed"` with `removed: false`, stop. Do not retry
+without the guard or substitute the replacement path. Confirm `removed: true`
+and that the source is gone. The vault and any approved note edits remain; do not
 remove or revert them without approval. Unregistering does not erase prior
 Thread messages, shell output, or excerpts. There is no worker or credential to
 revoke. The person may disable the desktop CLI in Obsidian if they no longer
