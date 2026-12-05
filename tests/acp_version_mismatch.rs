@@ -152,8 +152,9 @@ async fn attachment_prompt_uses_one_cli_send_and_preserves_owner_refusal() {
         }
         drop(input);
         assert!(acp.wait().await.unwrap().success());
-        assert_eq!(std::fs::read_to_string(dir.join("send-argv")).unwrap(),
-                   format!("--thread\n{thread}\n--sender-label\nZed Fixture\n--stdin-json\n"));
+        let sends = std::fs::read_to_string(dir.join("sends")).unwrap();
+        let sends: Vec<Vec<_>> = sends.lines().map(|line| line.split('\t').collect()).collect();
+        assert_eq!(sends, [vec![thread.as_str(), "Zed Fixture", "--stdin-json"]]);
         let received: Value = serde_json::from_slice(&std::fs::read(dir.join("send-stdin")).unwrap()).unwrap();
         assert_eq!(received, json!({"text":text,"attachments":[
             {"name":"image","media_type":"image/png","data":image},
