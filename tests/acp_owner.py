@@ -9,3 +9,4 @@ def require_ready(receive):
     ready = receive()
     assert ready is not None and ready.get('event') == 'ready', ready
     assert ready.get('instance_id') == instance, (starting, ready)
+    return ready

@@ -1,11 +1,11 @@
 """Ubuntu CI only: real Unix identities and SSH; synthetic model and messages."""
+from concurrent.futures import Future
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import grp
 import signal
 import json
 from pathlib import Path
-from queue import Queue
 import os
 import pwd
 import shlex
@@ -102,18 +102,20 @@ class Owner:
                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
         stack.callback(self.stop)
         if exact_health:
-            records = Queue()
-            def read_startup():
-                for _ in range(2):
-                    line = self.proc.stdout.readline()
-                    records.put(json.loads(line) if line else None)
-            threading.Thread(target=read_startup, daemon=True).start()
+            startup = Future()
+
             def receive():
-                nonlocal ready
-                ready = records.get(timeout=10)
-                return ready
-            ready = None
-            require_ready(receive)
+                line = self.proc.stdout.readline()
+                return json.loads(line) if line else None
+
+            def read_startup():
+                try:
+                    startup.set_result(require_ready(receive))
+                except Exception as error:
+                    startup.set_exception(error)
+
+            threading.Thread(target=read_startup, daemon=True).start()
+            ready = startup.result(timeout=10)
         else:
             import select
             assert select.select([self.proc.stdout], [], [], 10)[0], 'Core readiness timed out'
@@ -498,10 +500,8 @@ def health():
         report = bob.config('report', transport=ingress.route(bob, 'receive-health', collect))
         ingress.start()
         run([TEAM, 'report', report], user=bob.user)
-        def report_node():
-            items = admin.cli('history', 'list', '--thread', admin.thread)['items']
-            return next((item['node_id'] for item in items if item.get('kind') == 'user'), None)
-        node = until(report_node)
+        items = admin.cli('history', 'list', '--thread', admin.thread)['items']
+        [node] = [item['node_id'] for item in items if item.get('kind') == 'user']
         body = admin.cli('history', 'read', '--node', node, '--limit-bytes', '4096')['text']
         label, facts = body.split('\n', 1)
         assert label == 'Owner health from bob'
