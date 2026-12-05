@@ -47,21 +47,6 @@ impl Attachment {
     }
 }
 
-fn resource_name(uri: &str) -> String {
-    url::Url::parse(uri)
-        .ok()
-        .and_then(|url| url.path_segments()?.next_back().map(str::to_owned))
-        .filter(|name| {
-            !name.is_empty()
-                && name.len() <= 200
-                && !name.ends_with(['.', ' '])
-                && !name
-                    .chars()
-                    .any(|c| c.is_control() || "/\\:*?\"<>|".contains(c))
-        })
-        .unwrap_or_else(|| "resource.bin".into())
-}
-
 pub(super) enum Failure {
     Bridge(String),
     Attachment(Value),
@@ -130,7 +115,7 @@ fn compose(blocks: &Value) -> Result<Prompt> {
                         return Err("Embedded resource must contain either text or a blob".into());
                     }
                     attachments.push(Attachment::from_block(
-                        resource_name(uri),
+                        "resource.bin".into(),
                         resource,
                         "blob",
                         Some("application/octet-stream"),

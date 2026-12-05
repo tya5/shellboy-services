@@ -396,12 +396,14 @@ with (tempfile.TemporaryDirectory() as tmp,
                 frame['id'] = id
             acp.stdin.write((json.dumps(frame) + '\n').encode())
             acp.stdin.flush()
-        def rx():
+        def rx(id=None, *, allow_error=False):
             while True:
                 frame = output.get(timeout=35)
                 assert frame is not None, frame
                 if not str(frame.get('id', '')).startswith('backpressure-'):
-                    assert 'error' not in frame, frame
+                    if id is not None and frame.get('id') != id:
+                        continue
+                    assert allow_error or 'error' not in frame, frame
                     return frame
         def prompt(id, text):
             tx('session/prompt', dict(sessionId=session, prompt=[dict(type='text', text=text)]), id)
@@ -1604,8 +1606,7 @@ for line in sys.stdin:
             dict(image, data=base64.b64encode(screenshot_png(16, 16)).decode()),
             dict(image, data=base64.b64encode(oversized).decode()),
         ]), 'oversized-image')
-        refused = output.get(timeout=35)
-        assert refused['id'] == 'oversized-image', refused
+        refused = rx('oversized-image', allow_error=True)
         refusal = refused['error']['data']
         assert refusal['code'] == 'input_limit', refusal
         assert refusal['details']['actual_bytes'] == limit + 1, refusal

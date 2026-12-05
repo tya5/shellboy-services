@@ -85,7 +85,14 @@ Paste images or include binary embedded resources in a prompt. The bridge passes
 text and original attachment data together to Core through the CLI. Core checks
 its native attachment limits and admits the entire prompt or refuses it; the
 bridge does not store attachments, convert them, or send the text on its own.
-ACP History replay remains text-only.
+ACP History replay remains text-only. Binary resources use the generic display
+name `resource.bin`; their URI is not a local file to read.
+
+The ACP bridge has an independent 64 MiB limit on each encoded JSON-RPC input
+line, including base64, escaped text, and metadata. A larger frame is rejected
+and closes the ACP connection before any Core call, even if Core is configured
+to accept those attachments by another client. Within the frame limit, Core
+alone applies its loaded attachment limits.
 
 Images saved by older bridges stay at `shellboy-acp/images` in local application
 data (`~/Library/Application Support` on macOS, `%LOCALAPPDATA%` on Windows, or
@@ -100,6 +107,9 @@ Threads referring to removed files can no longer send those files.
 画像やバイナリリソースを含むプロンプトは、本文と元の添付データを一緒に
 CLI 経由で Core に渡します。Core が上限を適用し、全体を受け付けるか拒否します。
 ブリッジは添付を保存・変換せず、本文だけの再送もしません。履歴再生はテキストのみです。
+バイナリリソースの表示名は `resource.bin` です。ACP の入力上限は、本文や
+base64、メタデータを含む JSON-RPC の 1 行あたり 64 MiB です。超過すると
+Core を呼び出さず接続を閉じます。
 旧版が `shellboy-acp/images` に保存した画像はそのまま残ります。手動で削除すると、
 その画像を参照する Thread からは送信できなくなります。
 

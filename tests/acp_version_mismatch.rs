@@ -109,3 +109,55 @@ async fn registration_refusal_reaches_the_owning_editor() {
         assert!(acp.wait().await.unwrap().success());
     }).await.unwrap();
 }
+
+#[tokio::test]
+async fn attachment_prompt_uses_one_cli_send_and_preserves_owner_refusal() {
+    use serde_json::{Value, json};
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("attachments");
+        std::fs::create_dir(&dir).unwrap();
+        let hex = format!("{:032x}", rand::random::<u128>());
+        let thread = format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]);
+        let mut acp = start_acp(root.path(), "attachments", &thread);
+        let mut input = acp.stdin.take().unwrap();
+        let mut replies = BufReader::new(acp.stdout.take().unwrap()).lines();
+        let text = "Exact prompt\n\0after NUL";
+        let image = "iVBORw0KGgo=";
+        let blob = "AAEC/w==";
+        for (id, method, params) in [
+            (1, "initialize", json!({"protocolVersion":1,"clientInfo":{"name":"Zed Fixture"}})),
+            (2, "session/new", json!({"cwd":root.path(),"mcpServers":[]})),
+            (3, "session/prompt", json!({"sessionId":thread,"prompt":[
+                {"type":"text","text":text},
+                {"type":"image","mimeType":"image/png","data":image},
+                {"type":"resource","resource":{"uri":"file:///does-not-exist.bin","blob":blob}},
+            ]})),
+        ] {
+            let request = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+            input.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+            loop {
+                let reply: Value = serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
+                if reply["id"] != id {
+                    continue;
+                }
+                if id == 3 {
+                    assert_eq!(reply["error"]["data"], json!({"code":"input_limit","message":"Mock owner refused attachment batch","details":{"limit_bytes":1}}));
+                } else {
+                    assert!(reply.get("result").is_some(), "{reply}");
+                }
+                break;
+            }
+        }
+        drop(input);
+        assert!(acp.wait().await.unwrap().success());
+        assert_eq!(std::fs::read_to_string(dir.join("send-argv")).unwrap(),
+                   format!("--thread\n{thread}\n--sender-label\nZed Fixture\n--stdin-json\n"));
+        let received: Value = serde_json::from_slice(&std::fs::read(dir.join("send-stdin")).unwrap()).unwrap();
+        assert_eq!(received, json!({"text":text,"attachments":[
+            {"name":"image","media_type":"image/png","data":image},
+            {"name":"resource.bin","media_type":"application/octet-stream","data":blob},
+        ]}));
+    }).await.unwrap();
+}

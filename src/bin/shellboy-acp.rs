@@ -35,9 +35,8 @@ use tokio::{
 };
 
 const FRAME: usize = shellboy_cgi::editor_channel::ACP_FRAME;
-// Bound ACP framing, not attachment admission. Allow the default 40 MiB
-// Core batch in base64, plus space for the ACP envelope and text.
-const REQUEST_FRAME: usize = (40 * FRAME).div_ceil(3) * 4 + FRAME;
+// Independent transport ceiling on the complete encoded ACP request frame.
+const REQUEST_FRAME: usize = 64 * 1024 * 1024;
 const CORE_PROTOCOL: &str = include_str!("../../.github/acp-core-protocol.txt");
 type Result<T> = std::result::Result<T, String>;
 
