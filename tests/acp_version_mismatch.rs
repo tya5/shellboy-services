@@ -56,7 +56,7 @@ async fn initialize_reports_the_matching_build_not_a_restart_on_version_skew() {
             "{refusal}"
         );
         let skew = initialize_error(root.path(), "skew").await;
-        assert_contract_numbers(&skew);
+        assert!(has_contract_numbers(&skew), "{skew}");
         assert!(!skew.contains("shellboy serve"), "{skew}");
         assert!(
             initialize_error(root.path(), "old")
@@ -81,28 +81,25 @@ async fn initialize_reports_the_matching_build_not_a_restart_on_version_skew() {
 #[tokio::test]
 async fn registration_refusal_reaches_the_owning_editor() {
     registration_refusal("layer", |title| {
-        assert!(title.contains(REFUSAL) && title.contains(REMEDY))
+        title.contains(REFUSAL) && title.contains(REMEDY)
     })
     .await;
 }
 
 #[tokio::test]
 async fn contract_refusal_after_preflight_reaches_the_owning_editor() {
-    registration_refusal("layer-skew", assert_contract_numbers).await;
+    registration_refusal("layer-skew", has_contract_numbers).await;
 }
 
-fn assert_contract_numbers(message: &str) {
+fn has_contract_numbers(message: &str) -> bool {
     let numbers: Vec<u64> = message
         .split(|c: char| !c.is_ascii_digit())
         .filter_map(|n| n.parse().ok())
         .collect();
-    assert!(
-        numbers.contains(&required_contract()) && numbers.contains(&(required_contract() + 1)),
-        "{message}"
-    );
+    numbers.contains(&required_contract()) && numbers.contains(&(required_contract() + 1))
 }
 
-async fn registration_refusal(case: &str, check_title: impl FnOnce(&str)) {
+async fn registration_refusal(case: &str, matches_refusal: impl Fn(&str) -> bool) {
     tokio::time::timeout(Duration::from_secs(10), async {
         let root = tempfile::tempdir().unwrap();
         let hex = format!("{:032x}", rand::random::<u128>());
@@ -111,7 +108,8 @@ async fn registration_refusal(case: &str, check_title: impl FnOnce(&str)) {
         let mut input = acp.stdin.take().unwrap();
         let mut replies = BufReader::new(acp.stdout.take().unwrap()).lines();
         use serde_json::{Value, json};
-        let mut notice = None;
+        let mut seen = false;
+        let is_refusal = |frame: &Value| session_notice(frame, &thread).is_some_and(&matches_refusal);
         for request in [
             json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"terminal":true,"session":{"notices":{}}}}}),
             json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":root.path(),"mcpServers":[]}}),
@@ -123,15 +121,13 @@ async fn registration_refusal(case: &str, check_title: impl FnOnce(&str)) {
                     assert!(frame.get("result").is_some(), "{frame}");
                     break;
                 }
-                if let Some(title) = session_notice(&frame, &thread) { notice = Some(title.to_owned()); }
+                seen |= is_refusal(&frame);
             }
         }
-        let title = loop {
-            if let Some(title) = notice { break title; }
+        while !seen {
             let frame: Value = serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
-            notice = session_notice(&frame, &thread).map(str::to_owned);
-        };
-        check_title(&title);
+            seen = is_refusal(&frame);
+        }
         drop(input);
         assert!(acp.wait().await.unwrap().success());
     }).await.unwrap();
