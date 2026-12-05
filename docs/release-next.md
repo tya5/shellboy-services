@@ -4,7 +4,7 @@
 
 Changes since Services v0.5.1.
 
-Core CLI contract: 1. Minimum Core release: v0.24.0.
+Core CLI contract: 1. Minimum Core release: v0.24.0. The release pairing is pinned to Core v0.24.0 (tag commit `c8d015c87c386e3cf4df1dc77e91a198d7dd0c63`, native IPC 95).
 
 - **Send images and files from an ACP prompt** ([#45](https://github.com/tya5/shellboy-services/issues/45)). The ACP bridge passes images and binary embedded resources to Core with the original bytes. Core admits and stores the attachments with the message; Services keeps no copy. If Core refuses an attachment, the prompt is not resent as text. Existing saved ACP images remain readable until you remove them.
 - **Upgrade Core without waiting for a Services IPC repin** ([#62](https://github.com/tya5/shellboy-services/issues/62), following [#59](https://github.com/tya5/shellboy-services/issues/59) and [#61](https://github.com/tya5/shellboy-services/issues/61)). ACP checks the required Core CLI contract on every command rather than comparing native IPC numbers itself. The Core executable and the running owner for the selected data directory must still match on native IPC.
@@ -20,7 +20,7 @@ The release workflow requires a published stable Core pin and verifies the requi
 
 ## 日本語
 
-Services v0.5.1 以降の変更です。必要な Core CLI 契約は 1、最小 Core リリースは v0.24.0 です。
+Services v0.5.1 以降の変更です。必要な Core CLI 契約は 1、最小 Core リリースは v0.24.0 です。リリースの組み合わせは Core v0.24.0（タグのコミット `c8d015c87c386e3cf4df1dc77e91a198d7dd0c63`、ネイティブ IPC 95）に固定します。
 
 - **ACP のプロンプトから画像やファイルを送信**（[#45](https://github.com/tya5/shellboy-services/issues/45)）。ACP ブリッジは画像と埋め込みバイナリリソースを元のバイト列のまま Core に渡します。添付の受け付けとメッセージに紐づく保存は Core が行い、Services はコピーを保持しません。添付が拒否されても、テキストだけで再送しません。以前保存した ACP 画像は削除するまで参照できます。
 - **Services の IPC ピン更新を待たずに Core を更新**（[#62](https://github.com/tya5/shellboy-services/issues/62)、[#59](https://github.com/tya5/shellboy-services/issues/59)・[#61](https://github.com/tya5/shellboy-services/issues/61) からの変更）。ACP はネイティブ IPC 番号を比較する代わりに、コマンドごとに必要な Core CLI 契約を確認します。Core 実行ファイルと指定したデータディレクトリで稼働するオーナーのネイティブ IPC は、引き続き一致が必要です。
