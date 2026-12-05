@@ -1,25 +1,38 @@
-# Optional Claude Code hooks
+# Optional Claude Code Stop hook
 
-Start with the manual [skill](SKILL.md). These project-local hooks are opt-in and for trusted projects only. They use Python 3, the local `shellboy` CLI on `PATH`, and a recipient name explicitly assigned by the person. Launch interactive Claude Code from the normally configured terminal with that name in the environment:
+Start with the manual [skill](SKILL.md). Enable this hook only for a trusted project and a dedicated, exact inbox name assigned to this terminal. It requires a matching Core and CLI with `shellboy message ignore --help`, `shellboy` on `PATH`, and either POSIX `sh` with `jq` or PowerShell 7 (`pwsh`). Installation does not start Claude Code or change its permissions.
 
-```sh
-export SHELLBOY_TERMINAL_INBOX='YOUR_ASSIGNED_NAME'
-claude
-```
+## Configure
 
-Merge these entries into the project's `.claude/settings.local.json` `hooks` object. Replace `/absolute/path/to/claude-hook.py` with the trusted recipe script's actual absolute path. Preserve existing hooks and review what will run before enabling it. [Claude Code hooks reference](https://code.claude.com/docs/en/hooks).
+Use one `Stop` entry, replacing any older advisory Stop entry from this recipe. Merge it into your own `~/.claude/settings.json` (or your project's `.claude/settings.local.json`), preserving unrelated hooks. Alternatively save the same JSON as a separate personal file and select it per launch with `claude --settings /absolute/path/to/stop-hooks.json`. The flag adds settings; it does not disable hooks already configured elsewhere. Do not configure this Stop hook in both places.
 
 ```json
 {
   "hooks": {
-    "SessionStart": [{"hooks": [{"type": "command", "command": "python3 '/absolute/path/to/claude-hook.py'", "timeout": 2}]}],
-    "Stop": [{"hooks": [{"type": "command", "command": "python3 '/absolute/path/to/claude-hook.py'", "timeout": 2}]}]
+    "Stop": [{"hooks": [{"type": "command", "command": "sh '/absolute/path/to/claude-stop.sh'"}]}]
   }
 }
 ```
 
-SessionStart provides instructions, not inbox contents. Stop is advisory: skip if `stop_hook_active` is not explicitly false, otherwise do at most one short read-only check. Never return a blocking decision or ask Claude to continue automatically. If a duty is visible, emit only a generic reminder to the person; no message body, ID, or credential is passed into hook output. If Core is slow, absent, or refuses, continue without a reminder; that does not mean the inbox is empty. A hidden or absent reminder never substitutes for manually checking the named inbox.
+For PowerShell, use `pwsh -NoProfile -File "/absolute/path/to/claude-stop.ps1"` as the `command` string (escape the inner quotes and any Windows backslashes in JSON). Adjust either path to your installed files. The optional existing SessionStart entry can still run `claude-hook.py` with Python 3; it only adds context. See the [Claude Code hooks reference](https://code.claude.com/docs/en/hooks#stop).
+
+Set the exact name in the environment of the interactive launch, for example:
+
+```sh
+export SHELLBOY_TERMINAL_INBOX='claude-a'
+claude --settings /absolute/path/to/stop-hooks.json
+```
+
+In PowerShell use `$env:SHELLBOY_TERMINAL_INBOX = 'claude-a'` before `claude --settings C:\path\to\stop-hooks.json`. Use `claude` with no settings flag when using your own settings file.
+
+## What Stop does
+
+- No open asks: allow Stop.
+- Open asks and `stop_hook_active: false`: block Stop once with the exact Ask IDs. Read their full bodies and reply through Core.
+- Open asks and `stop_hook_active: true`: call `shellboy message ignore` once per open ID and allow Stop. Core notifies the sender and releases its wait. An Ask arriving during the continuation may be ignored without being shown; the sender can ask again. Ignore is not a decline or sender cancellation.
+
+The hook reads the exact named inbox before taking any action. If it cannot read a complete listing it allows Stop without ignoring anything and reports the problem. Unconfirmed ignores are not retried. No state file, arrival watcher, polling loop, or separate timer is used.
 
 ## Remove the hooks
 
-Remove only the SessionStart and Stop entries added for this recipe from `.claude/settings.local.json`, preserving other hooks. Unset `SHELLBOY_TERMINAL_INBOX` in the launch terminal and start a new interactive session to confirm the recipe no longer adds context or reminders.
+Remove only the entries added for this recipe, or omit `--settings` when the hook was enabled only for that launch. Remove `SHELLBOY_TERMINAL_INBOX` from the launch environment and restart the interactive session normally. Saved Asks and their settlements stay with Core.

@@ -1,6 +1,6 @@
 # Install the terminal-agent skill
 
-Place the entire `recipes/terminal-agent/` directory inside a supported skills directory. Keep its single `SKILL.md` alongside `install.md`, `claude-hooks.md`, and `claude-hook.py`. The companion files keep the local guide links working; copying the hook script does not enable it. Open a normal interactive session in the person's terminal and ask it to use `terminal-agent`. For Shellboy work, instruct the agent to use only its shell tool and the local Shellboy CLI. A tool restriction is not permission to bypass shell approvals or sandboxing. These locations are documentation-checked; interactive discovery and live Shellboy exchanges have not been tested here.
+Place the entire `recipes/terminal-agent/` directory inside a supported skills directory. Keep its single `SKILL.md` alongside `install.md`, `claude-hooks.md`, `claude-hook.py`, `claude-stop.sh`, and `claude-stop.ps1`. The companion files keep the local guide links working; copying the hook script does not enable it. Open a normal interactive session in the person's terminal and ask it to use `terminal-agent`. For Shellboy work, instruct the agent to use only its shell tool and the local Shellboy CLI. A tool restriction is not permission to bypass shell approvals or sandboxing. These locations are documentation-checked; interactive discovery and live Shellboy exchanges have not been tested here.
 
 | Agent | Skill location | Keep Shellboy access in the shell |
 | --- | --- | --- |
@@ -10,5 +10,8 @@ Place the entire `recipes/terminal-agent/` directory inside a supported skills d
 
 ## Noticing work
 
-- Claude Code: optional [SessionStart and Stop hooks](claude-hooks.md) provide context and an advisory inbox check.
-- [Codex hooks](https://developers.openai.com/codex/hooks) and [Antigravity CLI hooks](https://antigravity.google/docs/hooks/) document lifecycle events such as `SessionStart` and `Stop`. They do not document a Shellboy inbox-arrival event. No integration with these hooks was tested or supplied; use the skill's explicit manual inbox check.
+- Claude Code: the optional [Stop hook](claude-hooks.md) shows pending IDs and settles unanswered asks after one continuation. SessionStart context is optional.
+- [Codex Stop](https://developers.openai.com/codex/hooks#stop) documents `decision: "block"` for continuing and a Boolean `stop_hook_active` guard. This recipe does not install or verify a Codex hook; check the inbox manually. Without a recipient hook, asks stay pending until answered or cancelled by the sender.
+- [Antigravity CLI hooks](https://antigravity.google/docs/hooks/) document Stop continuation with `decision: "continue"` and a `continuationActive` guard. The protocol is different from Claude's. This recipe does not install or verify an Antigravity hook; check the inbox manually. Without a recipient hook, asks stay pending until answered or cancelled by the sender.
+
+These are lifecycle hooks, not inbox-arrival notifications.

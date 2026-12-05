@@ -1,7 +1,6 @@
-"""Optional Claude Code hook: add context or give a bounded inbox reminder."""
+"""Optional Claude Code hook: add SessionStart context."""
 import json
 import os
-import subprocess
 import sys
 
 
@@ -21,18 +20,7 @@ def main():
                 "Shellboy team. SHELLBOY_TERMINAL_INBOX selects your assigned inbox. "
                 "Do not reply automatically.",
             }}))
-        elif kind == "Stop" and event.get("stop_hook_active") is False:
-            check = subprocess.run(
-                ["shellboy", "message", "list", "--reply-state", "awaiting",
-                 f"--to={name}", "--limit", "1"], stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=0.8,
-                check=True,
-            )
-            result = json.loads(check.stdout)
-            if result.get("ok") is True and result["result"]["items"]:
-                print(json.dumps({"systemMessage": "Shellboy has an awaiting Ask in your "
-                                  "assigned inbox. Check it manually when ready."}))
-    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, AttributeError):
+    except (OSError, ValueError, TypeError, AttributeError):
         return
 
 
