@@ -5,6 +5,7 @@ on:
     paths:
       - .github/workflows/team-trial.yml
       - tests/team-trial.py
+      - tests/acp_owner.py
       - tests/team-oidc-trial.py
       - tests/team-oidc-requirements.txt
       - tests/team_relay.rs
@@ -25,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [trusted-proxy, oidc]
+        mode: [trusted-proxy, oidc, health]
     env:
       # Released Studio and Core both use IPC 78.
       STUDIO_RELEASE: v0.8.0
@@ -57,17 +58,24 @@ jobs:
             tar -xzf "$archive" "${archive%.tar.gz}/$binary"
             sudo install -m 0755 "${archive%.tar.gz}/$binary" "/opt/team-trial/$binary"
           )
-          install_release tya5/shellboy-studio "$STUDIO_RELEASE" shellboy-studio
-          install_release tya5/shellboy "$CORE_RELEASE" shellboy
+          if [ "${{ matrix.mode }}" = health ]; then
+            install_release tya5/shellboy v0.24.0 shellboy
+          else
+            install_release tya5/shellboy-studio "$STUDIO_RELEASE" shellboy-studio
+            install_release tya5/shellboy "$CORE_RELEASE" shellboy
+          fi
       - name: Build the relay for the restricted SSH trial
-        if: matrix.mode == 'trusted-proxy'
+        if: matrix.mode != 'oidc'
         run: |
           rustup toolchain install 1.99.1 --profile minimal
           cargo +1.99.1 build --locked --bin shellboy-team --bin shellboy-directory
           sudo install -m 0755 target/debug/shellboy-team target/debug/shellboy-directory /opt/team-trial/
       - name: Witness Studio routing, socket permissions, and restricted SSH
         if: matrix.mode == 'trusted-proxy'
-        run: sudo env TRIAL_CORE_RELEASE="$CORE_RELEASE" python3 -B tests/team-trial.py
+        run: sudo python3 -B tests/team-trial.py
+      - name: Witness health reporting against released Core v0.24.0
+        if: matrix.mode == 'health'
+        run: sudo python3 -B tests/team-trial.py --health
       - uses: actions/setup-python@v5
         if: matrix.mode == 'oidc'
         with:

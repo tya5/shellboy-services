@@ -5,6 +5,7 @@ import grp
 import signal
 import json
 from pathlib import Path
+from queue import Queue
 import os
 import pwd
 import shlex
@@ -14,6 +15,8 @@ import subprocess
 import tempfile
 import threading
 import time
+
+from acp_owner import require_ready
 
 CORE = '/opt/team-trial/shellboy'
 TEAM = '/opt/team-trial/shellboy-team'
@@ -86,7 +89,7 @@ class Model(BaseHTTPRequestHandler):
 
 
 class Owner:
-    def __init__(self, user, port, stack):
+    def __init__(self, user, port, stack, *, exact_health=False):
         self.user = user
         self.home = Path(pwd.getpwnam(user).pw_dir)
         self.data = self.home / 'owner'
@@ -98,10 +101,24 @@ class Owner:
                                       '--data-dir', str(self.data), '--config', str(config)],
                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
         stack.callback(self.stop)
-        import select
-        assert select.select([self.proc.stdout], [], [], 10)[0], 'Core readiness timed out'
-        ready = json.loads(self.proc.stdout.readline())
-        assert ready['event'] == 'ready'
+        if exact_health:
+            records = Queue()
+            def read_startup():
+                for _ in range(2):
+                    line = self.proc.stdout.readline()
+                    records.put(json.loads(line) if line else None)
+            threading.Thread(target=read_startup, daemon=True).start()
+            def receive():
+                nonlocal ready
+                ready = records.get(timeout=10)
+                return ready
+            ready = None
+            require_ready(receive)
+        else:
+            import select
+            assert select.select([self.proc.stdout], [], [], 10)[0], 'Core readiness timed out'
+            ready = json.loads(self.proc.stdout.readline())
+            assert ready['event'] == 'ready'
         self.identity = (ready['instance_id'], ready['protocol_version'])
         self.thread = self.cli('thread', 'create', '--cwd', str(self.home))['thread_id']
 
@@ -414,11 +431,8 @@ def main():
                              directory_socket=str(receiver_sock), submission_lock_dir=str(locks), **limits)
         transport = bob_ssh.route(alice, 'receive-ask', receive)
         bridge = alice.config('bridge', recipient='bridge-bob', transport=transport, **limits)
-        collect = admin.config('collector', thread=admin.thread, route='bob')
-        report = bob.config('report', transport=admin_ssh.route(bob, 'receive-health', collect))
         stack.callback(model.release.touch)
         bob_ssh.start()
-        admin_ssh.start()
 
         # A caller-supplied command does not execute; the fixed receiver handles the frame.
         probe = dict(kind='observe', ask='00000000-0000-0000-0000-000000000000')
@@ -468,6 +482,21 @@ def main():
         assert not bob.duties('--owed-by-thread', bob.thread)
         print('Directory commit: SSH ask and exact reply survived revoke; next ask refused', flush=True)
 
+def health():
+    assert run([CORE, '--version']).stdout.strip() == 'shellboy 0.24.0 (protocol 95)'
+    with ExitStack() as stack:
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='team-health-', dir='/run')))
+        root.chmod(0o755)
+        model = stack.enter_context(ThreadingHTTPServer((LOOPBACK, 0), Model))
+        model.release = root / 'release'
+        threading.Thread(target=model.serve_forever, daemon=True).start()
+        stack.callback(model.shutdown)
+        admin, bob = [Owner(user, model.server_port, stack, exact_health=True)
+                      for user in ('team-admin', 'bob')]
+        ingress = Ingress(root, admin, 22232, stack)
+        collect = admin.config('collector', thread=admin.thread, route='bob')
+        report = bob.config('report', transport=ingress.route(bob, 'receive-health', collect))
+        ingress.start()
         run([TEAM, 'report', report], user=bob.user)
         def report_node():
             items = admin.cli('history', 'list', '--thread', admin.thread)['items']
@@ -478,11 +507,15 @@ def main():
         assert label == 'Owner health from bob'
         facts = json.loads(facts)
         assert facts['kind'] == 'health'
-        assert facts['version'] == os.environ['TRIAL_CORE_RELEASE'].removeprefix('v')
-        assert facts['protocol'] == bob.identity[1]
+        assert facts['version'] == '0.24.0'
+        assert facts['protocol'] == bob.identity[1] == 95
         assert facts['storage']['db_bytes'] > 0 and facts['service_failures'] == []
         print('Bob health facts arrived in the admin Thread over SSH', flush=True)
 
 
 if __name__ == '__main__':
-    main()
+    if sys.argv[1:] == ['--health']:
+        health()
+    else:
+        assert not sys.argv[1:]
+        main()

@@ -215,7 +215,13 @@ fn valid_health_version(version: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b".+-".contains(&b))
 }
 
-fn parse_core_version(line: &[u8]) -> Option<(&str, u32)> {
+#[derive(Debug, Deserialize, PartialEq, serde::Serialize)]
+struct HealthVersion<'a> {
+    version: &'a str,
+    protocol: u32,
+}
+
+fn parse_core_version(line: &[u8]) -> Option<HealthVersion<'_>> {
     let line = std::str::from_utf8(line)
         .ok()?
         .trim_end_matches(['\r', '\n']);
@@ -229,7 +235,10 @@ fn parse_core_version(line: &[u8]) -> Option<(&str, u32)> {
     {
         return None;
     }
-    Some((version, protocol.parse().ok()?))
+    Some(HealthVersion {
+        version,
+        protocol: protocol.parse().ok()?,
+    })
 }
 
 async fn collect(c: &Config) -> Result<Value> {
@@ -258,11 +267,21 @@ async fn collect(c: &Config) -> Result<Value> {
     let mut cmd = Command::new(&c.shellboy);
     cmd.arg("--version");
     let version = exchange(cmd, b"", 128).await?;
-    let (version, protocol) = parse_core_version(&version).ok_or("invalid local version")?;
-    Ok(
-        json!({"kind":"health", "version":version, "protocol":protocol,
-             "storage":facts, "service_failures":failures}),
-    )
+    let version = parse_core_version(&version).ok_or("invalid local version")?;
+    #[derive(serde::Serialize)]
+    struct Report<'a> {
+        kind: &'static str,
+        #[serde(flatten)]
+        core: HealthVersion<'a>,
+        storage: serde_json::Map<String, Value>,
+        service_failures: Vec<Value>,
+    }
+    Ok(json!(Report {
+        kind: "health",
+        core: version,
+        storage: facts,
+        service_failures: failures
+    }))
 }
 
 fn fields(value: &Value, keys: &[&str]) -> bool {
@@ -271,13 +290,16 @@ fn fields(value: &Value, keys: &[&str]) -> bool {
         .is_some_and(|map| map.len() == keys.len() && keys.iter().all(|key| map.contains_key(*key)))
 }
 
+fn valid_health_facts(m: &Value) -> bool {
+    HealthVersion::deserialize(m).is_ok_and(|facts| valid_health_version(facts.version))
+}
+
 async fn receive_health(c: &Config, m: Value) -> Result<Value> {
     if !fields(
         &m,
         &["kind", "version", "protocol", "storage", "service_failures"],
     ) || m["kind"] != "health"
-        || !m["version"].as_str().is_some_and(valid_health_version)
-        || m["protocol"].as_u64().is_none()
+        || !valid_health_facts(&m)
         || !m["storage"].as_object().is_some_and(|s| {
             s.iter()
                 .all(|(k, v)| STORAGE.contains(&k.as_str()) && v.as_u64().is_some())
@@ -884,13 +906,30 @@ mod tests {
     fn core_version_line_yields_separate_health_facts() {
         assert_eq!(
             parse_core_version(b"shellboy 0.24.0 (protocol 95)\n"),
-            Some(("0.24.0", 95))
+            Some(HealthVersion {
+                version: "0.24.0",
+                protocol: 95
+            })
         );
         assert_eq!(
             parse_core_version(b"shellboy 1.2.3-rc.1+build (protocol 101)\r\n"),
-            Some(("1.2.3-rc.1+build", 101))
+            Some(HealthVersion {
+                version: "1.2.3-rc.1+build",
+                protocol: 101
+            })
         );
         assert!(!valid_health_version("shellboy 0.24.0 (protocol 95)"));
+    }
+
+    #[test]
+    fn health_facts_round_trip_and_reject_protocol_outside_core_range() {
+        let facts = parse_core_version(b"shellboy 0.24.0 (protocol 95)\n").unwrap();
+        let encoded = json!(facts);
+        assert_eq!(encoded, json!({"version":"0.24.0", "protocol":95}));
+        assert!(valid_health_facts(&encoded));
+        assert!(!valid_health_facts(
+            &json!({"version":"0.24.0", "protocol":4294967296_u64})
+        ));
     }
 
     #[test]
