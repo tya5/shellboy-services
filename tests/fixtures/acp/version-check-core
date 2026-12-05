@@ -15,8 +15,8 @@ fi
 case "$2" in
   refused|*/refused)
     newer=$((protocol + 1))
-    printf '{"protocol_version":%s,"ok":false,"error":{"code":"protocol_mismatch","message":"Wire versions: CLI %s, owner %s","hint":"Matching-build remedy: choose %s or %s","details":{"client_protocol_version":%s,"owner_protocol_version":%s,"older_side":"client","request_may_have_been_applied":false}}}\n' \
-      "$newer" "$protocol" "$newer" "$newer" "$protocol" "$protocol" "$newer"
+    printf '{"protocol_version":%s,"ok":false,"error":{"code":"protocol_mismatch","message":"%s","hint":"%s","details":{"client_protocol_version":%s,"owner_protocol_version":%s,"older_side":"client","request_may_have_been_applied":false}}}\n' \
+      "$newer" "$FIXTURE_REFUSAL" "$FIXTURE_REMEDY" "$protocol" "$newer"
     exit 1 ;;
   */skew) printf '{"protocol_version":%s,"ok":true,"result":{}}\n' "$((protocol + 1))" ;;
   */absent) printf '{"protocol_version":%s,"ok":false,"error":{"code":"app_not_running"}}\n' "$protocol"; exit 1 ;;

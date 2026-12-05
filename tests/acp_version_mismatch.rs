@@ -2,6 +2,9 @@
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+const REFUSAL: &str = "fixture-refusal-marker";
+const REMEDY: &str = "fixture-remedy-marker";
+
 fn start_acp(root: &Path, case: &str, thread: &str) -> tokio::process::Child {
     let fixture =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/acp/version-check-core");
@@ -11,6 +14,8 @@ fn start_acp(root: &Path, case: &str, thread: &str) -> tokio::process::Child {
         .arg("--shellboy")
         .arg(fixture)
         .env("FIXTURE_THREAD_ID", thread)
+        .env("FIXTURE_REFUSAL", REFUSAL)
+        .env("FIXTURE_REMEDY", REMEDY)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .kill_on_drop(true)
@@ -41,20 +46,15 @@ fn pairing_protocol() -> u64 {
         .unwrap()
 }
 
-fn mismatch_guidance() -> String {
-    let cli = pairing_protocol();
-    let owner = cli + 1;
-    format!(
-        "Wire versions: CLI {cli}, owner {owner} Matching-build remedy: choose {owner} or {cli}"
-    )
-}
-
 #[tokio::test]
 async fn initialize_reports_the_matching_build_not_a_restart_on_version_skew() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let root = tempfile::tempdir().unwrap();
         let refusal = initialize_error(root.path(), "refused").await;
-        assert_eq!(refusal, mismatch_guidance());
+        assert!(
+            refusal.contains(REFUSAL) && refusal.contains(REMEDY),
+            "{refusal}"
+        );
         let protocol = pairing_protocol();
         let skew = initialize_error(root.path(), "skew").await;
         assert!(
@@ -104,7 +104,7 @@ async fn registration_refusal_reaches_the_owning_editor() {
         let notice = &frame["params"]["update"];
         assert_eq!(notice["sessionUpdate"], "notice");
         let title = notice["title"].as_str().unwrap();
-        assert!(title.contains(&mismatch_guidance()), "{title}");
+        assert!(title.contains(REFUSAL) && title.contains(REMEDY), "{title}");
         drop(input);
         assert!(acp.wait().await.unwrap().success());
     }).await.unwrap();

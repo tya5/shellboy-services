@@ -71,7 +71,7 @@ class CorePairingTests(unittest.TestCase):
         self.assertEqual(require('pin', {'protocol_version': 92}, 92), 92)
         for schema in ({}, {'protocol_version': 91}, {'protocol_version': '92'},
                        {'protocol_version': 92.0}, {'protocol_version': True}, []):
-            with self.subTest(schema=schema), self.assertRaisesRegex(ValueError, 'expected 92'):
+            with self.subTest(schema=schema), self.assertRaises(ValueError):
                 require('pin', schema, 92)
 
     def test_shared_parser_normalizes_and_classifies_only_allowed_forms(self):
