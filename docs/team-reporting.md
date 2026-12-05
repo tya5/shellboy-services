@@ -10,7 +10,8 @@ config containing `shellboy`, `data_dir`, `thread` (the admin Thread), and
 destination. See [transport](team-transport.md) for key and host boundaries.
 
 Each successful sample confirms the sender's `status` call, includes the local
-Core and protocol versions and selected numeric storage facts, and lists
+Core `version` (for example, `0.24.0`) and numeric `protocol` (for example, `95`)
+as separate facts, includes selected numeric storage facts, and lists
 configured services currently disabled with a failed or unexpected-exit latest
 execution. It does not forward notice text, commands, paths, shell output,
 Thread content, or credentials. A disabled service with a stopped execution

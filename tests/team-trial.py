@@ -478,7 +478,8 @@ def main():
         assert label == 'Owner health from bob'
         facts = json.loads(facts)
         assert facts['kind'] == 'health'
-        assert facts['version'] == f"shellboy {os.environ['TRIAL_CORE_RELEASE'].removeprefix('v')}"
+        assert facts['version'] == os.environ['TRIAL_CORE_RELEASE'].removeprefix('v')
+        assert facts['protocol'] == bob.identity[1]
         assert facts['storage']['db_bytes'] > 0 and facts['service_failures'] == []
         print('Bob health facts arrived in the admin Thread over SSH', flush=True)
 
