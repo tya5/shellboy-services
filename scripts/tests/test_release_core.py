@@ -65,14 +65,20 @@ class CorePairingTests(unittest.TestCase):
     def test_executes_guarded_contract_discovery_and_requires_exact_output(self):
         require = GUARD['require_binary_contract']
         for output in ('1\n', '2\n', '1.0\n', '1\nignored\n'):
-            def run(argv, *, text):
+            def run(argv, **options):
                 self.assertEqual(argv[0], 'exact-core')
-                args = argv[1:]
-                index = args.index('--require-cli-contract')
-                self.assertEqual(args[index + 1], '1')
-                self.assertEqual(args[:index] + args[index + 2:], ['protocol', 'cli-contract'])
-                self.assertTrue(text)
-                return output
+                args = iter(argv[1:])
+                contracts, command = [], []
+                for arg in args:
+                    name, separator, value = arg.partition('=')
+                    if name == '--require-cli-contract':
+                        contracts.append(int(value if separator else next(args)))
+                    else:
+                        command.append(arg)
+                self.assertEqual(contracts, [1])
+                self.assertEqual(command, ['protocol', 'cli-contract'])
+                return output if any(options.get(key) for key in
+                    ('text', 'encoding', 'universal_newlines', 'errors')) else output.encode()
             if output == '1\n':
                 require('exact-core', 1, run=run)
             else:

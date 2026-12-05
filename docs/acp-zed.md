@@ -18,13 +18,27 @@ ACP ブリッジはプロジェクトのディレクトリに Thread を作成�
 
 ## Core CLI dependency
 
-ACP uses `status --limit 1` for owner readiness. It depends on the documented
-flags, stdin, and JSON receipts for Thread and session selection, model and
-config reads, editor-layer registration, image attachments, prompt and Ask
-writes, Turn interruption, and event and History reads. In particular, it
-uses registration and operation IDs, explicit refusal versus uncertain outcome,
-and event and History cursors. The CLI contract covers these behaviors; the
-native IPC number in a receipt does not qualify it for use by ACP.
+Every child uses the selected `--data-dir` and the exact `--require-cli-contract`.
+This is the CLI surface ACP consumes; the native IPC number in a successful
+receipt is not an ACP admission check.
+
+| CLI commands | Inputs and results ACP depends on |
+| --- | --- |
+| `status --limit 1` | Owner readiness; distinguish `app_not_running`, contract refusal, and native owner mismatch. |
+| `thread create --cwd`, `thread list --cwd --limit 32`, `thread get --thread` | Thread IDs, cwd, names and timestamps for session selection; list cursor and current model. |
+| `model list --thread`, `thread set --thread THREAD --model=CONNECTION/MODEL`, `config get` | Model names and confirmed model selection; loaded `limits.draft_bytes` to bound editor references. |
+| `layer add` / `layer remove` | Exact Thread, owner and layer ID; accepted add supplies `layer.registration_id`, and remove targets that registration and confirms `removed`. |
+| `attachment add --thread --kind image --path`, `message send --thread --sender-label --text-stdin` | Owner admission of images, typed attachment refusal, exact prompt stdin and editor attribution. Send receipt identifies the admitted prompt so ACP can follow or cancel it. |
+| `message get --message`, `message cancel --message`, `turn get --turn`, `turn interrupt --turn` | Exact pending message and Turn identity, admission/cancellation status, Turn lifecycle and saved end-message node. An already-ended Turn can refuse interruption with `invalid_state`. |
+| `message list --asked-by-thread --to human --awaiting`, `message reply --message --text-stdin` | Page cursor, exact Ask state and ID; reply uses `--operation-id` to correlate settlement with the original write. |
+| `events wait --thread --timeout-ms 30000` | Resume with `--change-cursor`. Prompt watch adds `--text --output`; consumes `changed`, `text` and `resync_required` for reconciliation, with `live_text` deltas/gaps, `attempt_ends` (including `not_adopted`), and `output` hints scoped to the Thread. The Ask watch uses change hints without text/output. |
+| `usage get --attempt`, `shell get --execution`, `shell read --execution --limit-bytes 16384` | Attempt's Thread/Turn, shell execution identity and state, output text, `raw_bytes`, `output_complete` and cursor for bounded continuation. |
+| `history window --thread --before 63 --after 0`, `history read --node` | Window rows, node/order and Turn provenance, user/assistant excerpts and execution IDs. Replay uses `--excerpt-chars 2048`. Saved end messages use `--end-message-only --limit-bytes` (65536 live, 8192 replay); Ask bodies use `--limit-bytes 65536`. |
+
+ACP consumes the JSON `ok`/`result`/`error` receipt and typed error facts.
+A definite refusal, including version mismatch with
+`request_may_have_been_applied: false`, is not a lost or malformed receipt.
+An uncertain write is not treated as successful, rolled back, or retried.
 
 ## Configure / 設定
 
