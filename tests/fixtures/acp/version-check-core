@@ -2,6 +2,24 @@
 set -eu
 [ "$1" = --data-dir ] || exit 2
 IFS= read -r protocol < "$(dirname "$0")/../../../.github/acp-core-protocol.txt"
+if [ "${2##*/}" = attachments ]; then
+  emit() { printf '{"protocol_version":%s,%s}\n' "$protocol" "$1"; }
+  case "$3 $4" in
+    'status --limit') emit '"ok":true,"result":{}' ;;
+    'thread create') emit "\"ok\":true,\"result\":{\"thread_id\":\"$FIXTURE_THREAD_ID\"}" ;;
+    'model list') emit '"ok":true,"result":{"models":[]}' ;;
+    'events wait') emit '"ok":true,"result":{"status":"timeout","change_cursor":"fixture-cursor"}' ;;
+    'message send')
+      dir=$2
+      shift 4
+      printf '%s\n' "$@" >> "$dir/send-argv"
+      cat >> "$dir/send-stdin"
+      emit '"ok":false,"error":{"code":"input_limit","message":"Mock owner refused attachment batch","details":{"limit_bytes":1}}'
+      exit 1 ;;
+    *) exit 2 ;;
+  esac
+  exit 0
+fi
 if [ "${2##*/}" = layer ]; then
   case "$3 $4" in
     'status --limit') printf '{"protocol_version":%s,"ok":true,"result":{}}\n' "$protocol" ;;
