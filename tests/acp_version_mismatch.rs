@@ -34,19 +34,28 @@ async fn initialize_error(root: &Path, case: &str) -> String {
     reply["error"]["message"].as_str().unwrap().into()
 }
 
+fn pairing_protocol() -> u64 {
+    include_str!("../.github/acp-core-protocol.txt")
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+fn mismatch_guidance() -> String {
+    let cli = pairing_protocol();
+    let owner = cli + 1;
+    format!(
+        "Wire versions: CLI {cli}, owner {owner} Matching-build remedy: choose {owner} or {cli}"
+    )
+}
+
 #[tokio::test]
 async fn initialize_reports_the_matching_build_not_a_restart_on_version_skew() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let root = tempfile::tempdir().unwrap();
         let refusal = initialize_error(root.path(), "refused").await;
-        assert_eq!(
-            refusal,
-            "Wire versions: CLI 91, owner 92 Matching-build remedy: choose 92 or 91"
-        );
-        let protocol: u64 = include_str!("../.github/acp-core-protocol.txt")
-            .trim()
-            .parse()
-            .unwrap();
+        assert_eq!(refusal, mismatch_guidance());
+        let protocol = pairing_protocol();
         let skew = initialize_error(root.path(), "skew").await;
         assert!(
             skew.contains(&protocol.to_string())
@@ -95,7 +104,7 @@ async fn registration_refusal_reaches_the_owning_editor() {
         let notice = &frame["params"]["update"];
         assert_eq!(notice["sessionUpdate"], "notice");
         let title = notice["title"].as_str().unwrap();
-        assert!(title.contains("Wire versions: CLI 91, owner 92") && title.contains("Matching-build remedy: choose 92 or 91"), "{title}");
+        assert!(title.contains(&mismatch_guidance()), "{title}");
         drop(input);
         assert!(acp.wait().await.unwrap().success());
     }).await.unwrap();

@@ -3,6 +3,8 @@ import json
 import sys
 from pathlib import Path
 
+protocol = int((Path(__file__).resolve().parents[3] / '.github/acp-core-protocol.txt').read_text())
+
 ask = '00000000-0000-0000-0000-000000000003'
 other = '00000000-0000-0000-0000-000000000007'
 old = '00000000-0000-0000-0000-000000000008'
@@ -59,4 +61,4 @@ elif data.name == 'bob':
         raise AssertionError(args)
 else:
     raise AssertionError(data)
-print(json.dumps({'ok': True, 'protocol_version': 89, 'result': result}))
+print(json.dumps({'ok': True, 'protocol_version': protocol, 'result': result}))

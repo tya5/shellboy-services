@@ -14,7 +14,9 @@ fi
 [ "$#" -eq 5 ] && [ "$3 $4 $5" = 'status --limit 1' ] || exit 2
 case "$2" in
   refused|*/refused)
-    printf '%s\n' '{"protocol_version":92,"ok":false,"error":{"code":"protocol_mismatch","message":"Wire versions: CLI 91, owner 92","hint":"Matching-build remedy: choose 92 or 91","details":{"client_protocol_version":91,"owner_protocol_version":92,"older_side":"client","request_may_have_been_applied":false}}}'
+    newer=$((protocol + 1))
+    printf '{"protocol_version":%s,"ok":false,"error":{"code":"protocol_mismatch","message":"Wire versions: CLI %s, owner %s","hint":"Matching-build remedy: choose %s or %s","details":{"client_protocol_version":%s,"owner_protocol_version":%s,"older_side":"client","request_may_have_been_applied":false}}}\n' \
+      "$newer" "$protocol" "$newer" "$newer" "$protocol" "$protocol" "$newer"
     exit 1 ;;
   */skew) printf '{"protocol_version":%s,"ok":true,"result":{}}\n' "$((protocol + 1))" ;;
   */absent) printf '{"protocol_version":%s,"ok":false,"error":{"code":"app_not_running"}}\n' "$protocol"; exit 1 ;;
