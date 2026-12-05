@@ -1579,7 +1579,9 @@ for line in sys.stdin:
         by_kind = {ref['kind']: ref for ref in refs}
         assert by_kind.keys() == {'file', 'image'}, refs
         assert len({ref['source_node_id'] for ref in refs}) == 1, refs
-        body = cli('history', 'read', '--node', refs[0]['source_node_id'])
+        # A bare --node selects record lookup, not the body read.
+        body = cli('history', 'read', '--node', refs[0]['source_node_id'], '--limit-bytes', '65536')
+        assert body['kind'] == 'user', body
         assert body['text'] == 'ACP screenshot fixture', body
         assert body['provenance']['sender'] == {'kind': 'external_cli', 'label': 'Zed'}, body
         for kind, payload in [('file', binary), ('image', png)]:
