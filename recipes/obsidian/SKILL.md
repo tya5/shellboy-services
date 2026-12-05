@@ -24,7 +24,8 @@ configure existing Obsidian plugins or sync; they may react to an approved edit.
 ## Prerequisites
 
 - Shellboy Core v0.19.0 or later with `docs source` and `docs search`. Use the
-  intended local Shellboy configuration, not an unrelated owner's config.
+  intended running local owner, its data directory, and its configuration. Do
+  not use another owner's data directory or configuration.
 - The official [Obsidian CLI](https://help.obsidian.md/cli), registered from
   **Settings > General > Command line interface** by the person. Obsidian
   [introduced the CLI in desktop 1.12.4](https://obsidian.md/changelog/2026-02-27-desktop-v1.12.4/);
@@ -40,7 +41,7 @@ configure existing Obsidian plugins or sync; they may react to an approved edit.
 ## Questions to ask the person
 
 1. Which Thread, exact vault name or ID, and absolute vault path should be used?
-   Which local Shellboy config may be edited to add or remove a Docs source?
+   Which running Shellboy owner and config may be used to add or remove a Docs source?
 2. Which folders and notes are approved to read, and which are off-limits? May
    matching paths, excerpts, or opened note content enter the Thread and its
    model context? Default to a dedicated approved subfolder rather than the
@@ -77,14 +78,14 @@ configure existing Obsidian plugins or sync; they may react to an approved edit.
    flag scopes the Docs lookup, not the CLI or shell's file permissions.
 
    ```sh
-   shellboy --config '/absolute/path/config.toml' docs source add --name obsidian-shared --path '/absolute/path/Recipe Test/Shared'
-   shellboy --config '/absolute/path/config.toml' docs list --source obsidian-shared
-   shellboy --config '/absolute/path/config.toml' docs search --source obsidian-shared --query 'recipe-canary'
+   shellboy --data-dir '/absolute/path/to/owner-data' --config '/absolute/path/config.toml' docs source add --name obsidian-shared --path '/absolute/path/Recipe Test/Shared'
+   shellboy --data-dir '/absolute/path/to/owner-data' --config '/absolute/path/config.toml' docs list --source obsidian-shared
+   shellboy --data-dir '/absolute/path/to/owner-data' --config '/absolute/path/config.toml' docs search --source obsidian-shared --query 'recipe-canary'
    ```
 
    For disjoint approved folders, use separate source names and roots. Avoid
    `docs index` and `rag` in this recipe. To read a Docs match, use the result's
-   `owner_read` command with the same selected configuration.
+   `owner_read` command for the same owner; keep its data-directory argument.
 4. **Optional write, only with approval:** In the disposable note, confirm
    `## Scratch` exists once and the inserted line is not present. Check local
    `obsidian help append` with `heading=` on the recorded version. Run
@@ -97,11 +98,17 @@ configure existing Obsidian plugins or sync; they may react to an approved edit.
 
 ## Verification
 
-- **Not tried.** The macOS app bundle located on the authoring host reports
-  installer version 1.1.16 and the official CLI was not on `PATH`. No app launch,
-  installation, vault access, or end-to-end run was performed. The command
-  examples target the official desktop 1.15.0 documentation boundary for heading
-  edits, not a tested CLI version.
+- **Scripted Docs verification:** On macOS 26.3.1 (arm64), a development build
+  of Core 0.23.0 (IPC 92, commit `b5acf59f546cd7d717b468621ca8f3c5ede949be`)
+  ran with a disposable owner and synthetic Markdown. Source add, list, scoped
+  keyword search, and source removal passed. Search returned `obsidian-shared/Check.md`
+  from the approved `Shared` folder, not the sibling note containing the same marker.
+  After removal the source registry was empty and both notes remained.
+- **Obsidian desktop: not yet verified.** No official Obsidian CLI version was
+  tried. The app was not launched and vault search, note open, and heading
+  append were not exercised. The heading example uses syntax documented for
+  desktop 1.15.0, not a tested CLI version. The real-machine check is tracked
+  in [Services #19](https://github.com/tya5/shellboy-services/issues/19).
 - With the disposable vault, check that `version` succeeds and the scoped
   Obsidian and Docs searches both find `Check.md`. Verify the exact path in each
   result; if either fails or exposes an unexpected folder, stop and check the
@@ -117,8 +124,8 @@ configure existing Obsidian plugins or sync; they may react to an approved edit.
 Unregister only the source created for this recipe, using the same config:
 
 ```sh
-shellboy --config '/absolute/path/config.toml' docs source remove --name obsidian-shared
-shellboy --config '/absolute/path/config.toml' docs source list
+shellboy --data-dir '/absolute/path/to/owner-data' --config '/absolute/path/config.toml' docs source remove --name obsidian-shared
+shellboy --data-dir '/absolute/path/to/owner-data' --config '/absolute/path/config.toml' docs source list
 ```
 
 Confirm the source is gone. The vault and any approved note edits remain; do not
