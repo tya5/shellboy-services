@@ -38,7 +38,7 @@ impl std::error::Error for PullEpochExpired {}
 
 enum Lane {
     Empty,
-    Open(Pipe),
+    Open(Box<Pipe>),
     CleanupUnconfirmed,
 }
 
@@ -54,7 +54,7 @@ impl Lane {
         let Self::Open(pipe) = std::mem::replace(self, Self::CleanupUnconfirmed) else {
             return Err(io::Error::other(RelayCleanupUnconfirmed));
         };
-        let joined = join(pipe);
+        let joined = join(*pipe);
         joined
             .await
             .map_err(|_| io::Error::other(RelayCleanupUnconfirmed))?;
@@ -79,8 +79,8 @@ impl Client {
             key: HandlerKey { connection, token },
             program: program.to_owned(),
             cwd: None,
-            pull: Mutex::new(Lane::Open(Pipe::spawn(program)?)),
-            writes: Mutex::new(Lane::Open(Pipe::spawn(program)?)),
+            pull: Mutex::new(Lane::Open(Box::new(Pipe::spawn(program)?))),
+            writes: Mutex::new(Lane::Open(Box::new(Pipe::spawn(program)?))),
         })
     }
 
@@ -108,7 +108,7 @@ impl Client {
             slot.retire().await?;
         }
         if matches!(*slot, Lane::Empty) {
-            *slot = Lane::Open(self.open_pipe()?);
+            *slot = Lane::Open(Box::new(self.open_pipe()?));
         }
         let Lane::Open(pipe) = &mut *slot else {
             return Err(io::Error::other(RelayCleanupUnconfirmed));
@@ -424,7 +424,7 @@ mod tests {
                 connection: "fixture".into(),
                 token: "fixture-key".into(),
             },
-            pull: Mutex::new(Lane::Open(Pipe::start(&mut command)?)),
+            pull: Mutex::new(Lane::Open(Box::new(Pipe::start(&mut command)?))),
             writes: Mutex::new(Lane::Empty),
         };
         let deadline = Duration::from_secs(15);
@@ -445,7 +445,7 @@ mod tests {
         };
         let Pipe {
             mut child, input, ..
-        } = pipe;
+        } = *pipe;
         drop(input);
         let status = tokio::time::timeout(deadline, child.wait()).await??;
         assert!(status.success(), "relay fixture: {status}");
@@ -502,7 +502,7 @@ async fn failed_relay_join_cannot_admit_a_successor() {
             token: "fixture".into(),
         },
         pull: Mutex::new(Lane::Empty),
-        writes: Mutex::new(Lane::Open(pipe)),
+        writes: Mutex::new(Lane::Open(Box::new(pipe))),
     };
     let error = client
         .writes

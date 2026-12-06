@@ -51,15 +51,15 @@ async fn run_with_session_budget(
     let mut pull = Box::pin(owner.wait(None));
     let mut refused_pull = None;
     loop {
-        if jobs.is_empty() {
-            if let Some(error) = refused_pull.take() {
-                for lane in threads.into_values() {
-                    if let Some(session) = lane.session {
-                        session.shutdown().await?;
-                    }
+        if jobs.is_empty()
+            && let Some(error) = refused_pull.take()
+        {
+            for lane in threads.into_values() {
+                if let Some(session) = lane.session {
+                    session.shutdown().await?;
                 }
-                return Err(error);
             }
+            return Err(error);
         }
         tokio::select! {
             biased;
