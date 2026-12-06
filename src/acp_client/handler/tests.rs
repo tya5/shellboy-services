@@ -282,6 +282,7 @@ async fn check_reports_handshake_without_session_or_prompt() {
             protocol_supported,
             auth,
             capabilities,
+            launch_failure: None,
         } = report
         else {
             panic!("expected handshake")
@@ -483,4 +484,30 @@ async fn reply_check_reports_correlated_prompt_refusal_once() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn missing_agent_reports_typed_handshake_failure() {
+    let root = tempfile::tempdir().unwrap();
+    let argv = [root.path().join("absent-agent").into_os_string()];
+    let owner = FakeOwner::default();
+    let receipt = run_check(&owner, None, "missing", Launch::new(&argv, &[]), pending())
+        .await
+        .unwrap();
+    assert_eq!(receipt, CheckReply::Reported);
+    let checks = owner.checks.lock().unwrap();
+    assert!(matches!(
+        &checks[..],
+        [(
+            _,
+            CheckReport::Handshake {
+                launchable: false,
+                protocol_supported: false,
+                launch_failure: Some(LaunchFailure::NotFound),
+                ..
+            }
+        )]
+    ));
+    let report = serde_json::to_string(&checks[0].1).unwrap();
+    assert!(!report.contains("absent-agent"));
 }
