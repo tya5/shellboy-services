@@ -418,6 +418,27 @@ pub async fn refuse_turn(owner: &impl HandlerClient, attempt: &str) -> io::Resul
     }
 }
 
+#[derive(Debug)]
+struct MissingPromptTerminal;
+
+impl std::fmt::Display for MissingPromptTerminal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ACP prompt exchange ended without a terminal response")
+    }
+}
+impl std::error::Error for MissingPromptTerminal {}
+
+fn prompt_response_error(error: io::Error) -> io::Error {
+    if error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<super::wire::UnsentPrompt>())
+    {
+        error
+    } else {
+        io::Error::other(MissingPromptTerminal)
+    }
+}
+
 /// Drive one already-open session. The caller owns process cleanup on error and
 /// must not send the same prompt again after an ambiguous result.
 pub async fn run_prompt(
@@ -448,7 +469,7 @@ pub async fn run_prompt(
                 cancel_and_settle(agent).await?;
                 break "cancelled".into();
             }
-            event = agent.next_event() => event?,
+            event = agent.next_event() => event.map_err(prompt_response_error)?,
         };
         let updates = match event {
             Event::Finished { reason } => break reason,
@@ -529,7 +550,7 @@ fn check_append_attempt(reply: AppendReply, attempt: &str) -> io::Result<bool> {
 
 async fn cancel_and_settle(agent: &mut Agent) -> io::Result<()> {
     agent.cancel()?;
-    match agent.next_event().await? {
+    match agent.next_event().await.map_err(prompt_response_error)? {
         Event::Finished { .. } | Event::Refused => Ok(()),
         _ => Err(io::Error::other("Unexpected ACP event after cancellation")),
     }
