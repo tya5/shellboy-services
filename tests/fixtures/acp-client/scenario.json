@@ -1,0 +1,19 @@
+{
+  "savedSessionId": "saved-fixture-session",
+  "replay": [
+    {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "Old question"}},
+    {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Old answer"}}
+  ],
+  "prompts": {
+    "scripted": [
+      {"update": {"sessionUpdate": "plan", "entries": [{"content": "Report fixture", "priority": "medium", "status": "in_progress"}]}},
+      {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "First "}}},
+      {"update": {"sessionUpdate": "tool_call", "toolCallId": "fixture-call", "title": "Fixture tool", "kind": "other", "status": "pending"}},
+      {"permission": {"toolCall": {"toolCallId": "fixture-call"}, "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}]}},
+      {"update": {"sessionUpdate": "tool_call_update", "toolCallId": "fixture-call", "status": "completed", "content": [{"type": "content", "content": {"type": "text", "text": "Fixture result"}}]}},
+      {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "last"}}}
+    ],
+    "identity": [{"thread_identity": true}],
+    "quiet": [{"quiet": true}]
+  }
+}

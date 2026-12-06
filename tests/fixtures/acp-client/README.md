@@ -1,0 +1,29 @@
+# Fake ACP agent for handler tests
+
+Run `python -B tests/fixtures/acp-client/fake_agent.py` with
+`SHELLBOY_FAKE_ACP_SCRIPT` pointing to a JSON scenario file such as
+[`scenario.json`](scenario.json). The peer uses ACP v1 JSON-RPC, one UTF-8 JSON
+object per line on stdin/stdout. No network, agent installation, credentials, or
+Core executable are needed. The fixture does not execute tool calls or CLI
+commands; it emits scripted protocol facts only.
+
+- `initialize` advertises `loadSession`. ACP v1 carries `configOptions` in
+  session responses, not as an initialize capability. `session/new` and
+  `session/load` expose one model selector; `session/set_config_option` selects
+  an allowed value while idle.
+- `savedSessionId` optionally makes a synthetic session loadable in a fresh
+  process. `replay` is the sequence of updates sent before a load response.
+- `prompts` maps exact concatenated text blocks to sequences of actions. An
+  `update` emits its supplied text, tool-call, tool-call-update, or plan
+  payload. A `permission` sends the supplied `toolCall` and `options` as an
+  ACP request and pauses until the client selects an offered option or
+  cancels. The scenario, not that selected option, determines subsequent
+  simulated tool updates. `thread_identity` echoes only `SHELLBOY_THREAD_ID`
+  as a text chunk (empty if unset). A final `quiet` leaves the request pending
+  without any further output until `session/cancel` returns `cancelled` on the
+  original prompt. Use only the `quiet` action for a wholly silent prompt.
+
+Run the fixture's subprocess tests with
+`python -B -m unittest discover -s scripts/tests -p test_fake_acp_agent.py`.
+The existing CI script-test discovery also picks them up; this fixture does not
+implement the Services handler or depend on that handler landing.

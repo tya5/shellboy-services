@@ -1,0 +1,179 @@
+"""Scripted ACP v1 stdio peer. No tools, subprocesses, credentials or network."""
+
+import json
+import os
+from pathlib import Path
+import sys
+
+SCRIPT_ENV = "SHELLBOY_FAKE_ACP_SCRIPT"
+THREAD_ENV = "SHELLBOY_THREAD_ID"
+MODELS = {"fake-small": "Fake Small", "fake-large": "Fake Large"}
+UPDATE_KINDS = {"agent_message_chunk", "user_message_chunk", "tool_call", "tool_call_update", "plan"}
+
+
+def emit(**frame):
+    print(json.dumps({"jsonrpc": "2.0", **frame}), flush=True)
+
+
+def result(request, **value):
+    emit(id=request, result=value)
+
+
+def error(request, code, message):
+    emit(id=request, error={"code": code, "message": message})
+
+
+def update(session, content):
+    emit(method="session/update", params={"sessionId": session, "update": content})
+
+
+def options(model):
+    return [{
+        "id": "model", "name": "Model", "category": "model", "type": "select",
+        "currentValue": model,
+        "options": [{"value": key, "name": label} for key, label in MODELS.items()],
+    }]
+
+
+def read_script(path):
+    script = json.loads(Path(path).read_text(encoding="utf-8"))
+    for content in script.get("replay", []):
+        if content["sessionUpdate"] not in UPDATE_KINDS:
+            raise ValueError("unknown replay update")
+    for steps in script["prompts"].values():
+        for index, step in enumerate(steps):
+            if len(step) != 1:
+                raise ValueError("a step must have exactly one action")
+            if "update" in step and step["update"]["sessionUpdate"] in UPDATE_KINDS:
+                continue
+            if step == {"thread_identity": True} or "permission" in step:
+                continue
+            if step == {"quiet": True} and index == len(steps) - 1:
+                continue
+            raise ValueError("unknown step or nonfinal quiet step")
+    return script
+
+
+class Agent:
+    def __init__(self, script):
+        self.script = script
+        self.sessions = {}
+        self.active = {}
+        self.permissions = {}
+        self.serial = 0
+        self.initialized = False
+
+    def advance(self, session):
+        request, steps = self.active[session]
+        for step in steps:
+            if "update" in step:
+                update(session, step["update"])
+            elif "thread_identity" in step:
+                update(session, {"sessionUpdate": "agent_message_chunk", "content": {
+                    "type": "text", "text": os.environ.get(THREAD_ENV, ""),
+                }})
+            elif "permission" in step:
+                self.serial += 1
+                permission_id = f"fake-permission-{self.serial}"
+                permission = step["permission"]
+                self.permissions[permission_id] = (session, {opt["optionId"] for opt in permission["options"]})
+                emit(id=permission_id, method="session/request_permission", params={
+                    **permission, "sessionId": session,
+                })
+                return
+            else:  # quiet: leave the prompt pending while stdin continues to be serviced
+                return
+        del self.active[session]
+        result(request, stopReason="end_turn")
+
+    def cancel(self, session):
+        active = self.active.pop(session, None)
+        if active is not None:
+            for key, (pending, _) in list(self.permissions.items()):
+                if session == pending:
+                    del self.permissions[key]
+            result(active[0], stopReason="cancelled")
+
+    def permission_reply(self, frame):
+        permission = self.permissions.pop(frame.get("id"), None)
+        if permission is None:
+            return  # includes late replies after cancellation
+        session, allowed = permission
+        outcome = frame.get("result", {}).get("outcome", {})
+        if outcome.get("outcome") == "selected" and outcome.get("optionId") in allowed:
+            self.advance(session)
+        elif outcome.get("outcome") == "cancelled":
+            self.cancel(session)
+        else:
+            request, _ = self.active.pop(session)
+            error(request, -32603, "Permission request failed")
+
+    def handle(self, frame):
+        method = frame.get("method")
+        request = frame.get("id")
+        params = frame.get("params", {})
+        session = params.get("sessionId")
+        if method is None:
+            self.permission_reply(frame)
+        elif method == "session/cancel":
+            self.cancel(session)
+        elif "id" not in frame:
+            return
+        elif method == "initialize":
+            self.initialized = True
+            result(request, protocolVersion=1, agentCapabilities={"loadSession": True},
+                   agentInfo={"name": "shellboy-fake-agent", "version": "1"}, authMethods=[])
+        elif not self.initialized:
+            error(request, -32600, "Initialize first")
+        elif method == "session/new":
+            self.serial += 1
+            session = f"fake-session-{self.serial}"
+            self.sessions[session] = "fake-small"
+            result(request, sessionId=session, configOptions=options(self.sessions[session]))
+        elif method == "session/load":
+            if not session or (session not in self.sessions and session != self.script.get("savedSessionId")):
+                error(request, -32602, "Unknown saved session")
+            elif session in self.active:
+                error(request, -32602, "Session has an active prompt")
+            else:
+                self.sessions.setdefault(session, "fake-small")
+                for content in self.script.get("replay", []):
+                    update(session, content)
+                result(request, configOptions=options(self.sessions[session]))
+        elif method == "session/set_config_option":
+            model = params.get("value")
+            if session not in self.sessions or params.get("configId") != "model" or model not in MODELS:
+                error(request, -32602, "Unknown session or model option")
+            elif session in self.active:
+                error(request, -32602, "Session has an active prompt")
+            else:
+                self.sessions[session] = model
+                result(request, configOptions=options(model))
+        elif method == "session/prompt":
+            if session not in self.sessions or session in self.active:
+                error(request, -32602, "Unknown or busy session")
+                return
+            blocks = params.get("prompt", [])
+            if any(block.get("type") != "text" for block in blocks):
+                error(request, -32602, "Expected text prompt")
+                return
+            text = "".join(block["text"] for block in blocks)
+            steps = self.script["prompts"].get(text)
+            if steps is None:
+                error(request, -32602, "No script for prompt")
+                return
+            self.active[session] = (request, iter(steps))
+            self.advance(session)
+        else:
+            error(request, -32601, "Unknown method")
+
+
+if __name__ == "__main__":
+    agent = Agent(read_script(os.environ[SCRIPT_ENV]))
+    for line in sys.stdin.buffer:
+        try:
+            frame = json.loads(line)
+        except ValueError:
+            error(None, -32700, "Invalid JSON")
+            continue
+        agent.handle(frame)
