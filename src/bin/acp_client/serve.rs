@@ -83,7 +83,7 @@ async fn run_with_session_budget(
                     }
                     Work::Turn(grant) => {
                         if threads.len() >= session_budget && !threads.contains_key(&grant.thread_id) {
-                            refuse_turn(owner.clone(), &grant.attempt_id).await?;
+                            refuse_turn(&*owner, &grant.attempt_id).await?;
                             pull = Box::pin(owner.wait(None));
                             continue;
                         }
