@@ -117,6 +117,7 @@ async fn load_cancel_and_allow_on_independent_threads() {
         second.start_next().await.unwrap();
         assert!(matches!(second.next_event().await.unwrap(), Event::TextDelta(s) if s == "second-thread"));
         first.cancel().await.unwrap();
+        assert!(!first.start_next().await.unwrap());
         assert!(matches!(first.next_event().await.unwrap(), Event::Finished { reason } if reason == "cancelled"));
         first.start_next().await.unwrap();
         assert!(matches!(first.next_event().await.unwrap(), Event::TextDelta(s) if s == "first-thread"));
