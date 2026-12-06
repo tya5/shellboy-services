@@ -16,7 +16,7 @@ use tokio::{
 };
 
 // Core #612 staged relay contract. Revisit with the landed protocol number.
-const PROTOCOL_VERSION: u32 = 100;
+const PROTOCOL_VERSION: u32 = 102;
 const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Serialize)]

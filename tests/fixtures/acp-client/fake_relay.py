@@ -11,7 +11,7 @@ for line in sys.stdin.buffer:
     assert line.endswith(b"\n") and not line.endswith(b"\r\n")
     request = json.loads(line)
     assert request["command"] == "agent.turn.wait"
-    assert request["protocol_version"] == 100
+    assert request["protocol_version"] == 102
     assert request["args"] == {"handler": {"connection": "fixture", "token": "fixture-key"}}
     operation = request["operation_id"]
     result = {
@@ -24,7 +24,7 @@ for line in sys.stdin.buffer:
         "input": [],
         "attachments": [],
     }
-    reply = {"ok": True, "operation_id": operation, "protocol_version": 100, "result": result}
+    reply = {"ok": True, "operation_id": operation, "protocol_version": 102, "result": result}
     sys.stdout.buffer.write(json.dumps(reply).encode("utf-8") + b"\r\n")
     sys.stdout.buffer.flush()
 assert not paths
