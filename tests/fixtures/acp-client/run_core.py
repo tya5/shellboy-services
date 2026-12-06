@@ -64,7 +64,8 @@ def smoke(core, handler, root):
     script.write_text(json.dumps(scenario))
     argv = [str(handler), "--shellboy", str(core), "--", sys.executable, "-c",
             "import os,runpy,sys; assert 'SHELLBOY_AGENT_HANDLER_TOKEN' not in os.environ; "
-            "assert 'SHELLBOY_ORIGIN_TOKEN' not in os.environ; "
+            "keys=['SHELLBOY_'+k for k in ('INSTANCE_ID','THREAD_ID','RUN_ID','TURN_ID','EXECUTION_ID','ORIGIN_TOKEN','DATA_DIR')]; "
+            "assert all(os.environ.get(k) for k in keys) if 'SHELLBOY_THREAD_ID' in os.environ else not any(k in os.environ for k in keys); "
             "os.environ['SHELLBOY_FAKE_ACP_SCRIPT']=sys.argv[2]; "
             "os.environ['SHELLBOY_FAKE_ACP_AUDIT']=sys.argv[3]; "
             "runpy.run_path(sys.argv[1],run_name='__main__')",
