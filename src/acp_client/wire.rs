@@ -43,6 +43,14 @@ pub(super) struct Wire {
 
 impl Wire {
     pub(super) fn spawn(launch: Launch<'_>, cwd: Option<&Path>) -> io::Result<Self> {
+        Self::spawn_with_exit(launch, cwd, async { Ok(()) })
+    }
+
+    pub(super) fn spawn_with_exit(
+        launch: Launch<'_>,
+        cwd: Option<&Path>,
+        report_exit: impl std::future::Future<Output = io::Result<()>> + Send + 'static,
+    ) -> io::Result<Self> {
         let (program, args) = launch
             .argv
             .split_first()
@@ -78,7 +86,9 @@ impl Wire {
             if let Ok(exit) = &outcome {
                 let _ = observe.send(*exit);
             }
-            outcome
+            let exit = outcome?;
+            report_exit.await?;
+            Ok(exit)
         });
         Ok(Self {
             cleanup,

@@ -86,10 +86,29 @@ pub enum CheckReply {
 
 /// Transport binds the authenticated handler key. Operation IDs belong to the
 /// request envelope, not the command arguments or the delegated attempt ID.
+#[derive(Deserialize)]
+pub struct ProcessOrigin {
+    pub instance_id: String,
+    pub thread_id: String,
+    pub run_id: String,
+    pub turn_id: String,
+    pub execution_id: String,
+    pub token: String,
+}
+
 pub trait HandlerClient {
     fn wait(&self, operation: Option<&str>) -> impl Future<Output = io::Result<Work>> + Send;
-    fn observe_attempt(&self, attempt: &str)
-    -> impl Future<Output = io::Result<AttemptEnd>> + Send;
+    fn observe_attempt(
+        &self,
+        attempt: &str,
+        stop: tokio::sync::oneshot::Receiver<()>,
+    ) -> impl Future<Output = io::Result<Option<AttemptEnd>>> + Send;
+    fn issue_process(
+        &self,
+        attempt: &str,
+        launch: &str,
+    ) -> impl Future<Output = io::Result<ProcessOrigin>> + Send;
+    fn retire_process(&self, launch: &str) -> impl Future<Output = io::Result<()>> + Send;
     fn append(
         &self,
         operation: Option<&str>,
@@ -240,11 +259,13 @@ pub async fn run_reply_check(
     };
     // A rejected reservation has not reached ACP. After reservation, a lost
     // terminal response is ambiguous, even if shutdown proves the child exited.
-    let started = agent.hold_prompt(prompt).and_then(|()| agent.start_next());
-    let result = if matches!(started, Ok(true)) {
-        drive_reply_check(&mut agent, &mut cancel).await.ok()
-    } else {
-        Some(false)
+    let result = match agent.hold_prompt(prompt) {
+        Err(_) => Some(false),
+        Ok(()) => match agent.start_next() {
+            Ok(true) => drive_reply_check(&mut agent, &mut cancel).await.ok(),
+            Ok(false) => Some(false),
+            Err(_) => None,
+        },
     };
     let exit = agent.shutdown().await?;
     Ok(match result {
@@ -273,6 +294,7 @@ async fn drive_reply_check(
         match event {
             Event::TextDelta(text) => received_text |= !text.trim().is_empty(),
             Event::Finished { reason } => return Ok(reason == "end_turn" && received_text),
+            Event::Refused => return Ok(false),
             Event::Approval {
                 id,
                 automated: None,
@@ -347,6 +369,7 @@ pub async fn run_prompt(
         };
         let updates = match event {
             Event::Finished { reason } => break reason,
+            Event::Refused => break "refused".into(),
             Event::TextDelta(delta) => [Some(Update::Text { delta }), None],
             Event::ToolCall(tool) => tools.declare(tool),
             Event::ToolResult(tool) => [tools.complete(tool), None],
@@ -424,7 +447,7 @@ fn check_append_attempt(reply: AppendReply, attempt: &str) -> io::Result<bool> {
 async fn cancel_and_settle(agent: &mut Agent) -> io::Result<()> {
     agent.cancel()?;
     match agent.next_event().await? {
-        Event::Finished { .. } => Ok(()),
+        Event::Finished { .. } | Event::Refused => Ok(()),
         _ => Err(io::Error::other("Unexpected ACP event after cancellation")),
     }
 }
