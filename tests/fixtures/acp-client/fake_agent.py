@@ -133,10 +133,13 @@ class Agent:
             return
         elif method == "initialize":
             if self.script.get("quietInitialize") is True:
+                print("initialize received", file=sys.stderr, flush=True)
                 return
             self.initialized = True
             result(request, protocolVersion=1, agentCapabilities={"loadSession": True},
                    agentInfo={"name": "shellboy-fake-agent", "version": "1"}, authMethods=[])
+            if "exitAfterInitialize" in self.script:
+                sys.exit(self.script["exitAfterInitialize"])
         elif not self.initialized:
             error(request, -32600, "Initialize first")
         elif method == "session/new":
