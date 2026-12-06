@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use shellboy_cgi::acp_client::handler::RelayCleanupUnconfirmed;
 use shellboy_cgi::acp_client::handler::{
     AppendReply, AttemptEnd, AttemptObservation, CheckReply, CheckReport, FinishReply,
     HandlerClient, Outcome, ProcessOrigin, Update, Work,
@@ -25,12 +26,38 @@ struct HandlerKey {
     token: String,
 }
 
+enum Lane {
+    Empty,
+    Open(Pipe),
+    CleanupUnconfirmed,
+}
+
+impl Lane {
+    async fn retire(&mut self) -> io::Result<()> {
+        let Self::Open(pipe) = std::mem::replace(self, Self::CleanupUnconfirmed) else {
+            return Err(io::Error::other(RelayCleanupUnconfirmed));
+        };
+        self.confirm_retirement(pipe.retire()).await
+    }
+
+    async fn confirm_retirement(
+        &mut self,
+        joined: impl Future<Output = io::Result<std::process::ExitStatus>>,
+    ) -> io::Result<()> {
+        joined
+            .await
+            .map_err(|_| io::Error::other(RelayCleanupUnconfirmed))?;
+        *self = Self::Empty;
+        Ok(())
+    }
+}
+
 pub(super) struct Client {
     key: HandlerKey,
     program: OsString,
     cwd: Option<std::path::PathBuf>,
-    pull: Mutex<Option<Pipe>>,
-    writes: Mutex<Option<Pipe>>,
+    pull: Mutex<Lane>,
+    writes: Mutex<Lane>,
 }
 
 impl Client {
@@ -41,29 +68,31 @@ impl Client {
             key: HandlerKey { connection, token },
             program: program.to_owned(),
             cwd: None,
-            pull: Mutex::new(Some(Pipe::spawn(program)?)),
-            writes: Mutex::new(Some(Pipe::spawn(program)?)),
+            pull: Mutex::new(Lane::Open(Pipe::spawn(program)?)),
+            writes: Mutex::new(Lane::Open(Pipe::spawn(program)?)),
         })
     }
 
     async fn request<R: DeserializeOwned>(
         &self,
-        lane: &Mutex<Option<Pipe>>,
+        lane: &Mutex<Lane>,
         operation: Option<&str>,
         command: &str,
         args: Value,
     ) -> io::Result<R> {
         let mut slot = lane.lock().await;
-        if slot.as_ref().is_some_and(|pipe| pipe.in_flight) {
-            slot.take().expect("dirty pipe").retire().await?;
+        if matches!(&*slot, Lane::Open(pipe) if pipe.in_flight) {
+            slot.retire().await?;
         }
-        if slot.is_none() {
-            *slot = Some(self.open_pipe()?);
+        if matches!(*slot, Lane::Empty) {
+            *slot = Lane::Open(self.open_pipe()?);
         }
-        let result =
-            Self::exchange(slot.as_mut().expect("open relay"), operation, command, args).await;
-        if slot.as_ref().is_some_and(|pipe| pipe.in_flight) {
-            slot.take().expect("dirty pipe").retire().await?;
+        let Lane::Open(pipe) = &mut *slot else {
+            return Err(io::Error::other(RelayCleanupUnconfirmed));
+        };
+        let result = Self::exchange(pipe, operation, command, args).await;
+        if pipe.in_flight {
+            slot.retire().await?;
         }
         result
     }
@@ -194,7 +223,9 @@ impl HandlerClient for Client {
                 }
             } => result,
         };
-        pipe.retire().await?;
+        pipe.retire()
+            .await
+            .map_err(|_| io::Error::other(RelayCleanupUnconfirmed))?;
         result
     }
 
@@ -381,8 +412,8 @@ mod tests {
                 connection: "fixture".into(),
                 token: "fixture-key".into(),
             },
-            pull: Mutex::new(Some(Pipe::start(&mut command)?)),
-            writes: Mutex::new(None),
+            pull: Mutex::new(Lane::Open(Pipe::start(&mut command)?)),
+            writes: Mutex::new(Lane::Empty),
         };
         let deadline = Duration::from_secs(15);
         let paths = [
@@ -396,7 +427,9 @@ mod tests {
             };
             assert_eq!(turn.cwd.as_os_str(), Path::new(path).as_os_str());
         }
-        let pipe = client.pull.into_inner().expect("serial lane remains open");
+        let Lane::Open(pipe) = client.pull.into_inner() else {
+            panic!("serial lane remains open")
+        };
         let Pipe {
             mut child, input, ..
         } = pipe;
@@ -427,15 +460,49 @@ for line in sys.stdin:
             let client = Client {
                 program: python, cwd: Some(directory.path().into()),
                 key: HandlerKey { connection: "fixture".into(), token: "fixture-key".into() },
-                pull: Mutex::new(None), writes: Mutex::new(None),
+                pull: Mutex::new(Lane::Empty), writes: Mutex::new(Lane::Empty),
             };
             let lost = client.finish_check(None, "check", CheckReport::Reply { received_reply: true }).await.unwrap_err();
             assert_eq!(lost.kind(), io::ErrorKind::UnexpectedEof);
             assert_eq!(client.append(None, "later", Update::Text { delta: "answer".into() }).await?, AppendReply::Accepted);
             assert_eq!(client.finish(None, "later", Outcome::Completed, None).await?, FinishReply::Reported);
-            client.writes.into_inner().unwrap().retire().await?;
+            client.writes.into_inner().retire().await?;
             assert_eq!(std::fs::read_to_string(directory.path().join("seen"))?.lines().filter(|cmd| *cmd == "agent.check.finish").count(), 1);
             Ok(())
         }).await?
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn failed_relay_join_cannot_admit_a_successor() {
+    let client = Client {
+        program: "must-not-launch".into(),
+        cwd: None,
+        key: HandlerKey {
+            connection: "fixture".into(),
+            token: "fixture".into(),
+        },
+        pull: Mutex::new(Lane::Empty),
+        writes: Mutex::new(Lane::CleanupUnconfirmed),
+    };
+    let error = client
+        .writes
+        .lock()
+        .await
+        .confirm_retirement(async { Err(io::Error::other("fixture join failure")) })
+        .await
+        .unwrap_err();
+    assert!(error.get_ref().unwrap().is::<RelayCleanupUnconfirmed>());
+    let error = client
+        .finish_check(
+            None,
+            "check",
+            CheckReport::Reply {
+                received_reply: true,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(error.get_ref().unwrap().is::<RelayCleanupUnconfirmed>());
 }
