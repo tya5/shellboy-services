@@ -17,14 +17,6 @@
       "package_file": "LICENSE-APACHE",
       "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
     },
-    "shellboy-protocol 0.24.0": {
-      "licenses": [
-        "MIT"
-      ],
-      "package_file": "../../LICENSE",
-      "sha256": "d9a37ab1701e60d820ff0a73848fb5735765b4796bfffb3a90fb4df57cdf1e8f",
-      "source": "git+https://github.com/tya5/shellboy?rev=9a44d02601e45cecdedefe7fcfea6000fbadcf0e#9a44d02601e45cecdedefe7fcfea6000fbadcf0e"
-    },
     "sync_wrapper 1.0.2": {
       "copyright_file": "src/lib.rs",
       "copyright_line": 2,

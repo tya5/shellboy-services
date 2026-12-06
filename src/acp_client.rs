@@ -13,6 +13,17 @@ use wire::{SendDisposition, Wire, invalid, response};
 const MAX_PENDING: usize = 16;
 const MAX_PROMPT_BYTES: usize = 64 * 1024;
 
+impl<'a> Launch<'a> {
+    pub fn new(argv: &'a [OsString], env: &'a [(OsString, OsString)]) -> Self {
+        Self {
+            argv,
+            env,
+            #[cfg(test)]
+            test_stderr: None,
+        }
+    }
+}
+
 /// The caller supplies the complete process environment, including any Thread
 /// identity, owner endpoint and PATH it intends the native process to inherit.
 pub struct Launch<'a> {
