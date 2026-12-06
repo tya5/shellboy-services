@@ -37,6 +37,7 @@ pub struct Check {
     pub version_ok: bool,
     pub capabilities: Option<Value>,
     pub auth: Auth,
+    pub cleanup_ok: Option<bool>,
     pub message: &'static str,
 }
 
@@ -47,6 +48,7 @@ pub async fn check(launch: Launch<'_>) -> Check {
         version_ok: false,
         capabilities: None,
         auth: Auth::Unknown,
+        cleanup_ok: None,
         message: "Could not launch agent",
     };
     if let Ok(mut wire) = Wire::spawn(launch.argv, launch.env, None) {
@@ -61,18 +63,20 @@ pub async fn check(launch: Launch<'_>) -> Check {
                 "Unsupported agent protocol version"
             };
         }
-        let _ = wire.shutdown().await;
+        let cleaned = wire.shutdown().await.is_ok();
+        check.cleanup_ok = Some(cleaned);
+        if !cleaned {
+            check.message = "Agent diagnostic cleanup failed";
+        }
     }
     check
 }
 
 async fn initialize(wire: &mut Wire) -> io::Result<Handshake> {
-    let id = wire
-        .request(
-            "initialize",
-            json!({"protocolVersion":1, "clientCapabilities":{}}),
-        )
-        .await?;
+    let id = wire.request(
+        "initialize",
+        json!({"protocolVersion":1, "clientCapabilities":{}}),
+    )?;
     loop {
         let frame = wire.receive().await?;
         if let Some(result) = response(&frame, id) {
@@ -90,7 +94,7 @@ async fn initialize(wire: &mut Wire) -> io::Result<Handshake> {
                 capabilities,
             });
         }
-        wire.refuse_request(&frame).await?;
+        wire.refuse_request(&frame)?;
     }
 }
 
@@ -168,8 +172,8 @@ struct Active {
 }
 
 /// The caller owns one instance per Thread. It alone drives reads and writes.
-/// `next_event` may be raced with control input; the writing operations must
-/// be driven to completion. An I/O or protocol error means discard the process.
+/// Control methods enqueue frames; `next_event` pumps both pipes and may be
+/// raced with control input. After an I/O or protocol error, shut down the agent.
 pub struct Agent {
     wire: Wire,
     pub handshake: Handshake,
@@ -179,7 +183,6 @@ pub struct Agent {
     pending: VecDeque<String>,
     active: Option<Active>,
     approval_serial: u64,
-    deferred_event: Option<Event>,
 }
 
 impl Agent {
@@ -194,42 +197,19 @@ impl Agent {
             .filter(|_| cwd.is_absolute())
             .ok_or_else(|| invalid("Agent cwd must be absolute UTF-8"))?;
         let mut wire = Wire::spawn(launch.argv, launch.env, Some(cwd))?;
-        let handshake = initialize(&mut wire).await?;
-        if handshake.version != 1 {
-            return Err(invalid("Unsupported agent protocol version"));
-        }
-        let mut params = json!({"cwd":session_cwd, "mcpServers":[]});
-        let method = if let Some(saved) = saved {
-            if saved.is_empty() || handshake.capabilities["loadSession"] != true {
-                return Err(invalid("Agent cannot load the saved session"));
-            }
-            params["sessionId"] = json!(saved);
-            "session/load"
-        } else {
-            "session/new"
-        };
-        let id = wire.request(method, params).await?;
-        let (session_id, config_options) = loop {
-            let frame = wire.receive().await?;
-            if let Some(reply) = response(&frame, id) {
-                let reply = reply?;
-                let session = match saved {
-                    Some(id) => id,
-                    None => text(reply, "sessionId")?,
-                };
-                if session.is_empty() {
-                    return Err(invalid("Empty agent session ID"));
+        let (handshake, session_id, config_options) =
+            match open_session(&mut wire, session_cwd, saved).await {
+                Ok(session) => session,
+                Err(startup) => {
+                    return match wire.shutdown().await {
+                        Ok(()) => Err(startup),
+                        Err(cleanup) => Err(io::Error::new(
+                            cleanup.kind(),
+                            format!("Agent startup failed ({startup}); cleanup failed ({cleanup})"),
+                        )),
+                    };
                 }
-                let options = match reply.get("configOptions") {
-                    None | Some(Value::Null) => Vec::new(),
-                    Some(Value::Array(options)) => options.clone(),
-                    _ => return Err(invalid("Invalid agent config options")),
-                };
-                break (session.to_owned(), options);
-            }
-            // Saved transcript replay is not output from a new prompt.
-            wire.refuse_request(&frame).await?;
-        };
+            };
         Ok(Self {
             wire,
             handshake,
@@ -239,7 +219,6 @@ impl Agent {
             pending: VecDeque::new(),
             active: None,
             approval_serial: 0,
-            deferred_event: None,
         })
     }
 
@@ -255,24 +234,21 @@ impl Agent {
         Ok(())
     }
 
-    /// Starts a held prompt only once the prior prompt has returned a result.
+    /// Queues a held prompt only once the prior prompt has returned a result.
     /// The caller decides when it is ready to dispatch (e.g. after settlement).
-    pub async fn start_next(&mut self) -> io::Result<bool> {
+    pub fn start_next(&mut self) -> io::Result<bool> {
         if self.active.is_some() {
             return Ok(false);
         }
         let Some(text) = self.pending.pop_front() else {
             return Ok(false);
         };
-        let id = self
-            .wire
-            .request(
-                "session/prompt",
-                json!({
-                    "sessionId":self.session_id, "prompt":[{"type":"text", "text":text}]
-                }),
-            )
-            .await?;
+        let id = self.wire.request(
+            "session/prompt",
+            json!({
+                "sessionId":self.session_id, "prompt":[{"type":"text", "text":text}]
+            }),
+        )?;
         self.active = Some(Active {
             id,
             cancelled: false,
@@ -281,7 +257,7 @@ impl Agent {
         Ok(true)
     }
 
-    pub async fn cancel(&mut self) -> io::Result<()> {
+    pub fn cancel(&mut self) -> io::Result<()> {
         let Some(active) = self.active.as_mut() else {
             return Ok(());
         };
@@ -289,15 +265,14 @@ impl Agent {
             return Ok(());
         }
         active.cancelled = true;
-        self.deferred_event = None;
-        self.wire.send(json!({"jsonrpc":"2.0", "method":"session/cancel", "params":{"sessionId":self.session_id}})).await?;
+        self.wire.send(json!({"jsonrpc":"2.0", "method":"session/cancel", "params":{"sessionId":self.session_id}}))?;
         if let Some(pending) = active.approval.take() {
-            self.permission_response(pending.id, None).await?;
+            self.permission_response(pending.id, None)?;
         }
         Ok(())
     }
 
-    pub async fn answer_permission(&mut self, key: u64, option: Option<&str>) -> io::Result<()> {
+    pub fn answer_permission(&mut self, key: u64, option: Option<&str>) -> io::Result<()> {
         let active = self
             .active
             .as_mut()
@@ -313,27 +288,22 @@ impl Agent {
             return Err(invalid("Unknown approval option"));
         }
         let id = active.approval.take().expect("checked approval").id;
-        self.permission_response(id, option).await
+        self.permission_response(id, option)
     }
 
-    async fn permission_response(&mut self, id: Value, option: Option<&str>) -> io::Result<()> {
+    fn permission_response(&mut self, id: Value, option: Option<&str>) -> io::Result<()> {
         let outcome = match option {
             Some(option) => json!({"outcome":"selected", "optionId":option}),
             None => json!({"outcome":"cancelled"}),
         };
         self.wire
             .send(json!({"jsonrpc":"2.0", "id":id, "result":{"outcome":outcome}}))
-            .await
     }
 
     /// Read one event. A human decision can stay pending while the caller
     /// handles cancellation; a cancelled prompt cannot publish late deltas.
     pub async fn next_event(&mut self) -> io::Result<Event> {
         loop {
-            if self.deferred_event.is_some() {
-                self.wire.flush_outgoing().await?;
-                return Ok(self.deferred_event.take().expect("checked event"));
-            }
             let active = self
                 .active
                 .as_ref()
@@ -354,16 +324,16 @@ impl Agent {
                     }
                 }
                 Some("session/request_permission") if params["sessionId"] == self.session_id => {
-                    if let Some(event) = self.permission(&frame).await? {
+                    if let Some(event) = self.permission(&frame)? {
                         return Ok(event);
                     }
                 }
-                _ => self.wire.refuse_request(&frame).await?,
+                _ => self.wire.refuse_request(&frame)?,
             }
         }
     }
 
-    async fn permission(&mut self, frame: &Value) -> io::Result<Option<Event>> {
+    fn permission(&mut self, frame: &Value) -> io::Result<Option<Event>> {
         let id = frame
             .get("id")
             .filter(|id| id.is_string() || id.is_number())
@@ -371,7 +341,7 @@ impl Agent {
             .clone();
         let active = self.active.as_mut().expect("permission with active prompt");
         if active.cancelled {
-            self.permission_response(id, None).await?;
+            self.permission_response(id, None)?;
             return Ok(None);
         }
         if active.approval.is_some() {
@@ -403,14 +373,13 @@ impl Agent {
                 .find(|choice| choice.kind == "allow_once")
                 .or_else(|| choices.iter().find(|choice| choice.kind == "allow_always"));
             let selected = selected.map(|choice| choice.id.clone());
-            self.deferred_event = Some(Event::Approval {
+            self.permission_response(id, selected.as_deref())?;
+            Ok(Some(Event::Approval {
                 id: key,
                 tool,
                 choices,
-                automated: Some(selected.clone()),
-            });
-            self.permission_response(id, selected.as_deref()).await?;
-            Ok(self.deferred_event.take())
+                automated: Some(selected),
+            }))
         } else {
             active.approval = Some(PendingApproval {
                 key,
@@ -424,6 +393,49 @@ impl Agent {
                 automated: None,
             }))
         }
+    }
+}
+
+async fn open_session(
+    wire: &mut Wire,
+    session_cwd: &str,
+    saved: Option<&str>,
+) -> io::Result<(Handshake, String, Vec<Value>)> {
+    let handshake = initialize(wire).await?;
+    if handshake.version != 1 {
+        return Err(invalid("Unsupported agent protocol version"));
+    }
+    let mut params = json!({"cwd":session_cwd, "mcpServers":[]});
+    let method = if let Some(saved) = saved {
+        if saved.is_empty() || handshake.capabilities["loadSession"] != true {
+            return Err(invalid("Agent cannot load the saved session"));
+        }
+        params["sessionId"] = json!(saved);
+        "session/load"
+    } else {
+        "session/new"
+    };
+    let id = wire.request(method, params)?;
+    loop {
+        let frame = wire.receive().await?;
+        if let Some(reply) = response(&frame, id) {
+            let reply = reply?;
+            let session = match saved {
+                Some(id) => id,
+                None => text(reply, "sessionId")?,
+            };
+            if session.is_empty() {
+                return Err(invalid("Empty agent session ID"));
+            }
+            let options = match reply.get("configOptions") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(options)) => options.clone(),
+                _ => return Err(invalid("Invalid agent config options")),
+            };
+            return Ok((handshake, session.to_owned(), options));
+        }
+        // Saved transcript replay is not output from a new prompt.
+        wire.refuse_request(&frame)?;
     }
 }
 

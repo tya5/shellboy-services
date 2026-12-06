@@ -31,6 +31,23 @@ impl Fixture {
         }
     }
 
+    fn with_script(mut self, path: &Path, script: Value) -> Self {
+        std::fs::write(path, serde_json::to_vec(&script).unwrap()).unwrap();
+        let (_, value) = self
+            .env
+            .iter_mut()
+            .find(|(name, _)| name == "SHELLBOY_FAKE_ACP_SCRIPT")
+            .unwrap();
+        *value = path.into();
+        self
+    }
+
+    fn with_audit(mut self, path: &Path) -> Self {
+        self.env
+            .push(("SHELLBOY_FAKE_ACP_AUDIT".into(), path.into()));
+        self
+    }
+
     fn launch(&self) -> Launch<'_> {
         Launch {
             argv: &self.argv,
@@ -52,7 +69,7 @@ async fn ask_then_finish_before_dispatching_held_input() {
         let mut agent = fixture.open(None, PermissionPolicy::Ask).await;
         assert_eq!(agent.config_options[0]["category"], "model");
         agent.hold_prompt("scripted".into()).unwrap();
-        assert!(agent.start_next().await.unwrap());
+        assert!(agent.start_next().unwrap());
         let mut text = String::new();
         let mut call = None;
         let mut result = None;
@@ -71,12 +88,9 @@ async fn ask_then_finish_before_dispatching_held_input() {
                 } => {
                     assert_eq!(Some(tool.id), call);
                     agent.hold_prompt("identity".into()).unwrap();
-                    assert!(!agent.start_next().await.unwrap());
-                    assert!(agent.answer_permission(id + 1, None).await.is_err());
-                    agent
-                        .answer_permission(id, Some(&choices[0].id))
-                        .await
-                        .unwrap();
+                    assert!(!agent.start_next().unwrap());
+                    assert!(agent.answer_permission(id + 1, None).is_err());
+                    agent.answer_permission(id, Some(&choices[0].id)).unwrap();
                 }
                 Event::Finished { reason } => {
                     assert_eq!(reason, "end_turn");
@@ -88,7 +102,7 @@ async fn ask_then_finish_before_dispatching_held_input() {
         assert!(plan && call.is_some());
         assert_eq!(call, result);
         assert_eq!(text, "First last");
-        assert!(agent.start_next().await.unwrap());
+        assert!(agent.start_next().unwrap());
         assert!(
             matches!(agent.next_event().await.unwrap(), Event::TextDelta(s) if s == "thread-one")
         );
@@ -110,21 +124,21 @@ async fn load_cancel_and_allow_on_independent_threads() {
         let mut first = a.open(Some("saved-fixture-session"), PermissionPolicy::Allow).await;
         let mut second = b.open(None, PermissionPolicy::Allow).await;
         first.hold_prompt("quiet".into()).unwrap();
-        first.start_next().await.unwrap();
+        first.start_next().unwrap();
         first.hold_prompt("identity".into()).unwrap();
-        assert!(!first.start_next().await.unwrap());
+        assert!(!first.start_next().unwrap());
         second.hold_prompt("identity".into()).unwrap();
-        second.start_next().await.unwrap();
+        second.start_next().unwrap();
         assert!(matches!(second.next_event().await.unwrap(), Event::TextDelta(s) if s == "second-thread"));
-        first.cancel().await.unwrap();
-        assert!(!first.start_next().await.unwrap());
+        first.cancel().unwrap();
+        assert!(!first.start_next().unwrap());
         assert!(matches!(first.next_event().await.unwrap(), Event::Finished { reason } if reason == "cancelled"));
-        first.start_next().await.unwrap();
+        first.start_next().unwrap();
         assert!(matches!(first.next_event().await.unwrap(), Event::TextDelta(s) if s == "first-thread"));
         assert!(matches!(first.next_event().await.unwrap(), Event::Finished { .. }));
         assert!(matches!(second.next_event().await.unwrap(), Event::Finished { .. }));
         first.hold_prompt("scripted".into()).unwrap();
-        first.start_next().await.unwrap();
+        first.start_next().unwrap();
         let mut allowed = false;
         loop {
             match first.next_event().await.unwrap() {
@@ -139,21 +153,99 @@ async fn load_cancel_and_allow_on_independent_threads() {
     }).await.expect("fake agent watchdog");
 }
 
+fn audit(path: &Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
 #[tokio::test]
-async fn check_reports_handshake_not_authentication() {
+async fn prompt_and_cancel_progress_while_peer_fills_stdout() {
     tokio::time::timeout(Duration::from_secs(10), async {
-        let fixture = Fixture::new("diagnostic");
+        let dir = tempfile::tempdir().unwrap();
+        // Escaping the control text makes the encoded request larger than the pipe.
+        let text = "\u{1}".repeat(MAX_PROMPT_BYTES);
+        let fixture = Fixture::new("active-marker").with_script(&dir.path().join("script.json"), json!({
+            "burstAfterNew": true,
+            "prompts": {
+                (text.clone()): [ {"thread_identity": true}, {"burst": 128}, {"quiet": true} ],
+                "follow-up": [ {"thread_identity": true} ]
+            }
+        }));
+        let mut agent = fixture.open(None, PermissionPolicy::Ask).await;
+        agent.hold_prompt(text).unwrap();
+        assert!(agent.start_next().unwrap());
+        // The peer cannot read the prompt (and emit the marker) until its pre-prompt burst drains.
+        assert!(matches!(agent.next_event().await.unwrap(), Event::TextDelta(text) if text == "active-marker"));
+        agent.hold_prompt("follow-up".into()).unwrap();
+        agent.cancel().unwrap();
+        assert!(!agent.start_next().unwrap());
+        assert!(matches!(agent.next_event().await.unwrap(), Event::Finished { reason } if reason == "cancelled"));
+        assert!(agent.start_next().unwrap());
+        assert!(matches!(agent.next_event().await.unwrap(), Event::TextDelta(s) if s == "active-marker"));
+        assert!(matches!(agent.next_event().await.unwrap(), Event::Finished { reason } if reason == "end_turn"));
+        agent.shutdown().await.unwrap();
+    }).await.expect("duplex pipe watchdog");
+}
+
+#[tokio::test]
+async fn startup_refusal_waits_for_peer_exit() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let fixture = Fixture::new("refusal").with_audit(&path);
+        let result = Agent::open(
+            fixture.launch(),
+            &fixture.cwd,
+            Some("not-saved"),
+            PermissionPolicy::Ask,
+        )
+        .await;
+        assert_eq!(result.err().unwrap().to_string(), "Agent refused request");
+        let observed = audit(&path);
+        assert!(observed.contains(&json!({"method":"session/load"})));
+        assert_eq!(observed.last(), Some(&json!({"eof":true})));
+    })
+    .await
+    .expect("startup cleanup watchdog");
+}
+
+#[tokio::test]
+async fn check_reports_handshake_after_peer_exit_without_session_or_prompt() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let fixture = Fixture::new("diagnostic").with_audit(&path);
         let result = check(fixture.launch()).await;
         assert!(result.launchable && result.version_ok);
         assert_eq!(result.capabilities.unwrap()["loadSession"], true);
         assert_eq!(result.auth, Auth::Unknown);
+        assert_eq!(result.cleanup_ok, Some(true));
+        // The peer records every inbound frame, and marks EOF only after consuming them all.
+        assert_eq!(
+            audit(&path),
+            [json!({"method":"initialize"}), json!({"eof":true})]
+        );
+
+        let fixture = Fixture::new("bad-exit").with_script(
+            &dir.path().join("exit.json"),
+            json!({"prompts":{}, "exitCode":1}),
+        );
+        let result = check(fixture.launch()).await;
+        assert!(result.launchable && result.version_ok);
+        assert_eq!(result.cleanup_ok, Some(false));
+        assert_eq!(result.message, "Agent diagnostic cleanup failed");
+
         let result = check(Launch {
             argv: &[],
             env: &[],
         })
         .await;
         assert!(!result.launchable && !result.version_ok);
+        assert_eq!(result.cleanup_ok, None);
     })
     .await
-    .expect("fake agent watchdog");
+    .expect("diagnostic cleanup watchdog");
 }

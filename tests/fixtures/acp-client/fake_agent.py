@@ -7,6 +7,7 @@ import sys
 
 SCRIPT_ENV = "SHELLBOY_FAKE_ACP_SCRIPT"
 THREAD_ENV = "SHELLBOY_THREAD_ID"
+AUDIT_ENV = "SHELLBOY_FAKE_ACP_AUDIT"
 MODELS = {"fake-small": "Fake Small", "fake-large": "Fake Large"}
 UPDATE_KINDS = {"agent_message_chunk", "user_message_chunk", "tool_call", "tool_call_update", "plan"}
 
@@ -27,6 +28,13 @@ def update(session, content):
     emit(method="session/update", params={"sessionId": session, "update": content})
 
 
+def burst(session, count, kind="agent_message_chunk"):
+    for _ in range(count):
+        update(session, {"sessionUpdate": kind, "content": {
+            "type": "text", "text": "x" * 8192,
+        }})
+
+
 def options(model):
     return [{
         "id": "model", "name": "Model", "category": "model", "type": "select",
@@ -45,6 +53,8 @@ def read_script(path):
             if len(step) != 1:
                 raise ValueError("a step must have exactly one action")
             if "update" in step and step["update"]["sessionUpdate"] in UPDATE_KINDS:
+                continue
+            if "burst" in step and type(step["burst"]) is int and 1 <= step["burst"] <= 128:
                 continue
             if step == {"thread_identity": True} or "permission" in step:
                 continue
@@ -72,6 +82,8 @@ class Agent:
                 update(session, {"sessionUpdate": "agent_message_chunk", "content": {
                     "type": "text", "text": os.environ.get(THREAD_ENV, ""),
                 }})
+            elif "burst" in step:
+                burst(session, step["burst"])
             elif "permission" in step:
                 self.serial += 1
                 permission_id = f"fake-permission-{self.serial}"
@@ -130,6 +142,8 @@ class Agent:
             session = f"fake-session-{self.serial}"
             self.sessions[session] = "fake-small"
             result(request, sessionId=session, configOptions=options(self.sessions[session]))
+            if self.script.get("burstAfterNew") is True:
+                burst(session, 128, "user_message_chunk")
         elif method == "session/load":
             if not session or (session not in self.sessions and session != self.script.get("savedSessionId")):
                 error(request, -32602, "Unknown saved session")
@@ -168,12 +182,22 @@ class Agent:
             error(request, -32601, "Unknown method")
 
 
+def audit(entry):
+    if path := os.environ.get(AUDIT_ENV):
+        with open(path, "a", encoding="utf-8") as stream:
+            print(json.dumps(entry), file=stream)
+
+
 if __name__ == "__main__":
-    agent = Agent(read_script(os.environ[SCRIPT_ENV]))
+    script = read_script(os.environ[SCRIPT_ENV])
+    agent = Agent(script)
     for line in sys.stdin.buffer:
         try:
             frame = json.loads(line)
         except ValueError:
             error(None, -32700, "Invalid JSON")
             continue
+        audit({"method": frame.get("method")})
         agent.handle(frame)
+    audit({"eof": True})
+    sys.exit(script.get("exitCode", 0))

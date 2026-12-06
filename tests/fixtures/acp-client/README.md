@@ -23,6 +23,13 @@ commands; it emits scripted protocol facts only.
   without any further output until `session/cancel` returns `cancelled` on the
   original prompt. Use only the `quiet` action for a wholly silent prompt.
 
+- `burstAfterNew: true` emits 128 large user updates before reading another
+  request. A `burst` prompt action emits 1 to 128 large agent text updates
+  before resuming the script. These exercise full pipes without timing guesses.
+- Optional `SHELLBOY_FAKE_ACP_AUDIT` appends inbound method names (no payloads)
+  and a final EOF marker to a test-owned file. Optional `exitCode` sets the
+  peer's exit status after EOF.
+
 Run the fixture's subprocess tests with
 `python -B -m unittest discover -s scripts/tests -p test_fake_acp_agent.py`.
 The existing CI script-test discovery also picks them up; this fixture does not
