@@ -66,7 +66,9 @@ For an offline smoke test on Unix, pass exact built executables to
 This uses a disposable owner and the fake ACP fixture, never a real model or
 external agent. It gates the fake agent's exact cancellation reply, checks
 Core's capability-based cwd admission, and checks saved session load and
-non-replay on owner restart. The abrupt restart witness observes the active
+non-replay on owner restart. A peer that no longer advertises `loadSession`
+leaves the saved Thread in recovery without opening or prompting a substitute
+session. The abrupt restart witness observes the active
 fake process, not every descendant or platform. There is no separate
 capability declaration at connect on this wire. Stage two, scoped origin,
 and approval/usage mapping are not implemented here.
