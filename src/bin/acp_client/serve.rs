@@ -1,9 +1,8 @@
-use super::relay::PullEpochExpired;
 use shellboy_cgi::acp_client::{
     Launch,
     handler::{
-        AttemptEnd, CheckStage, HandlerClient, TurnGrant, Work, refuse_turn, run_check,
-        run_reply_check,
+        AttemptEnd, CheckStage, CoreRefusal, HandlerClient, TurnGrant, Work, refuse_turn,
+        run_check, run_reply_check,
         runtime::{AgentCommand, ThreadSession, turn},
     },
 };
@@ -21,11 +20,12 @@ struct Lane {
     session: Option<ThreadSession>,
     active: Option<String>,
     next: Option<Box<TurnGrant>>,
+    fenced: Option<CoreRefusal>,
 }
 
 struct Settled {
     thread: String,
-    session: Option<ThreadSession>,
+    result: io::Result<Option<ThreadSession>>,
 }
 
 type Jobs = JoinSet<io::Result<Option<Settled>>>;
@@ -69,19 +69,31 @@ async fn run_with_session_budget(
                     if lane.session.as_ref().is_some_and(ThreadSession::exited) {
                         exited.push(lane.session.take().expect("dead idle session"));
                     }
-                    lane.active.is_some() || lane.session.is_some()
+                    lane.active.is_some() || lane.session.is_some() || lane.fenced.is_some()
                 });
                 for session in exited { session.shutdown().await?; }
             }
             settled = jobs.join_next(), if !jobs.is_empty() => {
                 if let Some(settled) = settled.expect("nonempty set").map_err(io::Error::other)?? {
-                    let mut settled = settled;
-                    if settled.session.as_ref().is_some_and(ThreadSession::exited) {
-                        settled.session.take().expect("dead settled session").shutdown().await?;
-                    }
                     let lane = threads.get_mut(&settled.thread).expect("existing Thread lane");
+                    let mut session = match settled.result {
+                        Err(error) if error.get_ref().is_some_and(|cause| cause.is::<CoreRefusal>()) => {
+                            // The observer is joined. No child was spawned and the launch
+                            // receipt remains unresolved; never reissue or finish that attempt.
+                            lane.fenced = Some(*error.into_inner().expect("Core refusal")
+                                .downcast::<CoreRefusal>().expect("typed Core refusal"));
+                            if let Some(next) = lane.next.take() {
+                                refuse_turn(&*owner, &next.attempt_id).await?;
+                            }
+                            continue;
+                        }
+                        result => result?,
+                    };
+                    if session.as_ref().is_some_and(ThreadSession::exited) {
+                        session.take().expect("dead settled session").shutdown().await?;
+                    }
                     lane.active = None;
-                    lane.session = settled.session;
+                    lane.session = session;
                     if let Some(next) = lane.next.take() {
                         dispatch(&mut jobs, lane, *next, owner.clone(), config.clone(), exit_notice.clone());
                     } else if lane.session.is_none() {
@@ -91,7 +103,7 @@ async fn run_with_session_budget(
             }
             work = &mut pull, if refused_pull.is_none() => {
                 let work = match work {
-                    Err(error) if error.get_ref().is_some_and(|cause| cause.is::<PullEpochExpired>()) => {
+                    Err(error) if error.get_ref().is_some_and(|cause| cause.is::<CoreRefusal>()) => {
                         // Do not replay or claim more work; already admitted Turns can settle.
                         refused_pull = Some(error);
                         continue;
@@ -126,7 +138,11 @@ async fn run_with_session_budget(
                             continue;
                         }
                         let lane = threads.entry(grant.thread_id.clone()).or_default();
-                        if let Some(active) = &lane.active {
+                        if lane.fenced.is_some() {
+                            if lane.active.as_deref() != Some(&grant.attempt_id) {
+                                refuse_turn(&*owner, &grant.attempt_id).await?;
+                            }
+                        } else if let Some(active) = &lane.active {
                             // The owner can publish a successor while the prior
                             // finish reply is still travelling back on the wire.
                             if *active == grant.attempt_id || lane.next.is_some() {
@@ -168,19 +184,22 @@ fn dispatch(
             session = &mut turn => {
                 let _ = end_observation.send(());
                 observation.await?;
-                session?
+                session
             }
             observed = &mut observation => match observed? {
                 Some(AttemptEnd::Cancelled) => {
                     let _ = stop.send(());
                     tokio::time::timeout(SETTLEMENT_LIMIT, turn).await
-                        .map_err(|_| io::Error::other("ACP cancellation did not settle"))??
+                        .map_err(|_| io::Error::other("ACP cancellation did not settle"))?
                 }
-                Some(AttemptEnd::Retired) => turn.await?,
+                Some(AttemptEnd::Retired) => turn.await,
                 None => return Err(io::Error::other("Unexpected observer shutdown")),
             },
         };
-        Ok(Some(Settled { thread, session }))
+        Ok(Some(Settled {
+            thread,
+            result: session,
+        }))
     });
 }
 
@@ -235,6 +254,12 @@ mod tests {
         }
         async fn issue_process(&self, grant: &TurnGrant) -> io::Result<(String, ProcessOrigin)> {
             let attempt = grant.attempt_id.as_str();
+            if matches!(
+                attempt,
+                "rejected-issue" | "unresolved-issue" | "blocked-successor"
+            ) {
+                return self.relay.issue_process(grant).await;
+            }
             Ok((
                 format!("fixture:{attempt}"),
                 ProcessOrigin {
@@ -304,14 +329,28 @@ mod tests {
 import json, sys
 for line in sys.stdin:
     request = json.loads(line)
-    assert request['command'] == 'agent.turn.wait'
-    assert 'attempt_id' not in request['args'] and ':' not in request['operation_id']
-    with open('pulls', 'a') as audit:
-        audit.write('pull\n')
+    assert ':' not in request['operation_id']
+    command = request['command']
+    args = request['args']
+    operation = 'fixture.2:'+request['operation_id']
+    details = dict(operation_id=operation)
+    if command == 'agent.process.issue':
+        assert ':' not in args['launch_id']
+        record = args['attempt_id']
+        assert record in ('rejected-issue', 'unresolved-issue')
+        code = 'io_failed'
+        details['request_may_have_been_applied'] = record == 'unresolved-issue'
+        if details['request_may_have_been_applied']:
+            details['launch_id'] = 'fixture.2:'+args['launch_id']
+    else:
+        assert command == 'agent.turn.wait' and 'attempt_id' not in args
+        record = 'pull'
+        code = 'resource_limit'
+        details.update(reason='operation_epoch_rolled', request_may_have_been_applied=False)
+    with open('requests', 'a') as audit:
+        audit.write(record+'\n')
     print(json.dumps(dict(protocol_version=request['protocol_version'],
-        operation_id='old.0:'+request['operation_id'], ok=False,
-        error=dict(code='operation_expired', details=dict(reason='operation_epoch_stale',
-          request_may_have_been_applied=True)))), flush=True)
+        operation_id=operation, ok=False, error=dict(code=code, details=details))), flush=True)
 "#).unwrap();
             let owner = Owner { work: Mutex::new(work), relay, events, release: Mutex::new([hold, hold_successor].into()) };
             let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/acp-client/fake_agent.py");
@@ -329,13 +368,20 @@ for line in sys.stdin:
                 ],
                 env: std::env::vars_os().filter(|(key, _)| ["PATH", "SystemRoot", "WINDIR"].iter().any(|name| key.eq_ignore_ascii_case(name))).collect(),
             };
-            let handler = run_with_session_budget(owner, config, 1);
+            let handler = run_with_session_budget(owner, config, 2);
             let drive = async {
                 let grant = |thread: &str, attempt: &str, backend_session: Option<String>| {
                     serde_json::from_value::<Work>(json!({"kind":"turn","thread_id":thread,"attempt_id":attempt,"run_id":"run","turn_id":"turn","cwd":root.path(),"backend_session":backend_session,"input":[{"content":[{"type":"input_text","text":"prompt"}]}],"attachments":[]})).unwrap()
                 };
                 send.send(grant("held", "first", None)).unwrap();
                 assert_eq!(seen.recv().await.unwrap(), Event::LiveAppend("first".into()));
+                send.send(grant("rejected", "rejected-issue", None)).unwrap();
+                assert_eq!(seen.recv().await.unwrap(), Event::TurnFinished("rejected-issue".into(), Outcome::Failed, None));
+                assert_eq!(seen.recv().await.unwrap(), Event::ObserverJoined("rejected-issue".into()));
+                send.send(grant("fenced", "unresolved-issue", None)).unwrap();
+                assert_eq!(seen.recv().await.unwrap(), Event::ObserverJoined("unresolved-issue".into()));
+                send.send(grant("fenced", "blocked-successor", None)).unwrap();
+                assert_eq!(seen.recv().await.unwrap(), Event::TurnFinished("blocked-successor".into(), Outcome::Failed, None));
                 send.send(grant("overflow", "refused", None)).unwrap();
                 assert_eq!(seen.recv().await.unwrap(), Event::TurnFinished("refused".into(), Outcome::Failed, None));
                 send.send(Work::Check { check_id: "diagnostic".into(), stage: CheckStage::Reply { prompt: "check".into() } }).unwrap();
@@ -355,9 +401,13 @@ for line in sys.stdin:
                 assert_eq!(seen.recv().await.unwrap(), Event::ObserverJoined("successor".into()));
             };
             let (result, ()) = tokio::join!(handler, drive);
-            assert!(result.unwrap_err().get_ref().unwrap().is::<PullEpochExpired>());
-            let pulls = std::fs::read_to_string(root.path().join("pulls")).unwrap();
-            assert!(pulls.lines().eq(["pull"]), "expected one pull, got {pulls:?}");
+            let error = result.unwrap_err();
+            let refusal = error.get_ref().unwrap().downcast_ref::<CoreRefusal>().unwrap();
+            assert!(!refusal.may_have_been_applied);
+            assert_eq!(refusal.reason.as_deref(), Some("operation_epoch_rolled"));
+            let requests = std::fs::read_to_string(root.path().join("requests")).unwrap();
+            assert!(requests.lines().eq(["rejected-issue", "unresolved-issue", "pull"]),
+                "expected one request per issue and one refused pull, got {requests:?}");
         }).await.unwrap();
     }
 }

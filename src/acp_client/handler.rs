@@ -96,6 +96,32 @@ pub struct ProcessOrigin {
     pub token: String,
 }
 
+/// A correlated refusal with explicit application evidence from Core.
+#[derive(Debug)]
+pub struct CoreRefusal {
+    pub operation_id: String,
+    pub launch_id: Option<String>,
+    pub may_have_been_applied: bool,
+    pub code: String,
+    pub reason: Option<String>,
+}
+
+impl std::fmt::Display for CoreRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Core refused the handler operation ({}, application {})",
+            self.code,
+            if self.may_have_been_applied {
+                "uncertain"
+            } else {
+                "not applied"
+            }
+        )
+    }
+}
+impl std::error::Error for CoreRefusal {}
+
 pub trait HandlerClient {
     fn wait(&self, operation: Option<&str>) -> impl Future<Output = io::Result<Work>> + Send;
     fn observe_attempt(

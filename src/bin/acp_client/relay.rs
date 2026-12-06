@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use shellboy_cgi::acp_client::handler::RelayCleanupUnconfirmed;
 use shellboy_cgi::acp_client::handler::{
-    AppendReply, AttemptEnd, AttemptObservation, CheckReply, CheckReport, FinishReply,
+    AppendReply, AttemptEnd, AttemptObservation, CheckReply, CheckReport, CoreRefusal, FinishReply,
     HandlerClient, Outcome, ProcessOrigin, TurnGrant, Update, Work,
 };
 use std::{
@@ -25,16 +25,6 @@ struct HandlerKey {
     connection: String,
     token: String,
 }
-
-#[derive(Debug)]
-pub(super) struct PullEpochExpired;
-
-impl std::fmt::Display for PullEpochExpired {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Core refused the fresh handler pull: operation_epoch_stale")
-    }
-}
-impl std::error::Error for PullEpochExpired {}
 
 enum Lane {
     Empty,
@@ -86,17 +76,26 @@ impl Client {
 
     #[cfg(test)]
     pub(super) fn scripted(directory: &std::path::Path, script: &str) -> io::Result<Self> {
-        std::fs::write(directory.join("handler"), script)?;
+        let program = std::env::var_os("SHELLBOY_TEST_PYTHON")
+            .unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into());
+        let start = || {
+            Pipe::start(
+                Command::new(&program)
+                    .args(["-c", script])
+                    .current_dir(directory),
+            )
+        };
+        let pull = Mutex::new(Lane::Open(Box::new(start()?)));
+        let writes = Mutex::new(Lane::Open(Box::new(start()?)));
         Ok(Self {
-            program: std::env::var_os("SHELLBOY_TEST_PYTHON")
-                .unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into()),
+            program,
             cwd: Some(directory.into()),
             key: HandlerKey {
                 connection: "fixture".into(),
                 token: "fixture-key".into(),
             },
-            pull: Mutex::new(Lane::Empty),
-            writes: Mutex::new(Lane::Empty),
+            pull,
+            writes,
         })
     }
 
@@ -166,16 +165,36 @@ impl Client {
             ));
         }
         pipe.in_flight = false;
+        let fresh_pull =
+            command == "agent.turn.wait" && operation.is_none() && args.get("attempt_id").is_none();
+        let issue = command == "agent.process.issue";
         if !response.ok
-            && operation.is_none()
-            && command == "agent.turn.wait"
-            && args.get("attempt_id").is_none()
-            && response.error.as_ref().is_some_and(|error| {
-                error["code"] == "operation_expired"
-                    && error["details"]["reason"] == "operation_epoch_stale"
-            })
+            && (fresh_pull || issue)
+            && let Some(error) = response.error.as_ref()
+            && let (Some(code), Some(may_have_been_applied)) = (
+                error["code"].as_str(),
+                error["details"]["request_may_have_been_applied"].as_bool(),
+            )
         {
-            return Err(io::Error::other(PullEpochExpired));
+            let launch_id = error["details"]["launch_id"].as_str();
+            if error["details"]["operation_id"]
+                .as_str()
+                .is_some_and(|actual| actual != response.operation_id)
+                || launch_id.is_some_and(|actual| {
+                    !args["launch_id"]
+                        .as_str()
+                        .is_some_and(|plain| qualified_matches(actual, plain))
+                })
+            {
+                return Err(io::Error::other("Wrong identity in handler relay refusal"));
+            }
+            return Err(io::Error::other(CoreRefusal {
+                operation_id: response.operation_id,
+                launch_id: launch_id.map(str::to_owned),
+                may_have_been_applied,
+                code: code.into(),
+                reason: error["details"]["reason"].as_str().map(str::to_owned),
+            }));
         }
         if !response.ok || response.error.is_some() {
             return Err(io::Error::other("Core refused the handler operation"));
@@ -266,7 +285,7 @@ impl HandlerClient for Client {
                 json!({"handler":self.key,"launch_id":launch}),
             )
             .await?;
-        if reply["kind"] != "retired" {
+        if reply["kind"] != "retired" || reply["launch_id"] != launch {
             return Err(io::Error::other("Invalid process retirement receipt"));
         }
         Ok(())

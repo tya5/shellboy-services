@@ -1,6 +1,6 @@
 //! One ACP session per Thread; the relay coordinator will own settlement and routing.
 
-use super::{FinishReply, HandlerClient, Outcome, TurnGrant, refuse_turn, run_prompt};
+use super::{CoreRefusal, FinishReply, HandlerClient, Outcome, TurnGrant, refuse_turn, run_prompt};
 use crate::acp_client::{Agent, Launch, PermissionPolicy};
 use std::{ffi::OsString, io, path::PathBuf, sync::Arc};
 use tokio::sync::{Notify, oneshot};
@@ -80,7 +80,18 @@ pub async fn turn(
                     .filter(|(key, _)| !reserved.iter().any(|name| key.eq_ignore_ascii_case(name)))
                     .cloned()
                     .collect();
-                let (launch_id, origin) = owner.issue_process(&grant).await?;
+                let (launch_id, origin) = match owner.issue_process(&grant).await {
+                    Err(error)
+                        if error
+                            .get_ref()
+                            .and_then(|error| error.downcast_ref::<CoreRefusal>())
+                            .is_some_and(|refusal| !refusal.may_have_been_applied) =>
+                    {
+                        refuse_turn(&*owner, &grant.attempt_id).await?;
+                        return Ok(None);
+                    }
+                    result => result?,
+                };
                 if origin.thread_id != grant.thread_id
                     || origin.run_id != grant.run_id
                     || origin.turn_id != grant.turn_id
