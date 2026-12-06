@@ -72,7 +72,7 @@ pub(super) async fn request(value: Value) -> Result<Value, &'static str> {
 pub struct SessionSocket {
     path: PathBuf,
     accept: Connections,
-    _claim: File,
+    claim: File,
 }
 
 impl SessionSocket {
@@ -135,7 +135,7 @@ impl SessionSocket {
         Ok(Self {
             path,
             accept,
-            _claim: claim,
+            claim,
         })
     }
 }
@@ -144,6 +144,13 @@ impl Drop for SessionSocket {
     fn drop(&mut self) {
         // Unlink before releasing the claim. Never unlink the reusable lock file.
         let _ = fs::remove_file(&self.path);
+        // Closing our fd alone leaves the flock held by any inherited duplicate.
+        // SAFETY: self.claim owns a live fd throughout the unlock.
+        while unsafe { libc::flock(self.claim.as_raw_fd(), libc::LOCK_UN) } != 0 {
+            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                break;
+            }
+        }
     }
 }
 
@@ -407,7 +414,7 @@ mod tests {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         let first = bind(temp.path(), FIRST).unwrap();
         // Model a descriptor still open in a child between fork and exec.
-        let duplicate = first._claim.try_clone().unwrap();
+        let duplicate = first.claim.try_clone().unwrap();
         drop(first);
         let replacement = bind(temp.path(), FIRST).unwrap();
         assert!(bind(temp.path(), FIRST).is_err());
