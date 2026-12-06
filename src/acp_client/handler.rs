@@ -229,6 +229,22 @@ pub enum HandshakeOutcome {
     Uncertain,
 }
 
+#[derive(Debug)]
+pub struct RelayCleanupUnconfirmed;
+
+impl std::fmt::Display for RelayCleanupUnconfirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Handler relay retirement could not be confirmed")
+    }
+}
+impl std::error::Error for RelayCleanupUnconfirmed {}
+
+fn relay_cleanup_unconfirmed(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<RelayCleanupUnconfirmed>())
+}
+
 /// Stage one never opens a session or sends a prompt.
 pub async fn run_check(
     owner: &impl HandlerClient,
@@ -285,6 +301,7 @@ pub async fn run_check(
         .await;
     Ok(match outcome {
         Ok(receipt) => HandshakeOutcome::Reported(receipt),
+        Err(error) if relay_cleanup_unconfirmed(&error) => return Err(error),
         Err(_) => HandshakeOutcome::Uncertain,
     })
 }
@@ -319,7 +336,7 @@ pub async fn run_reply_check(
             {
                 return Err(error);
             }
-            return Ok(report_reply_check(owner, check_id, false).await);
+            return report_reply_check(owner, check_id, false).await;
         }
     };
     // A rejected reservation has not reached ACP. After reservation, a lost
@@ -333,12 +350,12 @@ pub async fn run_reply_check(
         },
     };
     let exit = agent.shutdown().await?;
-    Ok(match result {
+    match result {
         Some(received) => {
             report_reply_check(owner, check_id, received && exit.status.success()).await
         }
-        None => ReplyCheckOutcome::Uncertain,
-    })
+        None => Ok(ReplyCheckOutcome::Uncertain),
+    }
 }
 
 async fn drive_reply_check(
@@ -374,13 +391,14 @@ async fn report_reply_check(
     owner: &impl HandlerClient,
     check_id: &str,
     received_reply: bool,
-) -> ReplyCheckOutcome {
+) -> io::Result<ReplyCheckOutcome> {
     match owner
         .finish_check(None, check_id, CheckReport::Reply { received_reply })
         .await
     {
-        Ok(receipt) => ReplyCheckOutcome::Reported(receipt),
-        Err(_) => ReplyCheckOutcome::Uncertain,
+        Ok(receipt) => Ok(ReplyCheckOutcome::Reported(receipt)),
+        Err(error) if relay_cleanup_unconfirmed(&error) => Err(error),
+        Err(_) => Ok(ReplyCheckOutcome::Uncertain),
     }
 }
 
