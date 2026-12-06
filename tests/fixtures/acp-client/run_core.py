@@ -144,19 +144,29 @@ def smoke(core, handler, root):
             methods = [row.get("method") for row in audit_rows()]
             assert methods.count("session/new") == 4 and "session/load" not in methods, methods
 
-            with (fixture_pipe(witness) as active, fixture_pipe(cancel_seen) as seen,
-                  fixture_pipe(cancel_release) as release):
-                run = send(thread, "quiet")
-                request = int(await_line(active))
-                call("run", "stop", "--run", run)
-                assert int(await_line(seen)) == request, "Cancel did not reach the active prompt"
-                pending = wait_for_run(run, timeout=0)
-                assert pending["status"] == "timeout", pending
-                release.write(b"settle\n")
-                wait = wait_for_run(run)
-                assert wait["status"] == "satisfied", wait
-                assert not any(row["kind"] == "assistant_response" for row in history(thread, run))
-                completed_prompt(thread)
+            for cancelled_thread in (thread, call("thread", "create")["thread_id"]):
+                prefix = len(audit_rows())
+                with (fixture_pipe(witness) as active, fixture_pipe(cancel_seen) as seen,
+                      fixture_pipe(cancel_release) as release):
+                    run = send(cancelled_thread, "quiet")
+                    request = int(await_line(active))
+                    call("run", "stop", "--run", run)
+                    assert int(await_line(seen)) == request, "Cancel did not reach the exact active prompt"
+                    pending = wait_for_run(run, timeout=0)
+                    assert pending["status"] == "timeout", pending
+                    release.write(b"settle\n")
+                    wait = wait_for_run(run)
+                    assert wait["status"] == "satisfied", wait
+                    assert not any(row["kind"] == "assistant_response" for row in history(cancelled_thread, run))
+                    completed_prompt(cancelled_thread)
+                rows = audit_rows()[prefix:]
+                new_sessions = [i for i, row in enumerate(rows) if row.get("method") == "session/new"]
+                assert not any(row.get("method") == "session/load" for row in rows), rows
+                if cancelled_thread == thread:
+                    assert not new_sessions and not any(row.get("eof") for row in rows), rows
+                else:
+                    assert len(new_sessions) == 2, rows
+                    assert any(row.get("eof") for row in rows[new_sessions[0]:new_sessions[1]]), rows
             call("shutdown")
             assert owner.wait(timeout=10) == 0
 

@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use shellboy_cgi::acp_client::handler::{
-    AppendReply, CheckReply, CheckReport, FinishReply, HandlerClient, Outcome, Update, Work,
+    AppendReply, AttemptEnd, AttemptObservation, CheckReply, CheckReport, FinishReply,
+    HandlerClient, Outcome, Update, Work,
 };
 use std::{
     ffi::{OsStr, OsString},
@@ -14,7 +15,7 @@ use tokio::{
     sync::Mutex,
 };
 
-// Core #612 relay contract at 896a18e. Revisit with the landed protocol number.
+// Core #612 staged relay contract. Revisit with the landed protocol number.
 const PROTOCOL_VERSION: u32 = 100;
 const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
@@ -126,6 +127,31 @@ impl HandlerClient for Client {
             json!({"handler":self.key}),
         )
         .await
+    }
+
+    async fn observe_attempt(&self, attempt: &str) -> io::Result<AttemptEnd> {
+        // This long read must not occupy the new-work pull or receipt lane.
+        let lane = Mutex::new(Some(Pipe::spawn(&self.program)?));
+        loop {
+            match self
+                .request(
+                    &lane,
+                    None,
+                    "agent.turn.wait",
+                    json!({"handler":self.key,"attempt_id":attempt}),
+                )
+                .await?
+            {
+                AttemptObservation::Cancelled { attempt_id } if attempt_id == attempt => {
+                    return Ok(AttemptEnd::Cancelled);
+                }
+                AttemptObservation::Retired { attempt_id } if attempt_id == attempt => {
+                    return Ok(AttemptEnd::Retired);
+                }
+                AttemptObservation::Timeout { attempt_id } if attempt_id == attempt => {}
+                _ => return Err(io::Error::other("Wrong attempt in ACP observation")),
+            }
+        }
     }
 
     async fn append(
