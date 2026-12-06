@@ -58,9 +58,9 @@ def read_script(path):
                 continue
             if step == {"thread_identity": True} or "permission" in step:
                 continue
-            if step == {"quiet": True} and index == len(steps) - 1:
+            if step in ({"quiet": True}, {"exit": True}) and index == len(steps) - 1:
                 continue
-            raise ValueError("unknown step or nonfinal quiet step")
+            raise ValueError("unknown step or nonfinal terminal step")
     return script
 
 
@@ -95,6 +95,8 @@ class Agent:
                     **permission, "sessionId": session,
                 })
                 return
+            elif "exit" in step:
+                sys.exit(37)
             else:  # quiet: leave the prompt pending while stdin continues to be serviced
                 if (path := self.script.get("lifetimeWitness")) and self.lifetime is None:
                     self.lifetime = open(path, "wb", buffering=0)
