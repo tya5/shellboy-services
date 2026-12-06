@@ -173,11 +173,13 @@ def smoke(core, handler, root):
                     assert any(row.get("eof") for row in rows[new_sessions[0]:new_sessions[1]]), rows
             # Start a fresh Thread whose peer can invoke the ordinary Core CLI while idle.
             scenario["loadSession"] = True
+            gate_path = root / "reply-reminder-gate"
+            scenario["replyReminderGate"] = str(gate_path)
             script.write_text(json.dumps(scenario))
             call("connection", "test", "--connection", "fixture")
             origin_thread = call("thread", "create")["thread_id"]
             (root / "origin-probe").write_text(origin_thread)
-            with socket.socket(socket.AF_UNIX) as probe:
+            with fixture_pipe(gate_path) as reminder_gate, socket.socket(socket.AF_UNIX) as probe:
                 probe.settimeout(10)
                 probe.bind(str(root / "origin.sock"))
                 probe.listen(1)
@@ -187,28 +189,35 @@ def smoke(core, handler, root):
                     origin = json.loads(await_line(peer))
                     def ask():
                         grant = call("message", "ask", "--thread", origin_thread, "--text", "identity")
-                        assert wait_for_run(grant["run_id"])["status"] == "satisfied"
-                        return grant["message_id"]
+                        delivery = call("wait", "--timeout-ms", "8000", "--conditions-json",
+                                        json.dumps([dict(type="message_delivered", message_id=grant["message_id"])]))
+                        assert delivery["status"] == "satisfied", delivery
+                        return grant["message_id"], grant["run_id"]
                     def state(message):
                         return call("message", "get", "--message", message)["reply"]["state"]
-                    live = ask()
+                    live, live_run = ask()
                     assert state(live) == "pending"
                     peer.write(json.dumps(live).encode() + b"\n")
                     assert json.loads(await_line(peer))["ok"]
                     assert state(live) == "replied"
-                    stale = ask()
-                    assert state(stale) == "pending"
+                    reminder_gate.write(b"settle\n")
+                    settled = wait_for_run(live_run)
+                    assert settled["status"] == "satisfied", settled
                     peer.write(b"null\n")
                     assert await_line(peer) == b""
                 # A new process on this Thread cannot issue its own origin until
                 # the dead process's origin has been retired.
                 completed_prompt(origin_thread)
+                stale, _ = ask()
+                assert state(stale) == "pending"
                 refused = subprocess.run([str(core), "message", "reply", "--message", stale,
                                           "--text", "stale peer must not settle"], env=env | origin,
                                          capture_output=True, timeout=10)
                 receipt = json.loads(refused.stdout)
                 assert refused.returncode != 0 and receipt["error"]["code"] == "invalid_argument"
                 assert state(stale) == "pending"
+                reminder_gate.write(b"settle\n")
+            del scenario["replyReminderGate"]
             call("shutdown")
             assert owner.wait(timeout=10) == 0
 
