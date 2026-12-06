@@ -377,7 +377,7 @@ fn reply_text(text: &str) -> Value {
 }
 
 #[tokio::test]
-async fn reply_check_reports_real_nonzero_exit_without_interrupting_live_prompt() {
+async fn reply_check_preserves_terminal_reply_after_nonzero_exit() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let root = tempfile::tempdir().unwrap();
         let audit_path = root.path().join("diagnostic-audit");
@@ -409,7 +409,7 @@ async fn reply_check_reports_real_nonzero_exit_without_interrupting_live_prompt(
             assert_eq!(
                 run_reply_check(
                     &owner,
-                    "negative",
+                    "positive",
                     check.launch(),
                     Ok(root.path()),
                     "check".into(),
@@ -422,9 +422,9 @@ async fn reply_check_reports_real_nonzero_exit_without_interrupting_live_prompt(
             assert_eq!(
                 *owner.checks.lock().unwrap(),
                 [(
-                    "negative".into(),
+                    "positive".into(),
                     CheckReport::Reply {
-                        received_reply: false
+                        received_reply: true
                     }
                 )]
             );

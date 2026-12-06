@@ -336,4 +336,29 @@ mod tests {
             assert_eq!(audit(&audit_path).iter().filter(|row| row["method"] == "session/prompt").count(), 2);
         }).await.unwrap();
     }
+    #[tokio::test]
+    async fn missing_load_capability_refuses_only_the_saved_grant_without_prompting() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("audit");
+            let fixture = Fixture::new("unused").with_audit(&path).with_script(
+                &root.path().join("script.json"), json!({"loadSession":false,"prompts":{"live":[{"thread_identity":true}]}}));
+            let config = AgentCommand { argv: fixture.launch().argv.to_vec(), env: fixture.launch().env.to_vec() };
+            let owner = Arc::new(FakeOwner::default());
+            let grant = |attempt: &str, thread: &str, session: Option<&str>| serde_json::from_value(json!({
+                "attempt_id":attempt,"thread_id":thread,"run_id":"run","turn_id":"turn","cwd":fixture.cwd,
+                "backend_session":session,"input":[{"content":[{"type":"input_text","text":"live"}]}],"attachments":[]
+            })).unwrap();
+            let (_stop, cancel) = oneshot::channel();
+            let refused = turn(owner.clone(), &config, grant("saved", "B", Some("saved-session")), None, cancel, Arc::new(Notify::new())).await.unwrap();
+            assert!(refused.is_none());
+            assert!(audit(&path).iter().all(|row| row["method"] != "session/prompt"));
+            let (_stop, cancel) = oneshot::channel();
+            let live = turn(owner.clone(), &config, grant("live", "A", None), None, cancel, Arc::new(Notify::new())).await.unwrap().unwrap();
+            live.shutdown().await.unwrap();
+            let finishes = owner.finishes.lock().unwrap();
+            assert_eq!(finishes[0], ("saved".into(), Outcome::Failed, None));
+            assert_eq!(finishes[1].1, Outcome::Completed);
+        }).await.unwrap();
+    }
 }
