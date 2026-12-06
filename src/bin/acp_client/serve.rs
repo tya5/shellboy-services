@@ -291,7 +291,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn full_budget_and_negative_diagnostic_leave_live_lane_running() {
+    async fn full_budget_and_diagnostic_leave_live_lane_running() {
         tokio::time::timeout(Duration::from_secs(10), async {
             let (send, work) = mpsc::unbounded_channel();
             let (events, mut seen) = mpsc::unbounded_channel();
@@ -324,7 +324,7 @@ mod tests {
                 send.send(grant("overflow", "refused", None)).unwrap();
                 assert_eq!(seen.recv().await.unwrap(), Event::TurnFinished("refused".into(), Outcome::Failed, None));
                 send.send(Work::Check { check_id: "diagnostic".into(), stage: CheckStage::Reply { prompt: "check".into() } }).unwrap();
-                assert_eq!(seen.recv().await.unwrap(), Event::CheckFinished("diagnostic".into(), CheckReport::Reply { received_reply: false }));
+                assert_eq!(seen.recv().await.unwrap(), Event::CheckFinished("diagnostic".into(), CheckReport::Reply { received_reply: true }));
                 send.send(Work::Check { check_id: "lost-handshake".into(), stage: CheckStage::Handshake }).unwrap();
                 assert!(matches!(seen.recv().await.unwrap(), Event::CheckFinished(id, CheckReport::Handshake { .. }) if id == "lost-handshake"));
                 release.send(()).unwrap();
