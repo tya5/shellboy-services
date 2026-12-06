@@ -42,6 +42,12 @@ An uncertain write is not treated as successful, rolled back, or retried.
 
 ## Configure / 設定
 
+For a prebuilt `shellboy-acp` and searchable guides, follow [Install Services
+and register its Docs source](install.md).
+
+ビルド済みの `shellboy-acp` の入手とガイドの検索設定については、[Services の
+インストールと Docs ソースの登録](install.md)を参照してください。
+
 Build this revision with `cargo build --locked --bin shellboy-acp`. The configured
 Core executable must support [the required CLI contract](../.github/acp-core-cli-contract.txt),
 which it reports with `shellboy protocol cli-contract`. ACP checks it during

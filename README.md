@@ -6,6 +6,11 @@ A local-first collection of recipes for small services that work with Shellboy. 
 
 Get the archives from [Services Releases](https://github.com/tya5/shellboy-services/releases) and verify them against `SHA256SUMS` before extracting. **Binary archive** means `shellboy-services-<target>.tar.gz` for your platform; extract it and put the executable you need on your `PATH` (use the `.exe` on Windows). **Recipes archive** means `shellboy-services-recipes.tar.gz`; extract it and follow the linked guide. Recipes are instructions, not installers, and may require a separate executable.
 
+[Install Services and register its Docs source](docs/install.md) to find this
+catalogue, the guides, and the recipes with `shellboy docs search` from any
+Thread on the selected owner. Each binary also exposes `--version` and links
+to its guide in `--help`.
+
 | Name | Purpose | Guide | Release asset |
 | --- | --- | --- | --- |
 | `shellboy-acp` | Connect Zed or another ACP editor to Shellboy. | [Shellboy in Zed](docs/acp-zed.md) | Binary archive |
@@ -51,11 +56,6 @@ See [the recipe format](docs/recipe-format.md) before adding a recipe.
 For live team discovery and receipt-backed ask admission, see the [transactional directory guide](docs/team-directory.md).
 
 ## Build and releases
-
-For prebuilt binaries and searchable guides, see [Install Services and register
-its Docs source](docs/install.md). Register the extracted recipes archive as
-`shellboy-services` to find the catalogue, docs and
-recipes from any Thread on the selected owner.
 
 With Rust 1.99.1 installed, run `cargo +1.99.1 build --release --locked --bins`.
 CI checks formatting, Clippy with warnings denied, and locked tests on Linux,
