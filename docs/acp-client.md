@@ -10,7 +10,7 @@ ACP agent to editors such as Zed.
 This guide describes the development branch for Services #68. No stable
 Core/Services pairing or released binary is declared here. Use an explicitly
 paired Core build with `shellboy handler connect` (the native relay checkpoint
-uses Core `61d894b0ec9e98c7b73cab8c3f0ab2179c942ef5`, protocol 102).
+uses Core `ec8e3ad50b285f659cd2f2c9f8f1fbcfd62fe05c`, protocol 102).
 From the Services source checkout:
 
 ```sh
@@ -90,6 +90,4 @@ An agent with its own shell tool can resolve `shellboy` on `PATH` if its native
 sandbox permits it. This is distinct from the private handler relay and does
 not turn the agent's shell into a Shellboy shell execution. Authenticated CLI
 calls as the delegated Thread against the launching owner require a Core-issued
-execution-scoped origin, not merely a Thread ID or a binary on `PATH`. That
-origin is not wired on this checkpoint. Do not copy the handler token or relax
-the agent sandbox to make CLI access work.
+execution-scoped origin, not merely a Thread ID or a binary on `PATH`. Core issues that origin when the Thread agent process launches. The scoped origin remains valid across Turns in the same process and is retired when the child exits. Diagnostics receive no origin. This does not establish descendant containment or relax the agent sandbox, and the handler token is never forwarded.

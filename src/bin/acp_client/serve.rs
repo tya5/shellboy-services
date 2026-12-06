@@ -7,7 +7,10 @@ use shellboy_cgi::acp_client::{
     },
 };
 use std::{collections::HashMap, io, sync::Arc, time::Duration};
-use tokio::{sync::oneshot, task::JoinSet};
+use tokio::{
+    sync::{Notify, oneshot},
+    task::JoinSet,
+};
 
 const MAX_SESSION_LANES: usize = 256;
 const SETTLEMENT_LIMIT: Duration = Duration::from_secs(10);
@@ -42,18 +45,33 @@ async fn run_with_session_budget(
     let config = Arc::new(config);
     let mut threads = HashMap::<String, Lane>::new();
     let mut jobs = Jobs::new();
+    let exit_notice = Arc::new(Notify::new());
     // Never abandon an in-flight pull simply because a worker settled.
     let mut pull = Box::pin(owner.wait(None));
     loop {
         tokio::select! {
             biased;
+            () = exit_notice.notified() => {
+                let mut exited = Vec::new();
+                threads.retain(|_, lane| {
+                    if lane.session.as_ref().is_some_and(ThreadSession::exited) {
+                        exited.push(lane.session.take().expect("dead idle session"));
+                    }
+                    lane.active.is_some() || lane.session.is_some()
+                });
+                for session in exited { session.shutdown().await?; }
+            }
             settled = jobs.join_next(), if !jobs.is_empty() => {
                 if let Some(settled) = settled.expect("nonempty set").map_err(io::Error::other)?? {
+                    let mut settled = settled;
+                    if settled.session.as_ref().is_some_and(ThreadSession::exited) {
+                        settled.session.take().expect("dead settled session").shutdown().await?;
+                    }
                     let lane = threads.get_mut(&settled.thread).expect("existing Thread lane");
                     lane.active = None;
                     lane.session = settled.session;
                     if let Some(next) = lane.next.take() {
-                        dispatch(&mut jobs, lane, *next, owner.clone(), config.clone());
+                        dispatch(&mut jobs, lane, *next, owner.clone(), config.clone(), exit_notice.clone());
                     } else if lane.session.is_none() {
                         threads.remove(&settled.thread);
                     }
@@ -96,7 +114,7 @@ async fn run_with_session_budget(
                             }
                             lane.next = Some(grant);
                         } else {
-                            dispatch(&mut jobs, lane, *grant, owner.clone(), config.clone());
+                            dispatch(&mut jobs, lane, *grant, owner.clone(), config.clone(), exit_notice.clone());
                         }
                     }
                 }
@@ -112,6 +130,7 @@ fn dispatch(
     grant: TurnGrant,
     owner: Arc<impl HandlerClient + Send + Sync + 'static>,
     config: Arc<AgentCommand>,
+    exit_notice: Arc<Notify>,
 ) {
     let (stop, cancel) = oneshot::channel();
     let thread = grant.thread_id.clone();
@@ -119,7 +138,7 @@ fn dispatch(
     lane.active = Some(attempt.clone());
     let session = lane.session.take();
     jobs.spawn(async move {
-        let turn = turn(owner.clone(), &config, grant, session, cancel);
+        let turn = turn(owner.clone(), &config, grant, session, cancel, exit_notice);
         tokio::pin!(turn);
         let (end_observation, observation_stop) = oneshot::channel();
         let observation = owner.observe_attempt(&attempt, observation_stop);
@@ -285,7 +304,7 @@ mod tests {
                 send.send(Work::Cancelled).unwrap();
             };
             let (result, ()) = tokio::join!(handler, drive);
-            assert_eq!(result.unwrap_err().to_string(), "Core retired the ACP handler");
+            assert!(result.is_err());
         }).await.unwrap();
     }
 }

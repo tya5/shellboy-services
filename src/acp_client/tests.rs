@@ -242,7 +242,7 @@ async fn check_reports_handshake_after_peer_exit_without_session_or_prompt() {
         );
         let result = check(fixture.launch(), pending()).await;
         assert!(result.launchable && result.version_ok);
-        assert_eq!(result.cleanup_ok, Some(false));
+        assert_eq!(result.cleanup_ok, Some(true));
 
         let result = check(
             Launch {

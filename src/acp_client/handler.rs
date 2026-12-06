@@ -158,6 +158,17 @@ pub enum Outcome {
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LaunchFailure {
+    NotFound,
+    NotExecutable,
+    Exited {
+        code: Option<i32>,
+        signal: Option<i32>,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "stage", rename_all = "snake_case")]
 pub enum CheckReport {
     Handshake {
@@ -165,6 +176,8 @@ pub enum CheckReport {
         protocol_supported: bool,
         auth: AuthState,
         capabilities: Capabilities,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        launch_failure: Option<LaunchFailure>,
     },
     Reply {
         received_reply: bool,
@@ -201,6 +214,26 @@ pub async fn run_check(
     if check.cancelled || check.cleanup_ok == Some(false) {
         return Err(io::Error::other(check.message));
     }
+    let launch_failure = match check.spawn_error {
+        Some(io::ErrorKind::NotFound) => Some(LaunchFailure::NotFound),
+        Some(io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidInput) => {
+            Some(LaunchFailure::NotExecutable)
+        }
+        _ if !check.version_ok && check.capabilities.is_none() => check
+            .exit
+            .filter(|exit| !exit.termination_requested)
+            .map(|exit| {
+                #[cfg(unix)]
+                let signal = std::os::unix::process::ExitStatusExt::signal(&exit.status);
+                #[cfg(not(unix))]
+                let signal = None;
+                LaunchFailure::Exited {
+                    code: exit.status.code(),
+                    signal,
+                }
+            }),
+        _ => None,
+    };
     let capabilities = Capabilities {
         resume: check.version_ok
             && check
@@ -219,6 +252,7 @@ pub async fn run_check(
                 protocol_supported: check.version_ok,
                 auth: AuthState::Unknown,
                 capabilities,
+                launch_failure,
             },
         )
         .await
