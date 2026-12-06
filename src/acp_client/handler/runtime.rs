@@ -2,15 +2,7 @@
 
 use super::{FinishReply, HandlerClient, Outcome, TurnGrant, refuse_turn, run_prompt};
 use crate::acp_client::{Agent, Launch, PermissionPolicy};
-use std::{
-    ffi::OsString,
-    io,
-    path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+use std::{ffi::OsString, io, path::PathBuf, sync::Arc};
 use tokio::sync::{Notify, oneshot};
 
 pub struct AgentCommand {
@@ -23,12 +15,11 @@ pub struct ThreadSession {
     thread: String,
     cwd: PathBuf,
     agent: Agent,
-    exited: Arc<AtomicBool>,
 }
 
 impl ThreadSession {
     pub fn exited(&self) -> bool {
-        self.exited.load(Ordering::Acquire)
+        self.agent.wire.exited()
     }
     pub async fn shutdown(self) -> io::Result<crate::acp_client::ChildExit> {
         self.agent.shutdown().await
@@ -47,8 +38,7 @@ pub async fn turn(
 ) -> io::Result<Option<ThreadSession>> {
     let session = match session {
         Some(session)
-            if !session.exited()
-                && session.thread == grant.thread_id
+            if session.thread == grant.thread_id
                 && session.cwd == grant.cwd
                 && grant.backend_session.as_deref() == Some(session.agent.session_id.as_str()) =>
         {
@@ -66,121 +56,131 @@ pub async fn turn(
         return Ok(session);
     };
     let already_adopted = grant.backend_session.is_some();
-    let mut session = match session {
-        Some(session) => session,
-        None => {
-            let reserved = [
-                "SHELLBOY_AGENT_HANDLER_TOKEN",
-                "SHELLBOY_AGENT_CONNECTION",
-                "SHELLBOY_ORIGIN_TOKEN",
-                "SHELLBOY_EXECUTION_ID",
-                "SHELLBOY_THREAD_ID",
-                "SHELLBOY_RUN_ID",
-                "SHELLBOY_TURN_ID",
-                "SHELLBOY_DATA_DIR",
-                "SHELLBOY_SOCKET",
-                "SHELLBOY_INSTANCE_ID",
-            ];
-            let mut env: Vec<_> = config
-                .env
-                .iter()
-                .filter(|(key, _)| !reserved.iter().any(|name| key.eq_ignore_ascii_case(name)))
-                .cloned()
-                .collect();
-            let (launch_id, origin) = owner.issue_process(&grant.attempt_id).await?;
-            if origin.thread_id != grant.thread_id
-                || origin.run_id != grant.run_id
-                || origin.turn_id != grant.turn_id
-                || [&origin.instance_id, &origin.execution_id, &origin.token]
-                    .iter()
-                    .any(|value| value.is_empty())
-            {
-                owner.retire_process(&launch_id).await?;
-                return Err(io::Error::other("Invalid ACP process origin scope"));
-            }
-            env.extend([
-                ("SHELLBOY_INSTANCE_ID".into(), origin.instance_id.into()),
-                ("SHELLBOY_THREAD_ID".into(), origin.thread_id.into()),
-                ("SHELLBOY_RUN_ID".into(), origin.run_id.into()),
-                ("SHELLBOY_TURN_ID".into(), origin.turn_id.into()),
-                ("SHELLBOY_EXECUTION_ID".into(), origin.execution_id.into()),
-                ("SHELLBOY_ORIGIN_TOKEN".into(), origin.token.into()),
-            ]);
-            env.extend(
-                config
+    let mut prior = session;
+    loop {
+        let reusing = prior.is_some();
+        let mut session = match prior.take() {
+            Some(session) => session,
+            None => {
+                let reserved = [
+                    "SHELLBOY_AGENT_HANDLER_TOKEN",
+                    "SHELLBOY_AGENT_CONNECTION",
+                    "SHELLBOY_ORIGIN_TOKEN",
+                    "SHELLBOY_EXECUTION_ID",
+                    "SHELLBOY_THREAD_ID",
+                    "SHELLBOY_RUN_ID",
+                    "SHELLBOY_TURN_ID",
+                    "SHELLBOY_DATA_DIR",
+                    "SHELLBOY_SOCKET",
+                    "SHELLBOY_INSTANCE_ID",
+                ];
+                let mut env: Vec<_> = config
                     .env
                     .iter()
-                    .filter(|(key, _)| key.eq_ignore_ascii_case("SHELLBOY_DATA_DIR"))
-                    .cloned(),
-            );
-            let exit_owner = Arc::clone(&owner);
-            let exited = Arc::new(AtomicBool::new(false));
-            let exit_state = exited.clone();
-            let exit_launch = launch_id.clone();
-            let agent = Agent::open_with_exit(
-                Launch::new(&config.argv, &env),
-                &grant.cwd,
-                grant.backend_session.as_deref(),
-                PermissionPolicy::Ask,
-                async {
-                    let _ = (&mut cancel).await;
-                },
-                async move {
-                    exit_state.store(true, Ordering::Release);
-                    let result = exit_owner.retire_process(&exit_launch).await;
-                    exit_notice.notify_one();
-                    result
-                },
-            )
-            .await;
-            match agent {
-                Ok(agent) => ThreadSession {
-                    thread: grant.thread_id,
-                    cwd: grant.cwd,
-                    agent,
-                    exited,
-                },
-                // Startup failure never certifies descendant cleanup. Retire this
-                // handler rather than acknowledging and allowing overlap.
-                Err(error) => {
-                    // Before a child exists, there is no supervisor to retire the origin.
-                    if error
-                        .get_ref()
-                        .and_then(|cause| cause.downcast_ref::<super::super::StartupFailure>())
-                        .is_none()
-                    {
-                        owner.retire_process(&launch_id).await?;
+                    .filter(|(key, _)| !reserved.iter().any(|name| key.eq_ignore_ascii_case(name)))
+                    .cloned()
+                    .collect();
+                let (launch_id, origin) = owner.issue_process(&grant.attempt_id).await?;
+                if origin.thread_id != grant.thread_id
+                    || origin.run_id != grant.run_id
+                    || origin.turn_id != grant.turn_id
+                    || [&origin.instance_id, &origin.execution_id, &origin.token]
+                        .iter()
+                        .any(|value| value.is_empty())
+                {
+                    owner.retire_process(&launch_id).await?;
+                    return Err(io::Error::other("Invalid ACP process origin scope"));
+                }
+                env.extend([
+                    ("SHELLBOY_INSTANCE_ID".into(), origin.instance_id.into()),
+                    ("SHELLBOY_THREAD_ID".into(), origin.thread_id.into()),
+                    ("SHELLBOY_RUN_ID".into(), origin.run_id.into()),
+                    ("SHELLBOY_TURN_ID".into(), origin.turn_id.into()),
+                    ("SHELLBOY_EXECUTION_ID".into(), origin.execution_id.into()),
+                    ("SHELLBOY_ORIGIN_TOKEN".into(), origin.token.into()),
+                ]);
+                env.extend(
+                    config
+                        .env
+                        .iter()
+                        .filter(|(key, _)| key.eq_ignore_ascii_case("SHELLBOY_DATA_DIR"))
+                        .cloned(),
+                );
+                let exit_owner = Arc::clone(&owner);
+                let exit_launch = launch_id.clone();
+                let agent = Agent::open_with_exit(
+                    Launch::new(&config.argv, &env),
+                    &grant.cwd,
+                    grant.backend_session.as_deref(),
+                    PermissionPolicy::Ask,
+                    async {
+                        let _ = (&mut cancel).await;
+                    },
+                    async move {
+                        let result = exit_owner.retire_process(&exit_launch).await;
+                        exit_notice.notify_one();
+                        result
+                    },
+                )
+                .await;
+                match agent {
+                    Ok(agent) => ThreadSession {
+                        thread: grant.thread_id.clone(),
+                        cwd: grant.cwd.clone(),
+                        agent,
+                    },
+                    // Startup failure never certifies descendant cleanup. Retire this
+                    // handler rather than acknowledging and allowing overlap.
+                    Err(error) => {
+                        // Before a child exists, there is no supervisor to retire the origin.
+                        if error
+                            .get_ref()
+                            .and_then(|cause| cause.downcast_ref::<super::super::StartupFailure>())
+                            .is_none()
+                        {
+                            owner.retire_process(&launch_id).await?;
+                        }
+                        return Err(error);
                     }
-                    return Err(error);
                 }
             }
-        }
-    };
-    let result = run_prompt(
-        &*owner,
-        &mut session.agent,
-        &grant.attempt_id,
-        prompt,
-        async {
-            let _ = cancel.await;
-        },
-    )
-    .await;
-    match result {
-        Ok((receipt, outcome))
-            if already_adopted
-                || (receipt == FinishReply::Reported && outcome == Outcome::Completed) =>
+        };
+        let result = run_prompt(
+            &*owner,
+            &mut session.agent,
+            &grant.attempt_id,
+            prompt.clone(),
+            async {
+                let _ = (&mut cancel).await;
+            },
+        )
+        .await;
+        if reusing
+            && result
+                .as_ref()
+                .err()
+                .and_then(io::Error::get_ref)
+                .is_some_and(|error| error.is::<crate::acp_client::wire::UnsentPrompt>())
         {
-            Ok(Some(session))
-        }
-        Ok(_) => {
             session.shutdown().await?;
-            Ok(None)
+            continue;
         }
-        Err(error) => {
-            session.shutdown().await?;
-            Err(error)
-        }
+        return match result {
+            Ok((receipt, outcome))
+                if already_adopted
+                    || (receipt == FinishReply::Reported && outcome == Outcome::Completed) =>
+            {
+                Ok(Some(session))
+            }
+            Ok(_) => {
+                session.shutdown().await?;
+                Ok(None)
+            }
+            Err(error) => {
+                session.shutdown().await?;
+                Err(error)
+            }
+        };
     }
 }
 
