@@ -1,4 +1,4 @@
-//! Adapter for the published Core #612 step-one handler wire.
+//! Adapter for the published Core #612 handler wire.
 //!
 //! The handler key stays in owner IPC and is never an agent origin.
 
@@ -18,9 +18,22 @@ use super::{Agent, Event, Launch, Tool};
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Work {
     Turn(Box<TurnGrant>),
-    Check { check_id: String },
-    Cancelled { attempt_id: Option<String> },
+    Check {
+        check_id: String,
+        #[serde(flatten)]
+        stage: CheckStage,
+    },
+    Cancelled {
+        attempt_id: Option<String>,
+    },
     Timeout,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "stage", rename_all = "snake_case")]
+pub enum CheckStage {
+    Handshake,
+    Reply { prompt: String },
 }
 
 #[derive(Debug, Deserialize)]
@@ -112,11 +125,17 @@ pub enum Outcome {
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
-pub struct CheckReport {
-    pub launchable: bool,
-    pub protocol_supported: bool,
-    pub auth: AuthState,
-    pub capabilities: Capabilities,
+#[serde(tag = "stage", rename_all = "snake_case")]
+pub enum CheckReport {
+    Handshake {
+        launchable: bool,
+        protocol_supported: bool,
+        auth: AuthState,
+        capabilities: Capabilities,
+    },
+    Reply {
+        received_reply: bool,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -137,7 +156,7 @@ pub struct Capabilities {
 
 pub mod runtime;
 
-/// Stage one is the only check published on this wire. No session or prompt.
+/// Stage one never opens a session or sends a prompt.
 pub async fn run_check(
     owner: &impl HandlerClient,
     operation: Option<&str>,
@@ -162,11 +181,62 @@ pub async fn run_check(
         .finish_check(
             operation,
             check_id,
-            CheckReport {
+            CheckReport::Handshake {
                 launchable: check.launchable,
                 protocol_supported: check.version_ok,
                 auth: AuthState::Unknown,
                 capabilities,
+            },
+        )
+        .await
+}
+
+/// An explicit owner grant opens a disposable session, never a Thread lane.
+/// A lost prompt or finish receipt never causes another prompt.
+pub async fn run_reply_check(
+    owner: &impl HandlerClient,
+    check_id: &str,
+    launch: Launch<'_>,
+    cwd: &std::path::Path,
+    prompt: String,
+    cancel: impl Future<Output = ()>,
+) -> io::Result<CheckReply> {
+    if prompt.trim().is_empty() || prompt.len() > 256 {
+        return Err(io::Error::other("Invalid ACP reply check prompt"));
+    }
+    let mut cancel = std::pin::pin!(cancel);
+    let mut agent =
+        Agent::open(launch, cwd, None, super::PermissionPolicy::Ask, &mut cancel).await?;
+    let result = async {
+        agent.hold_prompt(prompt)?;
+        if !agent.start_next()? {
+            return Err(io::Error::other("ACP reply check did not start"));
+        }
+        let mut received_text = false;
+        loop {
+            let event = tokio::select! {
+                biased;
+                () = &mut cancel => {
+                    agent.cancel()?;
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "ACP reply check did not settle"));
+                }
+                event = agent.next_event() => event?,
+            };
+            match event {
+                Event::TextDelta(text) => received_text |= !text.trim().is_empty(),
+                Event::Finished { reason } => return Ok(reason == "end_turn" && received_text),
+                Event::Approval { id, automated: None, .. } => agent.answer_permission(id, None)?,
+                _ => {},
+            }
+        }
+    }.await;
+    agent.shutdown().await?;
+    owner
+        .finish_check(
+            None,
+            check_id,
+            CheckReport::Reply {
+                received_reply: result?,
             },
         )
         .await

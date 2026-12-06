@@ -1,7 +1,7 @@
 use shellboy_cgi::acp_client::{
     Launch,
     handler::{
-        HandlerClient, TurnGrant, Work, run_check,
+        CheckStage, HandlerClient, TurnGrant, Work, run_check, run_reply_check,
         runtime::{AgentCommand, ThreadSession, turn},
     },
 };
@@ -84,11 +84,19 @@ pub(super) async fn run(
                             return Err(io::Error::other("Core cancelled an unknown ACP attempt"));
                         }
                     }
-                    Work::Check { check_id } => {
+                    Work::Check { check_id, stage } => {
                         let owner = owner.clone();
                         let config = config.clone();
                         jobs.spawn(async move {
-                            run_check(&*owner, None, &check_id, Launch::new(&config.argv, &config.env), tokio::time::sleep(SETTLEMENT_LIMIT)).await?;
+                            let launch = Launch::new(&config.argv, &config.env);
+                            let deadline = tokio::time::sleep(SETTLEMENT_LIMIT);
+                            match stage {
+                                CheckStage::Handshake => run_check(&*owner, None, &check_id, launch, deadline).await?,
+                                CheckStage::Reply { prompt } => {
+                                    let cwd = std::env::current_dir()?;
+                                    run_reply_check(&*owner, &check_id, launch, &cwd, prompt, deadline).await?
+                                }
+                            };
                             Ok(None)
                         });
                     }

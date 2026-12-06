@@ -5,6 +5,7 @@
     {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Old answer"}}
   ],
   "prompts": {
+    "Reply with OK.": [{"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "OK"}}}],
     "scripted": [
       {"update": {"sessionUpdate": "plan", "entries": [{"content": "Report fixture", "priority": "medium", "status": "in_progress"}]}},
       {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "First "}}},

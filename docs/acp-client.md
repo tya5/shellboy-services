@@ -10,7 +10,7 @@ ACP agent to editors such as Zed.
 This guide describes the development branch for Services #68. No stable
 Core/Services pairing or released binary is declared here. Use an explicitly
 paired Core build with `shellboy handler connect` (the native relay checkpoint
-was tested with Core `896a18e`, protocol 100). From the Services source checkout:
+uses the stage-qualified Core `ad07c1f` wire, protocol 100). From the Services source checkout:
 
 ```sh
 cargo +1.99.1 install --locked --path . --bin shellboy-acp-client
@@ -71,11 +71,11 @@ the same config workflow.
    or sending a prompt. Authentication is reported as `unknown` in this
    implementation. Resume is reported only if the agent advertises
    `loadSession`. A pass is not proof that the agent can answer.
-2. **Try a reply** is the planned stage two. It will be a separate, explicit
-   request to send one small prompt outside Thread History and may consume
-   provider quota. It will not run automatically after stage one or retry an
-   uncertain attempt. It is not available on this checkpoint; there is no
-   supported stage-two CLI flag to copy yet.
+2. **Try a reply** is an explicit `shellboy connection test --connection
+   local_agent --try-reply`. It sends one small owner-provided prompt in a new,
+   disposable session outside Thread History. It may consume provider quota.
+   Stage one never starts it automatically. An uncertain disposition is not
+   a failure receipt and is never retried automatically.
 
 ## Usage and the agent's shell
 

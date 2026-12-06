@@ -85,7 +85,7 @@ fn decodes_published_work_tags() {
     assert_eq!(grant.attempt_id, "attempt");
     assert_eq!(grant.backend_session.as_deref(), Some("saved"));
     assert!(
-        matches!(serde_json::from_value(json!({"kind":"check","check_id":"check"})).unwrap(), Work::Check { check_id } if check_id == "check")
+        matches!(serde_json::from_value(json!({"kind":"check","check_id":"check","stage":"handshake"})).unwrap(), Work::Check { check_id, stage: CheckStage::Handshake } if check_id == "check")
     );
     assert!(
         matches!(serde_json::from_value(json!({"kind":"cancelled","attempt_id":"attempt"})).unwrap(), Work::Cancelled { attempt_id: Some(id) } if id == "attempt")
@@ -253,9 +253,18 @@ async fn check_reports_handshake_without_session_or_prompt() {
             panic!("expected one check")
         };
         assert_eq!(id, "exact-check");
-        assert!(report.launchable && report.protocol_supported && report.capabilities.resume);
-        assert!(!report.capabilities.cwd_change);
-        assert_eq!(report.auth, AuthState::Unknown);
+        let CheckReport::Handshake {
+            launchable,
+            protocol_supported,
+            auth,
+            capabilities,
+        } = report
+        else {
+            panic!("expected handshake")
+        };
+        assert!(*launchable && *protocol_supported && capabilities.resume);
+        assert!(!capabilities.cwd_change);
+        assert_eq!(*auth, AuthState::Unknown);
         let records = audit(&path);
         assert!(records.iter().any(|event| event["method"] == "initialize"));
         assert!(!records.iter().any(|event| {
@@ -263,6 +272,66 @@ async fn check_reports_handshake_without_session_or_prompt() {
                 .as_str()
                 .is_some_and(|method| method.starts_with("session/"))
         }));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn explicit_reply_check_uses_fresh_session_without_turn_updates() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("reply-audit");
+        let fixture = Fixture::new("reply-fixture").with_audit(&path);
+        let owner = FakeOwner::default();
+        for id in ["first", "second"] {
+            assert_eq!(
+                run_reply_check(
+                    &owner,
+                    id,
+                    fixture.launch(),
+                    root.path(),
+                    "Reply with OK.".into(),
+                    pending()
+                )
+                .await
+                .unwrap(),
+                CheckReply::Reported
+            );
+        }
+        let rows = audit(&path);
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row["method"] == "session/new")
+                .count(),
+            2
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row["method"] == "session/prompt")
+                .count(),
+            2
+        );
+        assert!(!rows.iter().any(|row| row["method"] == "session/load"));
+        assert!(owner.updates.into_inner().unwrap().is_empty());
+        assert!(owner.finishes.into_inner().unwrap().is_empty());
+        assert_eq!(
+            owner.checks.into_inner().unwrap(),
+            vec![
+                (
+                    "first".into(),
+                    CheckReport::Reply {
+                        received_reply: true
+                    }
+                ),
+                (
+                    "second".into(),
+                    CheckReport::Reply {
+                        received_reply: true
+                    }
+                )
+            ]
+        );
     })
     .await
     .unwrap();
