@@ -2,12 +2,17 @@
 //!
 //! The handler key stays in owner IPC and is never an agent origin.
 
-use std::{future::Future, io, path::PathBuf};
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    future::Future,
+    io,
+    path::PathBuf,
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{Agent, Event, Launch};
+use super::{Agent, Event, Launch, Tool};
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -189,81 +194,145 @@ pub async fn run_prompt(
         return Err(io::Error::other("Agent prompt did not start"));
     }
     let mut cancel = std::pin::pin!(cancel);
-    let mut cancelled = false;
-    loop {
+    let mut tools = ToolProjection::default();
+    let reason = 'prompt: loop {
         let event = tokio::select! {
             biased;
-            () = &mut cancel, if !cancelled => {
-                agent.cancel()?;
-                cancelled = true;
-                continue;
+            () = &mut cancel => {
+                cancel_and_settle(agent).await?;
+                break "cancelled".into();
             }
             event = agent.next_event() => event?,
         };
-        let update = match event {
-            Event::Finished { reason } => {
-                let outcome = if cancelled || reason == "cancelled" {
-                    Outcome::Cancelled
-                } else if reason == "end_turn" {
-                    Outcome::Completed
-                } else {
-                    Outcome::Failed
-                };
-                let session = Some(agent.session_id.clone());
-                let mut receipt = owner
-                    .finish(None, attempt, outcome, session.clone())
-                    .await?;
-                if matches!(&receipt, FinishReply::Cancelled { attempt_id } if attempt_id == attempt)
-                    && outcome != Outcome::Cancelled
-                {
-                    // The prior receipt explicitly fenced completion, not an ambiguous send.
-                    receipt = owner
-                        .finish(None, attempt, Outcome::Cancelled, session)
-                        .await?;
-                }
-                if matches!(&receipt, FinishReply::Cancelled { attempt_id } if attempt_id != attempt)
-                {
-                    return Err(io::Error::other("Wrong cancelled attempt"));
-                }
-                return Ok(receipt);
-            }
-            Event::TextDelta(delta) => Update::Text { delta },
-            Event::ToolCall(tool) => Update::ToolCall {
-                call_id: tool.id,
-                name: tool
-                    .title
-                    .filter(|title| !title.is_empty())
-                    .unwrap_or_else(|| "ACP tool".into()),
-                arguments: tool.input.unwrap_or(Value::Null).to_string(),
-            },
-            Event::ToolResult(tool) => Update::ToolResult {
-                call_id: tool.id,
-                output: tool.output.or(tool.content).map_or_else(
-                    String::new,
-                    |value| match value {
-                        Value::String(text) => text,
-                        other => other.to_string(),
-                    },
-                ),
-            },
+        let updates = match event {
+            Event::Finished { reason } => break reason,
+            Event::TextDelta(delta) => [Some(Update::Text { delta }), None],
+            Event::ToolCall(tool) => tools.declare(tool),
+            Event::ToolResult(tool) => [tools.complete(tool), None],
             Event::Approval {
                 id,
                 automated: None,
                 ..
             } => {
-                // The published Core wire cannot represent an approval. Deny it.
+                // Core has not granted this permission. Deny the exact ACP request.
                 agent.answer_permission(id, None)?;
                 continue;
             }
             _ => continue,
         };
-        if let AppendReply::Cancelled { attempt_id } = owner.append(None, attempt, update).await? {
-            if attempt_id.is_some_and(|id| id != attempt) {
-                return Err(io::Error::other("Wrong cancelled attempt"));
+        for update in updates.into_iter().flatten() {
+            let mut append = std::pin::pin!(owner.append(None, attempt, update));
+            let receipt = tokio::select! {
+                biased;
+                () = &mut cancel => {
+                    // The owner still owns this append, even while ACP is settling.
+                    let (receipt, settlement) = tokio::join!(&mut append, cancel_and_settle(agent));
+                    settlement?;
+                    check_append_attempt(receipt?, attempt)?;
+                    break 'prompt "cancelled".into();
+                }
+                receipt = &mut append => receipt,
+            };
+            let rejected = match receipt.and_then(|reply| check_append_attempt(reply, attempt)) {
+                Ok(rejected) => rejected,
+                Err(error) => {
+                    // Do not manufacture a terminal Core receipt after an uncertain append.
+                    cancel_and_settle(agent).await?;
+                    return Err(error);
+                }
+            };
+            if rejected {
+                cancel_and_settle(agent).await?;
+                break 'prompt "cancelled".into();
             }
-            agent.cancel()?;
-            cancelled = true;
         }
+    };
+    let outcome = match reason.as_str() {
+        "cancelled" => Outcome::Cancelled,
+        "end_turn" => Outcome::Completed,
+        _ => Outcome::Failed,
+    };
+    let session = Some(agent.session_id.clone());
+    let mut receipt = owner
+        .finish(None, attempt, outcome, session.clone())
+        .await?;
+    if matches!(&receipt, FinishReply::Cancelled { attempt_id } if attempt_id == attempt)
+        && outcome != Outcome::Cancelled
+    {
+        // The prior receipt explicitly fenced completion, not an ambiguous send.
+        receipt = owner
+            .finish(None, attempt, Outcome::Cancelled, session)
+            .await?;
+    }
+    if matches!(&receipt, FinishReply::Cancelled { attempt_id } if attempt_id != attempt) {
+        return Err(io::Error::other("Wrong cancelled attempt"));
+    }
+    Ok(receipt)
+}
+
+fn check_append_attempt(reply: AppendReply, attempt: &str) -> io::Result<bool> {
+    match reply {
+        AppendReply::Accepted => Ok(false),
+        AppendReply::Cancelled {
+            attempt_id: Some(id),
+        } if id != attempt => Err(io::Error::other("Wrong cancelled attempt")),
+        AppendReply::Cancelled { .. } => Ok(true),
+    }
+}
+
+async fn cancel_and_settle(agent: &mut Agent) -> io::Result<()> {
+    agent.cancel()?;
+    match agent.next_event().await? {
+        Event::Finished { .. } => Ok(()),
+        _ => Err(io::Error::other("Unexpected ACP event after cancellation")),
+    }
+}
+
+#[derive(Default)]
+struct ToolProjection(HashMap<String, ToolState>);
+
+enum ToolState {
+    Declared,
+    Terminal,
+}
+
+impl ToolProjection {
+    fn declare(&mut self, mut tool: Tool) -> [Option<Update>; 2] {
+        let Entry::Vacant(slot) = self.0.entry(tool.id.clone()) else {
+            return [None, self.complete(tool)];
+        };
+        slot.insert(ToolState::Declared);
+        let call = Update::ToolCall {
+            call_id: tool.id.clone(),
+            name: tool
+                .title
+                .take()
+                .filter(|title| !title.is_empty())
+                .unwrap_or_else(|| "ACP tool".into()),
+            arguments: tool.input.take().unwrap_or(Value::Null).to_string(),
+        };
+        [Some(call), self.complete(tool)]
+    }
+
+    fn complete(&mut self, tool: Tool) -> Option<Update> {
+        if !matches!(tool.status.as_deref(), Some("completed" | "failed")) {
+            return None;
+        }
+        let state = self.0.get_mut(&tool.id)?;
+        if matches!(*state, ToolState::Terminal) {
+            return None;
+        }
+        *state = ToolState::Terminal;
+        Some(Update::ToolResult {
+            call_id: tool.id,
+            output: tool
+                .output
+                .or(tool.content)
+                .map_or_else(String::new, |value| match value {
+                    Value::String(text) => text,
+                    other => other.to_string(),
+                }),
+        })
     }
 }
 
