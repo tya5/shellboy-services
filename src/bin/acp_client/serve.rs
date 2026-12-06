@@ -355,9 +355,11 @@ for line in sys.stdin:
         assert ':' not in args['launch_id']
         record = args['attempt_id']
         assert record in ('rejected-issue', 'unresolved-issue')
-        code = 'io_failed'
-        details['request_may_have_been_applied'] = record == 'unresolved-issue'
-        if details['request_may_have_been_applied']:
+        if record == 'rejected-issue':
+            code = 'invalid_state'
+        else:
+            code = 'io_failed'
+            details['request_may_have_been_applied'] = True
             details['launch_id'] = 'fixture.2:'+args['launch_id']
     else:
         assert command == 'agent.turn.wait' and 'attempt_id' not in args
