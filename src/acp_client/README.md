@@ -11,9 +11,10 @@ the transport does not supply credentials, mint identity, or start a shell.
 Load replay is discarded rather than reported as a new prompt's output. An
 unsupported or refused load is an error, not an implicit new session.
 
-The caller may hold follow-ups, but `start_next` does not send them until the
-prior prompt has settled. `cancel` sends once and does not release that slot;
-the matching prompt response settles it. `next_event` emits neutral events; in
+The caller may hold follow-ups, but `start_next` does not enqueue a prompt until
+the prior prompt has settled. `cancel` enqueues once and does not release that
+slot; the matching prompt response settles it. `next_event` pumps both pipes,
+including queued prompt, cancellation, and approval frames, and emits neutral events. In
 ask mode the caller answers the exact approval ID through `answer_permission`.
 Allow mode selects an offered allow option; the transport never executes the
 requested tool or implements client terminal or file-system callbacks.
@@ -21,9 +22,11 @@ requested tool or implements client terminal or file-system callbacks.
 Use `check` for the launch and handshake only. It does not create a session,
 send a prompt, or infer sign-in from advertised auth methods. The caller owns
 outer cancellation and any policy for unresponsive processes. On transport or
-protocol failure, discard the instance rather than replaying an uncertain
-prompt. `shutdown` kills and reaps the direct child; this is not a claim about
-native descendants or durable Core settlement.
+protocol failure, shut down the instance rather than replaying an uncertain
+prompt. Explicit shutdown, failed startup, and the diagnostic share direct-child
+cleanup: close stdin, drain output while waiting for exit, and kill and reap if
+graceful cleanup fails. Diagnostic cleanup failure is reported separately from
+handshake facts. None of this proves native descendant or durable Core settlement.
 
 Offline tests use the scripted Python agent in `tests/fixtures/acp-client`.
 `SHELLBOY_TEST_PYTHON` can select the interpreter.
