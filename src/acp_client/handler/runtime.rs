@@ -179,7 +179,16 @@ pub async fn turn(
             }
             Err(error) => {
                 session.shutdown().await?;
-                Err(error)
+                if error.get_ref().is_some_and(|cause| {
+                    cause.is::<super::MissingPromptTerminal>()
+                        || cause.is::<crate::acp_client::wire::UnsentPrompt>()
+                }) {
+                    // No terminal result can adopt this session. Report once after retiring it.
+                    refuse_turn(&*owner, &grant.attempt_id).await?;
+                    Ok(None)
+                } else {
+                    Err(error)
+                }
             }
         };
     }

@@ -291,15 +291,47 @@ async fn reap(
             status,
             termination_requested: false,
         }),
-        Err(_) => {
-            // The wait status is authoritative; the request may race a natural exit.
-            let termination_requested = child.start_kill().is_ok();
-            child.wait().await.map(|status| ChildExit {
-                status,
-                termination_requested,
-            })
-        }
+        Err(_) => terminate_and_join(&mut child, Child::start_kill).await,
     }
+}
+
+async fn terminate_and_join(
+    child: &mut Child,
+    request_termination: impl FnOnce(&mut Child) -> io::Result<()>,
+) -> io::Result<ChildExit> {
+    // The wait status is authoritative; the request may race a natural exit.
+    let termination_requested = request_termination(child).is_ok();
+    child.wait().await.map(|status| ChildExit {
+        status,
+        termination_requested,
+    })
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn failed_termination_request_still_joins_the_natural_exit() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let fixture = super::tests::Fixture::new("termination-race");
+        let python = &fixture.launch().argv[0];
+        let mut child = Command::new(python)
+            .args(["-c", "import sys; sys.stdin.read(); sys.exit(37)"])
+            .stdin(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let exit = terminate_and_join(&mut child, |_| {
+            // Release the real peer and model a termination request losing the race.
+            drop(stdin);
+            Err(io::Error::from(io::ErrorKind::NotFound))
+        })
+        .await
+        .unwrap();
+        assert_eq!(exit.status.code(), Some(37));
+        assert!(!exit.termination_requested);
+    })
+    .await
+    .unwrap();
 }
 
 pub(super) fn response(frame: &Value, id: u64) -> Option<io::Result<&Value>> {
