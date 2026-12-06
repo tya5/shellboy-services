@@ -76,6 +76,22 @@ impl Client {
         Pipe::start(&mut command)
     }
 
+    async fn fresh_identity(&self) -> io::Result<String> {
+        let expected = std::env::var("SHELLBOY_INSTANCE_ID").map_err(io::Error::other)?;
+        let output = Command::new(&self.program).args(["status", "--limit", "1"])
+            .kill_on_drop(true).stderr(Stdio::null()).output().await?;
+        let message: Value = serde_json::from_slice(&output.stdout)
+            .map_err(|_| io::Error::other("Invalid owner status envelope"))?;
+        let status = &message["result"];
+        if !output.status.success() || message["ok"] != true || status["instance_id"] != expected
+            || status["protocol_version"] != PROTOCOL_VERSION {
+            return Err(io::Error::other("Handler status does not match its launching owner"));
+        }
+        let epoch = status["operation_epoch"].as_str().filter(|epoch| !epoch.is_empty())
+            .ok_or_else(|| io::Error::other("Missing handler owner operation epoch"))?;
+        Ok(format!("{epoch}:{}", nonce()?))
+    }
+
     async fn exchange<R: DeserializeOwned>(
         pipe: &mut Pipe,
         operation: Option<&str>,
@@ -130,9 +146,14 @@ struct Response<R> {
 
 impl HandlerClient for Client {
     async fn wait(&self, operation: Option<&str>) -> io::Result<Work> {
+        let fresh;
+        let operation = match operation {
+            Some(operation) => operation,
+            None => { fresh = self.fresh_identity().await?; &fresh }
+        };
         self.request(
             &self.pull,
-            operation,
+            Some(operation),
             "agent.turn.wait",
             json!({"handler":self.key}),
         )
@@ -163,14 +184,10 @@ impl HandlerClient for Client {
         result
     }
 
-    async fn issue_process(&self, attempt: &str, launch: &str) -> io::Result<ProcessOrigin> {
-        self.request(
-            &self.writes,
-            None,
-            "agent.process.issue",
-            json!({"handler":self.key,"attempt_id":attempt,"launch_id":launch}),
-        )
-        .await
+    async fn issue_process(&self, attempt: &str) -> io::Result<(String, ProcessOrigin)> {
+        let launch = self.fresh_identity().await?;
+        let origin = self.request(&self.writes, None, "agent.process.issue", json!({"handler":self.key,"attempt_id":attempt,"launch_id":launch})).await?;
+        Ok((launch, origin))
     }
 
     async fn retire_process(&self, launch: &str) -> io::Result<()> {
@@ -227,6 +244,17 @@ impl HandlerClient for Client {
         )
         .await
     }
+}
+
+fn nonce() -> io::Result<String> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).map_err(|_| io::Error::other("Cannot create handler identity"))?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = bytes;
+    Ok(format!(
+        "{a:02x}{b:02x}{c:02x}{d:02x}-{e:02x}{f:02x}-{g:02x}{h:02x}-{i:02x}{j:02x}-{k:02x}{l:02x}{m:02x}{n:02x}{o:02x}{p:02x}"
+    ))
 }
 
 struct Pipe {

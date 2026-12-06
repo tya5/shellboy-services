@@ -103,11 +103,7 @@ pub trait HandlerClient {
         attempt: &str,
         stop: tokio::sync::oneshot::Receiver<()>,
     ) -> impl Future<Output = io::Result<Option<AttemptEnd>>> + Send;
-    fn issue_process(
-        &self,
-        attempt: &str,
-        launch: &str,
-    ) -> impl Future<Output = io::Result<ProcessOrigin>> + Send;
+    fn issue_process(&self, attempt: &str) -> impl Future<Output = io::Result<(String, ProcessOrigin)>> + Send;
     fn retire_process(&self, launch: &str) -> impl Future<Output = io::Result<()>> + Send;
     fn append(
         &self,
