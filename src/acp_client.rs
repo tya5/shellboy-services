@@ -409,7 +409,7 @@ impl Agent {
                     reason: "cancelled".into(),
                 });
             }
-            let frame = self.wire.receive().await?;
+            let frame = self.wire.receive_prompt(active.id).await?;
             if let Some(reply) = response(&frame, active.id) {
                 if frame["jsonrpc"] == "2.0"
                     && frame.get("result").is_none()

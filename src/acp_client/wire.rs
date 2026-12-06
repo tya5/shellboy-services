@@ -4,7 +4,7 @@ use std::{collections::VecDeque, io, path::Path, process::Stdio, time::Duration}
 use tokio::{
     io::{self as async_io, AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
-    sync::oneshot,
+    sync::{oneshot, watch},
     task::JoinHandle,
 };
 
@@ -26,7 +26,18 @@ pub(super) enum SendDisposition {
     Started,
 }
 
+#[derive(Debug)]
+pub(super) struct UnsentPrompt;
+
+impl std::fmt::Display for UnsentPrompt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ACP transport closed before the prompt write started")
+    }
+}
+impl std::error::Error for UnsentPrompt {}
+
 pub(super) struct Wire {
+    joined: watch::Receiver<bool>,
     // Dropping the sender and pipes asks the detached supervisor to reap as well.
     cleanup: oneshot::Sender<BufReader<ChildStdout>>,
     reaped: JoinHandle<io::Result<ChildExit>>,
@@ -77,6 +88,7 @@ impl Wire {
         let (cleanup, requested) = oneshot::channel();
         #[cfg(test)]
         let (observe, observed_exit) = oneshot::channel();
+        let (joined_tx, joined) = watch::channel(false);
         let reaped = tokio::spawn(async move {
             let outcome = tokio::select! {
                 status = child.wait() => status.map(|status| ChildExit { status, termination_requested: false }),
@@ -87,10 +99,12 @@ impl Wire {
                 let _ = observe.send(*exit);
             }
             let exit = outcome?;
+            joined_tx.send_replace(true);
             report_exit.await?;
             Ok(exit)
         });
         Ok(Self {
+            joined,
             cleanup,
             reaped,
             #[cfg(test)]
@@ -166,7 +180,31 @@ impl Wire {
         SendDisposition::UnsentRetired
     }
 
+    pub(super) fn exited(&self) -> bool {
+        *self.joined.borrow()
+    }
+
+    pub(super) async fn receive_prompt(&mut self, id: u64) -> io::Result<Value> {
+        match self.receive_frame(Some(id)).await {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::WriteZero
+                ) && matches!(self.retire_unsent(id), SendDisposition::UnsentRetired) =>
+            {
+                Err(io::Error::other(UnsentPrompt))
+            }
+            result => result,
+        }
+    }
+
     pub(super) async fn receive(&mut self) -> io::Result<Value> {
+        self.receive_frame(None).await
+    }
+
+    async fn receive_frame(&mut self, prompt: Option<u64>) -> io::Result<Value> {
         loop {
             // Both operations are cancellation-safe; commit each completed partial I/O
             // before yielding. A full stdin pipe must not stop us draining stdout.
@@ -174,8 +212,16 @@ impl Wire {
                 .outgoing
                 .front()
                 .map_or(&[][..], |frame| &frame.bytes[self.sent..]);
+            let unsent = prompt.is_some_and(|id| {
+                self.outgoing.iter().enumerate().any(|(index, frame)| {
+                    frame.request == Some(id) && (index != 0 || self.sent == 0)
+                })
+            });
             let chunk = tokio::select! {
                 biased;
+                _ = self.joined.wait_for(|joined| *joined), if unsent => {
+                    return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+                }
                 written = self.input.write(bytes), if !bytes.is_empty() => {
                     let written = written?;
                     if written == 0 {
