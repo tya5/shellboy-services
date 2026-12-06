@@ -443,3 +443,44 @@ async fn reply_check_reports_real_nonzero_exit_without_interrupting_live_prompt(
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn reply_check_reports_correlated_prompt_refusal_once() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("audit");
+        // An unknown prompt is refused with a correlated JSON-RPC error.
+        let fixture = Fixture::new("refuses").with_audit(&path);
+        let owner = FakeOwner::default();
+        let result = run_reply_check(
+            &owner,
+            "refused",
+            fixture.launch(),
+            Ok(root.path()),
+            "not in the script".into(),
+            pending(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, ReplyCheckOutcome::Reported(CheckReply::Reported));
+        assert_eq!(
+            *owner.checks.lock().unwrap(),
+            [(
+                "refused".into(),
+                CheckReport::Reply {
+                    received_reply: false
+                }
+            )]
+        );
+        let rows = audit(&path);
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row["method"] == "session/prompt")
+                .count(),
+            1
+        );
+        assert_eq!(rows.last().unwrap()["eof"], true);
+    })
+    .await
+    .unwrap();
+}
