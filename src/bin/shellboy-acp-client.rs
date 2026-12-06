@@ -45,7 +45,7 @@ async fn main() -> io::Result<()> {
     )?;
     let env = std::env::vars_os()
         .filter(|(key, _)| {
-            ["PATH", "SystemRoot", "WINDIR"]
+            ["PATH", "SystemRoot", "WINDIR", "SHELLBOY_DATA_DIR"]
                 .iter()
                 .any(|name| key.eq_ignore_ascii_case(name))
         })

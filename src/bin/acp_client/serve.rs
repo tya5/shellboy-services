@@ -67,7 +67,8 @@ async fn run_with_session_budget(
                         let owner = owner.clone();
                         let config = config.clone();
                         jobs.spawn(async move {
-                            let launch = Launch::new(&config.argv, &config.env);
+                            let env: Vec<_> = config.env.iter().filter(|(key, _)| !key.eq_ignore_ascii_case("SHELLBOY_DATA_DIR")).cloned().collect();
+                            let launch = Launch::new(&config.argv, &env);
                             let deadline = tokio::time::sleep(SETTLEMENT_LIMIT);
                             match stage {
                                 CheckStage::Handshake => { run_check(&*owner, None, &check_id, launch, deadline).await?; },
@@ -82,7 +83,7 @@ async fn run_with_session_budget(
                     }
                     Work::Turn(grant) => {
                         if threads.len() >= session_budget && !threads.contains_key(&grant.thread_id) {
-                            refuse_turn(&*owner, &grant.attempt_id).await?;
+                            refuse_turn(owner.clone(), &grant.attempt_id).await?;
                             pull = Box::pin(owner.wait(None));
                             continue;
                         }
@@ -118,20 +119,26 @@ fn dispatch(
     lane.active = Some(attempt.clone());
     let session = lane.session.take();
     jobs.spawn(async move {
-        let turn = turn(&*owner, &config, grant, session, cancel);
+        let turn = turn(owner.clone(), &config, grant, session, cancel);
         tokio::pin!(turn);
+        let (end_observation, observation_stop) = oneshot::channel();
+        let observation = owner.observe_attempt(&attempt, observation_stop);
+        tokio::pin!(observation);
         let session = tokio::select! {
             biased;
-            session = &mut turn => session?,
-            observed = owner.observe_attempt(&attempt) => match observed? {
-                AttemptEnd::Cancelled => {
+            session = &mut turn => {
+                let _ = end_observation.send(());
+                observation.await?;
+                session?
+            }
+            observed = &mut observation => match observed? {
+                Some(AttemptEnd::Cancelled) => {
                     let _ = stop.send(());
                     tokio::time::timeout(SETTLEMENT_LIMIT, turn).await
                         .map_err(|_| io::Error::other("ACP cancellation did not settle"))??
                 }
-                // Core may retire before the already issued finish reply arrives.
-                // Retirement is not a cancellation signal or a finish receipt.
-                AttemptEnd::Retired => turn.await?,
+                Some(AttemptEnd::Retired) => turn.await?,
+                None => return Err(io::Error::other("Unexpected observer shutdown")),
             },
         };
         Ok(Some(Settled { thread, session }))
@@ -143,7 +150,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     use shellboy_cgi::acp_client::handler::{
-        AppendReply, CheckReply, CheckReport, FinishReply, Outcome, Update,
+        AppendReply, CheckReply, CheckReport, FinishReply, Outcome, ProcessOrigin, Update,
     };
     use std::path::Path;
     use tokio::sync::{Mutex, mpsc};
@@ -170,8 +177,26 @@ mod tests {
                 .await
                 .ok_or_else(|| io::Error::other("fixture ended"))
         }
-        async fn observe_attempt(&self, _: &str) -> io::Result<AttemptEnd> {
-            std::future::pending().await
+        async fn observe_attempt(
+            &self,
+            _: &str,
+            stop: oneshot::Receiver<()>,
+        ) -> io::Result<Option<AttemptEnd>> {
+            let _ = stop.await;
+            Ok(None)
+        }
+        async fn issue_process(&self, attempt: &str, _: &str) -> io::Result<ProcessOrigin> {
+            Ok(ProcessOrigin {
+                instance_id: "fixture".into(),
+                thread_id: (if attempt == "saved" { "B" } else { "held" }).into(),
+                run_id: "run".into(),
+                turn_id: "turn".into(),
+                execution_id: "execution".into(),
+                token: "synthetic".into(),
+            })
+        }
+        async fn retire_process(&self, _: &str) -> io::Result<()> {
+            Ok(())
         }
         async fn append(
             &self,

@@ -26,8 +26,26 @@ impl HandlerClient for FakeOwner {
         serde_json::from_value(json!({"kind":"turn", "thread_id":"thread", "attempt_id":"exact-attempt", "run_id":"run", "turn_id":"turn", "cwd":"/fixture", "input":[], "attachments":[], "backend_session":"saved-fixture-session"})).map_err(io::Error::other)
     }
 
-    async fn observe_attempt(&self, _: &str) -> io::Result<AttemptEnd> {
-        pending().await
+    async fn observe_attempt(
+        &self,
+        _: &str,
+        stop: oneshot::Receiver<()>,
+    ) -> io::Result<Option<AttemptEnd>> {
+        let _ = stop.await;
+        Ok(None)
+    }
+    async fn issue_process(&self, attempt: &str, _: &str) -> io::Result<ProcessOrigin> {
+        Ok(ProcessOrigin {
+            instance_id: "fixture".into(),
+            thread_id: (if attempt == "saved" { "B" } else { "A" }).into(),
+            run_id: "run".into(),
+            turn_id: "turn".into(),
+            execution_id: "execution".into(),
+            token: "synthetic".into(),
+        })
+    }
+    async fn retire_process(&self, _: &str) -> io::Result<()> {
+        Ok(())
     }
     async fn append(
         &self,

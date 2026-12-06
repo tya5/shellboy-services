@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use shellboy_cgi::acp_client::handler::{
     AppendReply, AttemptEnd, AttemptObservation, CheckReply, CheckReport, FinishReply,
-    HandlerClient, Outcome, Update, Work,
+    HandlerClient, Outcome, ProcessOrigin, Update, Work,
 };
 use std::{
     ffi::{OsStr, OsString},
@@ -12,7 +12,7 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
-    sync::Mutex,
+    sync::{Mutex, oneshot},
 };
 
 // Core #612 staged relay contract. Revisit with the landed protocol number.
@@ -28,6 +28,7 @@ struct HandlerKey {
 pub(super) struct Client {
     key: HandlerKey,
     program: OsString,
+    cwd: Option<std::path::PathBuf>,
     pull: Mutex<Option<Pipe>>,
     writes: Mutex<Option<Pipe>>,
 }
@@ -39,6 +40,7 @@ impl Client {
         Ok(Self {
             key: HandlerKey { connection, token },
             program: program.to_owned(),
+            cwd: None,
             pull: Mutex::new(Some(Pipe::spawn(program)?)),
             writes: Mutex::new(Some(Pipe::spawn(program)?)),
         })
@@ -47,6 +49,35 @@ impl Client {
     async fn request<R: DeserializeOwned>(
         &self,
         lane: &Mutex<Option<Pipe>>,
+        operation: Option<&str>,
+        command: &str,
+        args: Value,
+    ) -> io::Result<R> {
+        let mut slot = lane.lock().await;
+        if slot.as_ref().is_some_and(|pipe| pipe.in_flight) {
+            slot.take().expect("dirty pipe").retire().await?;
+        }
+        if slot.is_none() {
+            *slot = Some(self.open_pipe()?);
+        }
+        let result =
+            Self::exchange(slot.as_mut().expect("open relay"), operation, command, args).await;
+        if slot.as_ref().is_some_and(|pipe| pipe.in_flight) {
+            slot.take().expect("dirty pipe").retire().await?;
+        }
+        result
+    }
+
+    fn open_pipe(&self) -> io::Result<Pipe> {
+        let mut command = Pipe::command(&self.program);
+        if let Some(cwd) = &self.cwd {
+            command.current_dir(cwd);
+        }
+        Pipe::start(&mut command)
+    }
+
+    async fn exchange<R: DeserializeOwned>(
+        pipe: &mut Pipe,
         operation: Option<&str>,
         command: &str,
         args: Value,
@@ -69,43 +100,22 @@ impl Client {
             ));
         }
         frame.push(b'\n');
-        let mut slot = lane.lock().await;
-        // A dropped/failed exchange cannot leave a stale reply for the next request.
-        let mut pipe = slot
-            .take()
-            .ok_or_else(|| io::Error::other("Handler relay lane is closed"))?;
-        let result = async {
-            let reply = pipe.exchange(&frame).await?;
-            let response: Response<R> = serde_json::from_slice(&reply)
-                .map_err(|_| io::Error::other("Invalid handler relay response"))?;
-            if response.protocol_version != PROTOCOL_VERSION || response.operation_id != id {
-                return Err(io::Error::other(
-                    "Wrong protocol or operation in handler relay response",
-                ));
-            }
-            Ok::<_, io::Error>(response)
+        pipe.in_flight = true;
+        let reply = pipe.exchange(&frame).await?;
+        let response: Response<R> = serde_json::from_slice(&reply)
+            .map_err(|_| io::Error::other("Invalid handler relay response"))?;
+        if response.protocol_version != PROTOCOL_VERSION || response.operation_id != id {
+            return Err(io::Error::other(
+                "Wrong protocol or operation in handler relay response",
+            ));
         }
-        .await;
-        match result {
-            Ok(response) => {
-                *slot = Some(pipe);
-                if !response.ok || response.error.is_some() {
-                    return Err(io::Error::other("Core refused the handler operation"));
-                }
-                response
-                    .result
-                    .ok_or_else(|| io::Error::other("Handler relay response has no result"))
-            }
-            Err(error) => {
-                if command == "agent.check.finish" {
-                    // Never replay the uncertain check. Replace its broken CLI
-                    // pipe only for later requests on the shared write lane.
-                    drop(pipe);
-                    *slot = Pipe::spawn(&self.program).ok();
-                }
-                Err(error)
-            }
+        pipe.in_flight = false;
+        if !response.ok || response.error.is_some() {
+            return Err(io::Error::other("Core refused the handler operation"));
         }
+        response
+            .result
+            .ok_or_else(|| io::Error::other("Handler relay response has no result"))
     }
 }
 
@@ -129,29 +139,53 @@ impl HandlerClient for Client {
         .await
     }
 
-    async fn observe_attempt(&self, attempt: &str) -> io::Result<AttemptEnd> {
-        // This long read must not occupy the new-work pull or receipt lane.
-        let lane = Mutex::new(Some(Pipe::spawn(&self.program)?));
-        loop {
-            match self
-                .request(
-                    &lane,
-                    None,
-                    "agent.turn.wait",
-                    json!({"handler":self.key,"attempt_id":attempt}),
-                )
-                .await?
-            {
-                AttemptObservation::Cancelled { attempt_id } if attempt_id == attempt => {
-                    return Ok(AttemptEnd::Cancelled);
+    async fn observe_attempt(
+        &self,
+        attempt: &str,
+        mut stop: oneshot::Receiver<()>,
+    ) -> io::Result<Option<AttemptEnd>> {
+        let mut pipe = self.open_pipe()?;
+        let result = tokio::select! {
+            biased;
+            _ = &mut stop => Ok(None),
+            result = async {
+                loop {
+                    match Self::exchange(&mut pipe, None, "agent.turn.wait", json!({"handler":self.key,"attempt_id":attempt})).await? {
+                        AttemptObservation::Cancelled { attempt_id } if attempt_id == attempt => return Ok(Some(AttemptEnd::Cancelled)),
+                        AttemptObservation::Retired { attempt_id } if attempt_id == attempt => return Ok(Some(AttemptEnd::Retired)),
+                        AttemptObservation::Timeout { attempt_id } if attempt_id == attempt => {},
+                        _ => return Err(io::Error::other("Wrong attempt in ACP observation")),
+                    }
                 }
-                AttemptObservation::Retired { attempt_id } if attempt_id == attempt => {
-                    return Ok(AttemptEnd::Retired);
-                }
-                AttemptObservation::Timeout { attempt_id } if attempt_id == attempt => {}
-                _ => return Err(io::Error::other("Wrong attempt in ACP observation")),
-            }
+            } => result,
+        };
+        pipe.retire().await?;
+        result
+    }
+
+    async fn issue_process(&self, attempt: &str, launch: &str) -> io::Result<ProcessOrigin> {
+        self.request(
+            &self.writes,
+            None,
+            "agent.process.issue",
+            json!({"handler":self.key,"attempt_id":attempt,"launch_id":launch}),
+        )
+        .await
+    }
+
+    async fn retire_process(&self, launch: &str) -> io::Result<()> {
+        let reply: Value = self
+            .request(
+                &self.writes,
+                None,
+                "agent.process.retire",
+                json!({"handler":self.key,"launch_id":launch}),
+            )
+            .await?;
+        if reply["kind"] != "retired" {
+            return Err(io::Error::other("Invalid process retirement receipt"));
         }
+        Ok(())
     }
 
     async fn append(
@@ -196,7 +230,8 @@ impl HandlerClient for Client {
 }
 
 struct Pipe {
-    _child: Child,
+    child: Child,
+    in_flight: bool,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
 }
@@ -222,10 +257,25 @@ impl Pipe {
         let input = child.stdin.take().expect("piped relay stdin");
         let output = BufReader::new(child.stdout.take().expect("piped relay stdout"));
         Ok(Self {
-            _child: child,
+            child,
+            in_flight: false,
             input,
             output,
         })
+    }
+
+    async fn retire(self) -> io::Result<()> {
+        let Self {
+            mut child,
+            input,
+            output,
+            ..
+        } = self;
+        drop(input);
+        drop(output);
+        let termination = child.start_kill();
+        child.wait().await?;
+        termination
     }
 
     async fn exchange(&mut self, frame: &[u8]) -> io::Result<Vec<u8>> {
@@ -276,6 +326,7 @@ mod tests {
         command.current_dir(directory.path());
         let client = Client {
             program: python,
+            cwd: Some(directory.path().into()),
 
             key: HandlerKey {
                 connection: "fixture".into(),
@@ -298,9 +349,7 @@ mod tests {
         }
         let pipe = client.pull.into_inner().expect("serial lane remains open");
         let Pipe {
-            _child: mut child,
-            input,
-            ..
+            mut child, input, ..
         } = pipe;
         drop(input);
         let status = tokio::time::timeout(deadline, child.wait()).await??;

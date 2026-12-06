@@ -204,6 +204,7 @@ pub enum Event {
         choices: Vec<Choice>,
         automated: Option<Option<String>>,
     },
+    Refused,
     Finished {
         reason: String,
     },
@@ -256,11 +257,22 @@ impl Agent {
         policy: PermissionPolicy,
         cancel: impl Future<Output = ()>,
     ) -> io::Result<Self> {
+        Self::open_with_exit(launch, cwd, saved, policy, cancel, async { Ok(()) }).await
+    }
+
+    async fn open_with_exit(
+        launch: Launch<'_>,
+        cwd: &Path,
+        saved: Option<&str>,
+        policy: PermissionPolicy,
+        cancel: impl Future<Output = ()>,
+        report_exit: impl Future<Output = io::Result<()>> + Send + 'static,
+    ) -> io::Result<Self> {
         let session_cwd = cwd
             .to_str()
             .filter(|_| cwd.is_absolute())
             .ok_or_else(|| invalid("Agent cwd must be absolute UTF-8"))?;
-        let mut wire = Wire::spawn(launch, Some(cwd))?;
+        let mut wire = Wire::spawn_with_exit(launch, Some(cwd), report_exit)?;
         let startup = tokio::select! {
             biased;
             () = cancel => Err(io::Error::new(io::ErrorKind::Interrupted, "Agent startup cancelled")),
@@ -390,6 +402,14 @@ impl Agent {
             }
             let frame = self.wire.receive().await?;
             if let Some(reply) = response(&frame, active.id) {
+                if frame["jsonrpc"] == "2.0"
+                    && frame.get("result").is_none()
+                    && frame["error"]["code"].as_i64().is_some()
+                    && frame["error"]["message"].is_string()
+                {
+                    self.active = None;
+                    return Ok(Event::Refused);
+                }
                 let reason = text(reply?, "stopReason")?.to_owned();
                 self.active = None;
                 return Ok(Event::Finished { reason });

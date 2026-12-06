@@ -2,7 +2,7 @@
 
 use super::{FinishReply, HandlerClient, Outcome, TurnGrant, refuse_turn, run_prompt};
 use crate::acp_client::{Agent, Launch, PermissionPolicy};
-use std::{ffi::OsString, io, path::PathBuf};
+use std::{ffi::OsString, io, path::PathBuf, sync::Arc};
 use tokio::sync::oneshot;
 
 pub struct AgentCommand {
@@ -26,7 +26,7 @@ impl ThreadSession {
 /// Takes exclusive ownership of the previous session until this grant settles.
 /// An error does not establish containment cleanup or permit an uncertain retry.
 pub async fn turn(
-    owner: &impl HandlerClient,
+    owner: Arc<impl HandlerClient + Send + Sync + 'static>,
     config: &AgentCommand,
     grant: TurnGrant,
     session: Option<ThreadSession>,
@@ -48,7 +48,7 @@ pub async fn turn(
     };
     let Some(prompt) = text_prompt(&grant, session.is_none() && grant.backend_session.is_none())
     else {
-        refuse_turn(owner, &grant.attempt_id).await?;
+        refuse_turn(&*owner, &grant.attempt_id).await?;
         return Ok(session);
     };
     let already_adopted = grant.backend_session.is_some();
@@ -73,9 +73,36 @@ pub async fn turn(
                 .filter(|(key, _)| !reserved.iter().any(|name| key.eq_ignore_ascii_case(name)))
                 .cloned()
                 .collect();
-            // Thread id is not a CLI origin. Do not forward owner endpoint or token.
-            env.push(("SHELLBOY_THREAD_ID".into(), grant.thread_id.clone().into()));
-            let agent = Agent::open(
+            let launch_id = new_launch_id()?;
+            let origin = owner.issue_process(&grant.attempt_id, &launch_id).await?;
+            if origin.thread_id != grant.thread_id
+                || origin.run_id != grant.run_id
+                || origin.turn_id != grant.turn_id
+                || [&origin.instance_id, &origin.execution_id, &origin.token]
+                    .iter()
+                    .any(|value| value.is_empty())
+            {
+                owner.retire_process(&launch_id).await?;
+                return Err(io::Error::other("Invalid ACP process origin scope"));
+            }
+            env.extend([
+                ("SHELLBOY_INSTANCE_ID".into(), origin.instance_id.into()),
+                ("SHELLBOY_THREAD_ID".into(), origin.thread_id.into()),
+                ("SHELLBOY_RUN_ID".into(), origin.run_id.into()),
+                ("SHELLBOY_TURN_ID".into(), origin.turn_id.into()),
+                ("SHELLBOY_EXECUTION_ID".into(), origin.execution_id.into()),
+                ("SHELLBOY_ORIGIN_TOKEN".into(), origin.token.into()),
+            ]);
+            env.extend(
+                config
+                    .env
+                    .iter()
+                    .filter(|(key, _)| key.eq_ignore_ascii_case("SHELLBOY_DATA_DIR"))
+                    .cloned(),
+            );
+            let exit_owner = Arc::clone(&owner);
+            let exit_launch = launch_id.clone();
+            let agent = Agent::open_with_exit(
                 Launch::new(&config.argv, &env),
                 &grant.cwd,
                 grant.backend_session.as_deref(),
@@ -83,6 +110,7 @@ pub async fn turn(
                 async {
                     let _ = (&mut cancel).await;
                 },
+                async move { exit_owner.retire_process(&exit_launch).await },
             )
             .await;
             match agent {
@@ -93,12 +121,22 @@ pub async fn turn(
                 },
                 // Startup failure never certifies descendant cleanup. Retire this
                 // handler rather than acknowledging and allowing overlap.
-                Err(error) => return Err(error),
+                Err(error) => {
+                    // Before a child exists, there is no supervisor to retire the origin.
+                    if error
+                        .get_ref()
+                        .and_then(|cause| cause.downcast_ref::<super::super::StartupFailure>())
+                        .is_none()
+                    {
+                        owner.retire_process(&launch_id).await?;
+                    }
+                    return Err(error);
+                }
             }
         }
     };
     let result = run_prompt(
-        owner,
+        &*owner,
         &mut session.agent,
         &grant.attempt_id,
         prompt,
@@ -119,10 +157,21 @@ pub async fn turn(
             Ok(None)
         }
         Err(error) => {
-            let _ = session.agent.shutdown().await;
+            session.shutdown().await?;
             Err(error)
         }
     }
+}
+
+fn new_launch_id() -> io::Result<String> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).map_err(|_| io::Error::other("Cannot create ACP launch ID"))?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = bytes;
+    Ok(format!(
+        "{a:02x}{b:02x}{c:02x}{d:02x}-{e:02x}{f:02x}-{g:02x}{h:02x}-{i:02x}{j:02x}-{k:02x}{l:02x}{m:02x}{n:02x}{o:02x}{p:02x}"
+    ))
 }
 
 fn text_prompt(grant: &TurnGrant, first: bool) -> Option<String> {
@@ -176,25 +225,25 @@ mod tests {
                 argv: launch.argv.to_vec(),
                 env: launch.env.iter().filter(|(key, _)| key != "SHELLBOY_THREAD_ID").cloned().collect(),
             };
-            let owner = FakeOwner::default();
+            let owner = Arc::new(FakeOwner::default());
             let grant = |id: &str, thread: &str, saved: Option<String>| {
                 serde_json::from_value(json!({"attempt_id":id,"thread_id":thread,"run_id":"run","turn_id":"turn","cwd":fixture.cwd,"model":"","backend_session":saved,"input":[{"content":[{"type":"input_text","text":"identity"}]}],"attachments":[]})).unwrap()
             };
             let (_first_sender, first_cancel) = oneshot::channel();
-            let first = turn(&owner, &config, grant("first", "A", None), None, first_cancel).await.unwrap().unwrap();
+            let first = turn(owner.clone(), &config, grant("first", "A", None), None, first_cancel).await.unwrap().unwrap();
             let session_id = first.agent.session_id.clone();
             let (_next_sender, next_cancel) = oneshot::channel();
-            let next = turn(&owner, &config, grant("next", "A", Some(session_id.clone())), Some(first), next_cancel).await.unwrap().unwrap();
+            let next = turn(owner.clone(), &config, grant("next", "A", Some(session_id.clone())), Some(first), next_cancel).await.unwrap().unwrap();
             assert_eq!(next.agent.session_id, session_id);
-            assert!(next.agent.shutdown().await.unwrap().status.success());
+            assert!(next.shutdown().await.unwrap().status.success());
             let (_saved_sender, saved_cancel) = oneshot::channel();
-            let loaded = turn(&owner, &config, grant("saved", "B", Some("saved-fixture-session".into())), None, saved_cancel).await.unwrap().unwrap();
+            let loaded = turn(owner.clone(), &config, grant("saved", "B", Some("saved-fixture-session".into())), None, saved_cancel).await.unwrap().unwrap();
             assert_eq!(loaded.agent.session_id, "saved-fixture-session");
-            assert!(loaded.agent.shutdown().await.unwrap().status.success());
+            assert!(loaded.shutdown().await.unwrap().status.success());
             let records = audit(&audit_path);
             assert_eq!(records.iter().filter(|row| row["method"] == "session/new").count(), 1);
             assert_eq!(records.iter().filter(|row| row["method"] == "session/load").count(), 1);
-            let finishes = owner.finishes.into_inner().unwrap();
+            let finishes = owner.finishes.lock().unwrap();
             assert!(finishes.iter().all(|(_, outcome, _)| *outcome == Outcome::Completed));
         }).await.unwrap();
     }
@@ -210,12 +259,12 @@ mod tests {
             let launch = fixture.launch();
             let config = AgentCommand { argv: launch.argv.to_vec(), env: launch.env.to_vec() };
             let grant = |attempt: &str| serde_json::from_value(json!({"attempt_id":attempt,"thread_id":"A","run_id":"run","turn_id":"turn","cwd":fixture.cwd,"input":[{"content":[{"type":"input_text","text":attempt}]}],"attachments":[]})).unwrap();
-            let owner = FakeOwner::default();
+            let owner = Arc::new(FakeOwner::default());
             let (seen, in_flight) = oneshot::channel();
             let (release, receipt) = oneshot::channel();
             *owner.held_append.lock().unwrap() = Some((seen, receipt));
             let (stop, cancel) = oneshot::channel();
-            let (first, ()) = tokio::join!(turn(&owner, &config, grant("first"), None, cancel), async {
+            let (first, ()) = tokio::join!(turn(owner.clone(), &config, grant("first"), None, cancel), async {
                 in_flight.await.unwrap();
                 stop.send(()).unwrap();
                 release.send(Ok(crate::acp_client::handler::AppendReply::Accepted)).unwrap();
@@ -224,12 +273,12 @@ mod tests {
             assert!(first.is_none());
             assert!(audit(&path).last().is_some_and(|row| row["eof"] == true));
             let (_stop, cancel) = oneshot::channel();
-            let second = turn(&owner, &config, grant("second"), first, cancel).await.unwrap().unwrap();
+            let second = turn(owner.clone(), &config, grant("second"), first, cancel).await.unwrap().unwrap();
             assert!(second.shutdown().await.unwrap().status.success());
             let records = audit(&path);
             assert_eq!(records.iter().filter(|row| row["method"] == "session/new").count(), 2);
             assert_eq!(records.iter().filter(|row| row["method"] == "session/load").count(), 0);
-            let finishes = owner.finishes.into_inner().unwrap();
+            let finishes = owner.finishes.lock().unwrap();
             assert_eq!(finishes.iter().map(|(_, outcome, _)| *outcome).collect::<Vec<_>>(), [Outcome::Cancelled, Outcome::Completed]);
         }).await.unwrap();
     }
