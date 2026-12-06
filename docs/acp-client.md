@@ -1,0 +1,94 @@
+# Run an external ACP agent from Shellboy
+
+`shellboy-acp-client` lets Shellboy Core delegate a Thread's Turns to a local
+ACP v1 agent. Core owns the Thread, Runs, and History. This is the **client**
+side; [`shellboy-acp`](acp-zed.md) does the opposite, exposing Shellboy as an
+ACP agent to editors such as Zed.
+
+## Install and configure
+
+This guide describes the development branch for Services #68. No stable
+Core/Services pairing or released binary is declared here. Use an explicitly
+paired Core build with `shellboy handler connect` (the native relay checkpoint
+was tested with Core `896a18e`, protocol 100). From the Services source checkout:
+
+```sh
+cargo +1.99.1 install --locked --path . --bin shellboy-acp-client
+shellboy-acp-client --help
+shellboy handler connect --help
+```
+
+Install your chosen ACP agent separately using its own instructions. The owner
+must be able to resolve `shellboy-acp-client`, the matching `shellboy` executable,
+and the agent from its launch environment. If they are not on its `PATH`, use
+absolute paths. Place `--shellboy /absolute/path/to/shellboy` before `--` to
+select the matching relay explicitly. This flag selects the executable, not a
+different owner. Do not run the handler directly: Core starts it on demand.
+
+Add a connection to the running owner's `config.toml` and apply it through the
+owner's normal config workflow:
+
+```toml
+[connections.local_agent]
+kind = "agent"
+handler = { command = ["shellboy-acp-client", "--", "claude-agent-acp"] }
+```
+
+`claude-agent-acp` is an argv example, not a bundled executable or a live-agent
+compatibility claim. The items after `--` are the exact agent program and
+arguments. There is no shell expansion or flag splitting. Do not put secrets
+in the command. The handler does not collect credentials, forward a handler
+token to the agent, or install or sign in to a provider. Select the connection
+on a Thread before sending a prompt. To remove it, settle its active work,
+switch affected Threads to another connection, and remove the entry through
+the same config workflow.
+
+## What a Turn supports
+
+- Text input and streamed assistant text use ordinary Shellboy History. ACP
+  tool calls and results are reported as tool facts, not Shellboy shell
+  executions. The handler does not provide ACP filesystem or terminal tools
+  or grant permission requests without owner authority.
+- One ACP process/session is held per Thread. Core stores the session reference
+  when a Turn completes. After restart a saved session is loaded only if the
+  peer advertises `loadSession`; the client does not silently open a substitute
+  session or resend a prompt whose outcome is uncertain.
+- Choose the working directory when creating the Thread. An ACP session cannot
+  change cwd in place (`cwd_change=false`). The client does not reopen a session
+  to work around a refused edit.
+- The client includes the Shellboy Guide and available Thread instructions in
+  the first prompt of a new session, not again on load. They are prompt text,
+  not a provider system-prompt override. A `system_prompt` connection setting
+  is not supported; native agent-specific options, if any, belong to the
+  agent's own configuration. The current client also refuses attachments,
+  non-text prompt input, and unsupported model, effort, and token settings.
+
+## Check the connection
+
+1. **Check connection** is stage one. With the intended owner running, use
+   `shellboy connection test --connection local_agent`. It launches the
+   configured executable and negotiates ACP without opening a Thread session
+   or sending a prompt. Authentication is reported as `unknown` in this
+   implementation. Resume is reported only if the agent advertises
+   `loadSession`. A pass is not proof that the agent can answer.
+2. **Try a reply** is the planned stage two. It will be a separate, explicit
+   request to send one small prompt outside Thread History and may consume
+   provider quota. It will not run automatically after stage one or retry an
+   uncertain attempt. It is not available on this checkpoint; there is no
+   supported stage-two CLI flag to copy yet.
+
+## Usage and the agent's shell
+
+Usage belongs to the exact Turn attempt. A reported zero means **known zero**;
+missing or unattributable values mean **unknown**, not zero. Cumulative session
+usage or cost and context occupancy must not be converted to per-attempt usage.
+The current client does not map ACP usage into Core, so its delegated attempt
+usage is unknown.
+
+An agent with its own shell tool can resolve `shellboy` on `PATH` if its native
+sandbox permits it. This is distinct from the private handler relay and does
+not turn the agent's shell into a Shellboy shell execution. Authenticated CLI
+calls as the delegated Thread against the launching owner require a Core-issued
+execution-scoped origin, not merely a Thread ID or a binary on `PATH`. That
+origin is not wired on this checkpoint. Do not copy the handler token or relax
+the agent sandbox to make CLI access work.
