@@ -78,16 +78,27 @@ impl Client {
 
     async fn fresh_identity(&self) -> io::Result<String> {
         let expected = std::env::var("SHELLBOY_INSTANCE_ID").map_err(io::Error::other)?;
-        let output = Command::new(&self.program).args(["status", "--limit", "1"])
-            .kill_on_drop(true).stderr(Stdio::null()).output().await?;
+        let output = Command::new(&self.program)
+            .args(["status", "--limit", "1"])
+            .kill_on_drop(true)
+            .stderr(Stdio::null())
+            .output()
+            .await?;
         let message: Value = serde_json::from_slice(&output.stdout)
             .map_err(|_| io::Error::other("Invalid owner status envelope"))?;
         let status = &message["result"];
-        if !output.status.success() || message["ok"] != true || status["instance_id"] != expected
-            || status["protocol_version"] != PROTOCOL_VERSION {
-            return Err(io::Error::other("Handler status does not match its launching owner"));
+        if !output.status.success()
+            || message["ok"] != true
+            || status["instance_id"] != expected
+            || status["protocol_version"] != PROTOCOL_VERSION
+        {
+            return Err(io::Error::other(
+                "Handler status does not match its launching owner",
+            ));
         }
-        let epoch = status["operation_epoch"].as_str().filter(|epoch| !epoch.is_empty())
+        let epoch = status["operation_epoch"]
+            .as_str()
+            .filter(|epoch| !epoch.is_empty())
             .ok_or_else(|| io::Error::other("Missing handler owner operation epoch"))?;
         Ok(format!("{epoch}:{}", nonce()?))
     }
@@ -149,7 +160,10 @@ impl HandlerClient for Client {
         let fresh;
         let operation = match operation {
             Some(operation) => operation,
-            None => { fresh = self.fresh_identity().await?; &fresh }
+            None => {
+                fresh = self.fresh_identity().await?;
+                &fresh
+            }
         };
         self.request(
             &self.pull,
@@ -186,7 +200,14 @@ impl HandlerClient for Client {
 
     async fn issue_process(&self, attempt: &str) -> io::Result<(String, ProcessOrigin)> {
         let launch = self.fresh_identity().await?;
-        let origin = self.request(&self.writes, None, "agent.process.issue", json!({"handler":self.key,"attempt_id":attempt,"launch_id":launch})).await?;
+        let origin = self
+            .request(
+                &self.writes,
+                None,
+                "agent.process.issue",
+                json!({"handler":self.key,"attempt_id":attempt,"launch_id":launch}),
+            )
+            .await?;
         Ok((launch, origin))
     }
 
