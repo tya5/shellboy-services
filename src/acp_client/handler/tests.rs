@@ -5,13 +5,19 @@ use crate::acp_client::{
 };
 use serde_json::json;
 use std::{future::pending, sync::Mutex, time::Duration};
+use tokio::sync::oneshot;
+
+type HeldAppend = (
+    oneshot::Sender<()>,
+    oneshot::Receiver<io::Result<AppendReply>>,
+);
 
 #[derive(Default)]
 pub(super) struct FakeOwner {
     updates: Mutex<Vec<(String, String, Update)>>,
     pub(super) finishes: Mutex<Vec<(String, Outcome, Option<String>)>>,
     checks: Mutex<Vec<(String, CheckReport)>>,
-    cancel_on_append: bool,
+    held_append: Mutex<Option<HeldAppend>>,
 }
 
 impl HandlerClient for FakeOwner {
@@ -31,13 +37,12 @@ impl HandlerClient for FakeOwner {
             attempt.into(),
             update,
         ));
-        Ok(if self.cancel_on_append {
-            AppendReply::Cancelled {
-                attempt_id: Some(attempt.into()),
-            }
-        } else {
-            AppendReply::Accepted
-        })
+        let held = self.held_append.lock().unwrap().take();
+        if let Some((observed, release)) = held {
+            observed.send(()).unwrap();
+            return release.await.unwrap();
+        }
+        Ok(AppendReply::Accepted)
     }
 
     async fn finish(
@@ -88,33 +93,145 @@ fn decodes_published_work_tags() {
 }
 
 #[tokio::test]
-async fn maps_fake_agent_updates_and_reports_exact_attempt_outcome() {
+async fn projects_one_declaration_and_one_terminal_result_per_tool() {
     tokio::time::timeout(Duration::from_secs(10), async {
-        for cancel_on_append in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let fixture = Fixture::new("tools").with_script(&root.path().join("scenario.json"), json!({
+            "prompts":{"tools":[
+                {"update":{"sessionUpdate":"tool_call","toolCallId":"already","title":"Already done","status":"completed","rawOutput":"initial result"}},
+                {"update":{"sessionUpdate":"tool_call_update","toolCallId":"already","status":"completed","rawOutput":"replacement"}},
+                {"update":{"sessionUpdate":"tool_call","toolCallId":"later","title":"Still running","status":"pending"}},
+                {"update":{"sessionUpdate":"tool_call_update","toolCallId":"later","status":"completed","rawOutput":"later result"}},
+                {"update":{"sessionUpdate":"tool_call_update","toolCallId":"later","status":"failed","rawOutput":"duplicate"}}
+            ]}
+        }));
+        let owner = FakeOwner::default();
+        let mut agent = Agent::open(fixture.launch(), &fixture.cwd, None, PermissionPolicy::Ask, pending()).await.unwrap();
+        assert_eq!(run_prompt(&owner, &mut agent, "tool-attempt", "tools".into(), pending()).await.unwrap(), FinishReply::Reported);
+        assert!(agent.shutdown().await.unwrap().status.success());
+        let updates = owner.updates.into_inner().unwrap();
+        assert!(updates.iter().all(|(_, attempt, _)| attempt == "tool-attempt"));
+        for (id, name, output) in [("already", "Already done", "initial result"), ("later", "Still running", "later result")] {
+            let relevant = updates.iter().map(|(_, _, update)| update).filter(|update| match update {
+                Update::ToolCall { call_id, .. } | Update::ToolResult { call_id, .. } => call_id == id,
+                Update::Text { .. } => false,
+            }).collect::<Vec<_>>();
+            assert_eq!(relevant, [
+                &Update::ToolCall { call_id: id.into(), name: name.into(), arguments: "null".into() },
+                &Update::ToolResult { call_id: id.into(), output: output.into() },
+            ]);
+        }
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn denies_the_correlated_permission_without_authority() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("audit");
+        let fixture = Fixture::new("permission").with_audit(&path);
+        let owner = FakeOwner::default();
+        let mut agent = Agent::open(
+            fixture.launch(),
+            &fixture.cwd,
+            None,
+            PermissionPolicy::Ask,
+            pending(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            run_prompt(
+                &owner,
+                &mut agent,
+                "permission-attempt",
+                "scripted".into(),
+                pending()
+            )
+            .await
+            .unwrap(),
+            FinishReply::Cancelled {
+                attempt_id: "permission-attempt".into()
+            }
+        );
+        assert!(agent.shutdown().await.unwrap().status.success());
+        let records = audit(&path);
+        let request = records
+            .iter()
+            .find_map(|row| row["permission_requested"].as_str())
+            .unwrap();
+        assert!(
+            records
+                .iter()
+                .any(|row| row["permission_refused"] == request)
+        );
+        assert!(!records.iter().any(|row| row["method"] == "session/cancel"));
+        let updates = owner.updates.into_inner().unwrap();
+        assert!(
+            updates
+                .iter()
+                .all(|(_, attempt, update)| attempt == "permission-attempt"
+                    && !matches!(update, Update::ToolResult { .. })
+                    && !matches!(update, Update::Text { delta } if delta == "last"))
+        );
+        assert!(
+            owner
+                .finishes
+                .into_inner()
+                .unwrap()
+                .iter()
+                .any(|(attempt, outcome, _)| attempt == "permission-attempt"
+                    && *outcome == Outcome::Cancelled)
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cancels_the_peer_while_an_append_receipt_is_held() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for receipt_is_lost in [false, true] {
             let root = tempfile::tempdir().unwrap();
-            let mut script: Value = serde_json::from_str(include_str!("../../../tests/fixtures/acp-client/scenario.json")).unwrap();
-            script["prompts"]["scripted"].as_array_mut().unwrap().retain(|entry| entry.get("permission").is_none());
-            let fixture = Fixture::new("exact-thread").with_script(&root.path().join("scenario.json"), script);
-            let owner = FakeOwner { cancel_on_append, ..FakeOwner::default() };
-            let Work::Turn(grant) = owner.wait(Some("op-wait")).await.unwrap() else { panic!("expected a Turn") };
-            let mut agent = Agent::open(fixture.launch(), &fixture.cwd, grant.backend_session.as_deref(), PermissionPolicy::Ask, pending()).await.unwrap();
-            let receipt = run_prompt(&owner, &mut agent, &grant.attempt_id, "scripted".into(), pending()).await.unwrap();
+            let fixture = Fixture::new("cancel").with_script(&root.path().join("scenario.json"), json!({
+                "observeCancel":true,
+                "prompts":{"quiet":[{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"before cancellation"}}},{"quiet":true}]}
+            }));
+            let (reader, writer) = io::pipe().unwrap();
+            let launch = Launch { test_stderr: Some(writer.into()), ..fixture.launch() };
+            let mut agent = Agent::open(launch, &fixture.cwd, None, PermissionPolicy::Ask, pending()).await.unwrap();
+            let (observed, append_in_flight) = oneshot::channel();
+            let (release, receipt) = oneshot::channel();
+            let (stop, cancel) = oneshot::channel();
+            let owner = FakeOwner { held_append: Mutex::new(Some((observed, receipt))), ..FakeOwner::default() };
+            let drive = run_prompt(&owner, &mut agent, "quiet-attempt", "quiet".into(), async { cancel.await.unwrap(); });
+            let witness = async {
+                append_in_flight.await.unwrap();
+                stop.send(()).unwrap();
+                let line = tokio::task::spawn_blocking(move || {
+                    use std::io::BufRead;
+                    let mut line = String::new();
+                    io::BufReader::new(reader).read_line(&mut line).unwrap();
+                    line
+                }).await.unwrap();
+                assert_eq!(line.trim_end(), "prompt cancellation answered");
+                assert!(owner.finishes.lock().unwrap().is_empty());
+                release.send(if receipt_is_lost { Err(io::Error::other("append receipt lost")) } else { Ok(AppendReply::Accepted) }).unwrap();
+            };
+            let (result, ()) = tokio::join!(drive, witness);
+            assert!(agent.active.is_none(), "settled the active ACP request");
             assert!(agent.shutdown().await.unwrap().status.success());
             let updates = owner.updates.into_inner().unwrap();
-            assert!(updates.iter().all(|(_, attempt, _)| attempt == "exact-attempt"));
-            assert!(matches!(&updates[0].2, Update::Text { delta } if delta == "First "));
-            let outcome = if cancel_on_append {
-                assert_eq!(updates.len(), 1);
-                assert_eq!(receipt, FinishReply::Cancelled { attempt_id: "exact-attempt".into() });
-                Outcome::Cancelled
+            assert!(updates.iter().any(|(_, attempt, update)| attempt == "quiet-attempt" && matches!(update, Update::Text { delta } if delta == "before cancellation")));
+            assert!(!updates.iter().any(|(_, _, update)| matches!(update, Update::Text { delta } if delta == "late after cancel")));
+            let finishes = owner.finishes.into_inner().unwrap();
+            if receipt_is_lost {
+                assert_eq!(result.unwrap_err().to_string(), "append receipt lost");
+                assert!(finishes.is_empty());
             } else {
-                assert!(updates.iter().any(|(_, _, update)| matches!(update, Update::ToolCall { call_id, arguments, .. } if call_id == "fixture-call" && arguments == "null")));
-                assert!(updates.iter().any(|(_, _, update)| matches!(update, Update::ToolResult { call_id, output } if call_id == "fixture-call" && output.contains("Fixture result"))));
-                assert!(matches!(&updates.last().unwrap().2, Update::Text { delta } if delta == "last"));
-                assert_eq!(receipt, FinishReply::Reported);
-                Outcome::Completed
-            };
-            assert_eq!(owner.finishes.into_inner().unwrap(), vec![("exact-attempt".into(), outcome, Some("saved-fixture-session".into()))]);
+                assert_eq!(result.unwrap(), FinishReply::Cancelled { attempt_id: "quiet-attempt".into() });
+                assert!(finishes.iter().any(|(attempt, outcome, _)| attempt == "quiet-attempt" && *outcome == Outcome::Cancelled));
+            }
         }
     }).await.unwrap();
 }

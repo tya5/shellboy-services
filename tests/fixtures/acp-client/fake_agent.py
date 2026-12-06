@@ -89,6 +89,7 @@ class Agent:
                 permission_id = f"fake-permission-{self.serial}"
                 permission = step["permission"]
                 self.permissions[permission_id] = (session, {opt["optionId"] for opt in permission["options"]})
+                audit({"permission_requested": permission_id})
                 emit(id=permission_id, method="session/request_permission", params={
                     **permission, "sessionId": session,
                 })
@@ -104,7 +105,14 @@ class Agent:
             for key, (pending, _) in list(self.permissions.items()):
                 if session == pending:
                     del self.permissions[key]
+            if self.script.get("observeCancel"):
+                update(session, {"sessionUpdate": "agent_message_chunk", "content": {
+                    "type": "text", "text": "late after cancel",
+                }})
+                error(-1, -32603, "Not the active prompt")
             result(active[0], stopReason="cancelled")
+            if self.script.get("observeCancel"):
+                print("prompt cancellation answered", file=sys.stderr, flush=True)
 
     def permission_reply(self, frame):
         permission = self.permissions.pop(frame.get("id"), None)
@@ -115,6 +123,7 @@ class Agent:
         if outcome.get("outcome") == "selected" and outcome.get("optionId") in allowed:
             self.advance(session)
         elif outcome.get("outcome") == "cancelled":
+            audit({"permission_refused": frame["id"]})
             self.cancel(session)
         else:
             request, _ = self.active.pop(session)
