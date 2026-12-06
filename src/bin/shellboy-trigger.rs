@@ -15,6 +15,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[derive(Parser, Debug)]
 #[command(
+    name = "shellboy-trigger",
     version,
     about = "Poll a read-only event source and notify a Shellboy Thread",
     after_help = "Docs: https://github.com/tya5/shellboy-services/blob/main/README.md#receiving-triggers\nRepository: https://github.com/tya5/shellboy-services"

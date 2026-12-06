@@ -36,6 +36,7 @@ fn read(path: &Path) -> Result<String> {
 
 #[derive(Parser)]
 #[command(
+    name = "shellboy-directory",
     version,
     about = "Manage the local Shellboy team directory",
     after_help = "Docs: https://github.com/tya5/shellboy-services/blob/main/docs/team-directory.md\nRepository: https://github.com/tya5/shellboy-services"
