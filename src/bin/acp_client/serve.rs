@@ -1,3 +1,4 @@
+use super::relay::LaunchReplyUnresolved;
 use shellboy_cgi::acp_client::{
     Launch,
     handler::{
@@ -20,7 +21,7 @@ struct Lane {
     session: Option<ThreadSession>,
     active: Option<String>,
     next: Option<Box<TurnGrant>>,
-    fenced: Option<CoreRefusal>,
+    fenced: Option<io::Error>,
 }
 
 struct Settled {
@@ -77,11 +78,11 @@ async fn run_with_session_budget(
                 if let Some(settled) = settled.expect("nonempty set").map_err(io::Error::other)?? {
                     let lane = threads.get_mut(&settled.thread).expect("existing Thread lane");
                     let mut session = match settled.result {
-                        Err(error) if error.get_ref().is_some_and(|cause| cause.is::<CoreRefusal>()) => {
+                        Err(error) if error.get_ref().is_some_and(|cause|
+                            cause.is::<CoreRefusal>() || cause.is::<LaunchReplyUnresolved>()) => {
                             // The observer is joined. No child was spawned and the launch
                             // receipt remains unresolved; never reissue or finish that attempt.
-                            lane.fenced = Some(*error.into_inner().expect("Core refusal")
-                                .downcast::<CoreRefusal>().expect("typed Core refusal"));
+                            lane.fenced = Some(error);
                             if let Some(next) = lane.next.take() {
                                 refuse_turn(&*owner, &next.attempt_id).await?;
                             }
