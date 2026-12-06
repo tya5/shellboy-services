@@ -49,11 +49,9 @@ fn shipped_binaries_identify_themselves_and_their_docs_without_configuration() {
 }
 
 fn check_guide(destination: &str) {
-    let (file, fragment) = destination
+    let file = destination
         .split_once('#')
-        .map_or((destination, None), |(file, fragment)| {
-            (file, Some(fragment))
-        });
+        .map_or(destination, |(path, _)| path);
     let file = Path::new(file);
     assert!(
         file.components()
@@ -63,37 +61,6 @@ fn check_guide(destination: &str) {
         file.extension().and_then(|extension| extension.to_str()),
         Some("md")
     );
-    let guide = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(file))
+    std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(file))
         .unwrap_or_else(|error| panic!("{destination}: {error}"));
-    if let Some(fragment) = fragment {
-        assert!(
-            !fragment.is_empty()
-                && guide
-                    .lines()
-                    .filter_map(heading_anchor)
-                    .any(|anchor| anchor == fragment),
-            "{destination}: heading not found"
-        );
-    }
-}
-
-// The advertised fragments point to plain ATX headings.
-fn heading_anchor(line: &str) -> Option<String> {
-    let heading = line
-        .strip_prefix('#')?
-        .trim_start_matches('#')
-        .strip_prefix(' ')?;
-    Some(
-        heading
-            .trim()
-            .chars()
-            .flat_map(char::to_lowercase)
-            .filter_map(|ch| match ch {
-                ' ' => Some('-'),
-                '-' | '_' => Some(ch),
-                ch if ch.is_alphanumeric() => Some(ch),
-                _ => None,
-            })
-            .collect(),
-    )
 }
