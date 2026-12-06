@@ -131,11 +131,18 @@ def smoke(core, handler, root):
             assert "session/" not in audit.read_text(), "Stage one must not open a session"
 
             call(*edit, refusal="agent_capability_unsupported")
+            start = len(audit_rows())
+            for _ in range(2):
+                report = call("connection", "test", "--connection", "fixture", "--try-reply")
+                assert report == dict(stage="reply", disposition="reported", received_reply=True), report
+            check_methods = [row.get("method") for row in audit_rows()[start:]]
+            assert check_methods.count("session/new") == 2 and check_methods.count("session/prompt") == 2, check_methods
+            assert "session/load" not in check_methods, check_methods
             for thread in (first, call("thread", "create")["thread_id"]):
                 completed_prompt(thread)
                 completed_prompt(thread)
             methods = [row.get("method") for row in audit_rows()]
-            assert methods.count("session/new") == 2 and "session/load" not in methods, methods
+            assert methods.count("session/new") == 4 and "session/load" not in methods, methods
 
             with (fixture_pipe(witness) as active, fixture_pipe(cancel_seen) as seen,
                   fixture_pipe(cancel_release) as release):
