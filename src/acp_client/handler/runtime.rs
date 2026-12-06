@@ -130,18 +130,17 @@ pub async fn turn(
                         cwd: grant.cwd.clone(),
                         agent,
                     },
-                    // Startup failure never certifies descendant cleanup. Retire this
-                    // handler rather than acknowledging and allowing overlap.
                     Err(error) => {
-                        // Before a child exists, there is no supervisor to retire the origin.
-                        if error
+                        match error
                             .get_ref()
                             .and_then(|cause| cause.downcast_ref::<super::super::StartupFailure>())
-                            .is_none()
                         {
-                            owner.retire_process(&launch_id).await?;
+                            Some(failure) if failure.disposition.is_err() => return Err(error),
+                            Some(_) => {}
+                            None => owner.retire_process(&launch_id).await?,
                         }
-                        return Err(error);
+                        refuse_turn(&*owner, &grant.attempt_id).await?;
+                        return Ok(None);
                     }
                 }
             }
