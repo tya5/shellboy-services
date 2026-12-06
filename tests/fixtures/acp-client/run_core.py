@@ -1,4 +1,5 @@
 """Offline smoke test; pass exact locally built Core and Services binaries."""
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -8,15 +9,58 @@ import sys
 import tempfile
 
 
+def await_line(stream):
+    assert select.select([stream], [], [], 10)[0], "Fixture event did not arrive"
+    return stream.readline()
+
+
+@contextmanager
+def fixture_pipe(path):
+    if not path.exists():
+        os.mkfifo(path)
+    with os.fdopen(os.open(path, os.O_RDWR), "r+b", buffering=0) as stream:
+        yield stream
+
+
+@contextmanager
+def running_owner(root, base, config, env):
+    with (root / "owner.stderr").open("w+") as stderr, subprocess.Popen(
+        [*base, "--config", str(config), "serve"], env=env, cwd=root,
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=stderr, bufsize=0,
+    ) as owner:
+        try:
+            ready = json.loads(await_line(owner.stdout))
+            if ready["event"] == "starting":
+                ready = json.loads(await_line(owner.stdout))
+            assert ready["event"] == "ready", ready
+            yield owner, ready["instance_id"]
+        finally:
+            if owner.poll() is None:
+                owner.terminate()
+                try:
+                    owner.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    owner.kill()
+                    owner.wait()
+            stderr.seek(0)
+            if diagnostic := stderr.read():
+                print(diagnostic, file=sys.stderr)
+
+
 def smoke(core, handler, root):
     fixture = Path(__file__).resolve().parent
     audit = root / "audit.jsonl"
     script = root / "fake.json"
     witness = root / "prompt-active"
-    os.mkfifo(witness)
+    cancel_seen = root / "cancel-seen"
+    cancel_release = root / "cancel-release"
     scenario = json.loads((fixture / "scenario.json").read_text())
     scenario["matchPromptParagraph"] = True
     scenario["quietWitness"] = str(witness)
+    scenario["observeCancel"] = True
+    scenario["cancelGate"] = dict(seen=str(cancel_seen), release=str(cancel_release))
+    scenario["savedSessionId"] = "fake-session-1"
+    scenario["loadSession"] = False
     script.write_text(json.dumps(scenario))
     argv = [str(handler), "--shellboy", str(core), "--", sys.executable, "-c",
             "import os,runpy,sys; assert 'SHELLBOY_AGENT_HANDLER_TOKEN' not in os.environ; "
@@ -34,67 +78,117 @@ def smoke(core, handler, root):
                       f"handler.command={json.dumps(argv)}\n")
     env = dict(PATH=os.defpath, HOME=str(root), TMPDIR=str(root))
     base = [str(core), "--data-dir", str(root / "data")]
-    with (root / "owner.stderr").open("w+") as stderr, subprocess.Popen(
-        [*base, "--config", str(config), "serve"], env=env, cwd=root, stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=stderr, bufsize=0,
-    ) as owner:
-        def call(*args):
-            result = subprocess.run([*base, *args], env=env, cwd=root, text=True,
-                                    capture_output=True, timeout=15)
-            assert result.returncode == 0, (args, result.stdout, result.stderr)
-            reply = json.loads(result.stdout)
-            assert reply["ok"], reply
-            return reply["result"]
+    def call(*args, refusal=None):
+        result = subprocess.run([*base, *args], env=env, cwd=root, text=True,
+                                capture_output=True, timeout=15)
+        reply = json.loads(result.stdout)
+        if refusal is not None:
+            assert result.returncode != 0 and not reply["ok"], reply
+            details = reply["error"]["details"]
+            assert (details["reason"], details["capability"], details["connection"]) == (
+                refusal, "cwd_change", "fixture"), reply
+            return None
+        assert result.returncode == 0, (args, result.stdout, result.stderr)
+        assert reply["ok"], reply
+        return reply["result"]
 
-        try:
-            assert select.select([owner.stdout], [], [], 10)[0], "No owner ready event"
-            ready = json.loads(owner.stdout.readline())
-            if ready["event"] == "starting":
-                assert select.select([owner.stdout], [], [], 10)[0], "No owner ready event"
-                ready = json.loads(owner.stdout.readline())
-            assert ready["event"] == "ready", ready
-            report = call("connection", "test", "--connection", "fixture")
-            assert report["protocol_supported"], report
-            assert report["capabilities"]["resume"], report
-            assert not report["capabilities"]["cwd_change"], report
+    def wait_for_run(run, timeout=8000):
+        return call("wait", "--timeout-ms", str(timeout), "--conditions-json",
+                    json.dumps([dict(type="run_ended", run_id=run)]))
+
+    def send(thread, text):
+        return call("message", "send", "--thread", thread, "--text", text)["run_id"]
+
+    def history(thread, run):
+        return call("history", "list", "--thread", thread, "--run", run)["items"]
+
+    def completed_prompt(thread):
+        run = send(thread, "identity")
+        wait = wait_for_run(run)
+        assert wait["status"] == "satisfied", wait
+        rows = history(thread, run)
+        assert any(row["kind"] == "assistant_response" and row["excerpt"] == thread
+                   for row in rows), rows
+
+    def audit_rows():
+        return [json.loads(line) for line in audit.read_text().splitlines()]
+
+    try:
+        with running_owner(root, base, config, env) as (owner, original_instance):
+            first = call("thread", "create")["thread_id"]
+            other_cwd = root / "other"
+            other_cwd.mkdir()
+            edit = ("thread", "set", "--thread", first, "--cwd", str(other_cwd))
+            call(*edit, refusal="agent_capabilities_unknown")
+            for advertised in (False, True):
+                scenario["loadSession"] = advertised
+                script.write_text(json.dumps(scenario))
+                report = call("connection", "test", "--connection", "fixture")
+                assert report["protocol_supported"] and report["auth"] == "unknown", report
+                assert report["capabilities"] == dict(
+                    resume=advertised, cwd_change=False, rewind=False, branch=False,
+                    model_options=False, mid_turn_input=False), report
             assert "session/" not in audit.read_text(), "Stage one must not open a session"
-            for _ in range(2):
-                thread = call("thread", "create")["thread_id"]
-                for _ in range(2):
-                    run = call("message", "send", "--thread", thread, "--text", "identity")["run_id"]
-                    wait = call("wait", "--timeout-ms", "8000", "--conditions-json",
-                                json.dumps([dict(type="run_ended", run_id=run)]))
-                    assert wait["status"] == "satisfied", wait
-                    history = call("history", "list", "--thread", thread, "--run", run)
-                    assert any(row["kind"] == "assistant_response" and row.get("excerpt") == thread
-                               for row in history["items"]), history
-            methods = [json.loads(line).get("method") for line in audit.read_text().splitlines()]
+
+            call(*edit, refusal="agent_capability_unsupported")
+            for thread in (first, call("thread", "create")["thread_id"]):
+                completed_prompt(thread)
+                completed_prompt(thread)
+            methods = [row.get("method") for row in audit_rows()]
             assert methods.count("session/new") == 2 and "session/load" not in methods, methods
-            with os.fdopen(os.open(witness, os.O_RDWR), "rb", buffering=0) as signal:
-                run = call("message", "send", "--thread", thread, "--text", "quiet")["run_id"]
-                assert select.select([signal], [], [], 10)[0], "Fake ACP prompt did not start"
-                assert signal.readline() == b"prompt active\n"
+
+            with (fixture_pipe(witness) as active, fixture_pipe(cancel_seen) as seen,
+                  fixture_pipe(cancel_release) as release):
+                run = send(thread, "quiet")
+                request = int(await_line(active))
                 call("run", "stop", "--run", run)
-                wait = call("wait", "--timeout-ms", "8000", "--conditions-json",
-                            json.dumps([dict(type="run_ended", run_id=run)]))
+                assert int(await_line(seen)) == request, "Cancel did not reach the active prompt"
+                pending = wait_for_run(run, timeout=0)
+                assert pending["status"] == "timeout", pending
+                release.write(b"settle\n")
+                wait = wait_for_run(run)
                 assert wait["status"] == "satisfied", wait
-            assert any(json.loads(line).get("method") == "session/cancel"
-                       for line in audit.read_text().splitlines()), "ACP did not receive cancellation"
+                assert not any(row["kind"] == "assistant_response" for row in history(thread, run))
+                completed_prompt(thread)
             call("shutdown")
             assert owner.wait(timeout=10) == 0
-        finally:
-            if owner.poll() is None:
-                owner.terminate()
-                try:
-                    owner.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    owner.kill()
-                    owner.wait()
-            if handler_log.exists() and (log := handler_log.read_text()):
-                print(log, file=sys.stderr)
-            stderr.seek(0)
-            if diagnostic := stderr.read():
-                print(diagnostic, file=sys.stderr)
+
+        old_audit_size = len(audit_rows())
+        lifetime = root / "fake-lifetime"
+        os.mkfifo(lifetime)
+        scenario["lifetimeWitness"] = str(lifetime)
+        script.write_text(json.dumps(scenario))
+        with running_owner(root, base, config, env) as (owner, replacement_instance):
+            assert replacement_instance != original_instance
+            completed_prompt(thread)
+            rows = audit_rows()[old_audit_size:]
+            assert {"load_session": "fake-session-1", "thread": thread} in rows, rows
+            assert not any(row.get("method") == "session/new" for row in rows), rows
+            with (fixture_pipe(witness) as active,
+                  os.fdopen(os.open(lifetime, os.O_RDONLY | os.O_NONBLOCK), "rb", buffering=0)
+                  as peer_lifetime):
+                interrupted = send(thread, "quiet")
+                assert int(await_line(active)) > 0
+                # The fake agent has opened the writer and stays quiet until Core acts.
+                assert not select.select([peer_lifetime], [], [], 0)[0]
+                owner.kill()
+                assert owner.wait(timeout=10) < 0
+                assert await_line(peer_lifetime) == b"", "Old fake peer survived owner death"
+
+        records_before_restart = audit_rows()
+        with running_owner(root, base, config, env) as (owner, recovered_instance):
+            assert recovered_instance not in (original_instance, replacement_instance)
+            recovery = call("run", "get", "--run", interrupted)
+            assert recovery["run_id"] == interrupted and recovery["state"] == "stopped", recovery
+            assert recovery["context"]["stop_reason"] == "previous_instance_interrupted", recovery
+            assert recovery["context"]["recovery_reason"]["result_uncertain"], recovery
+            assert not any(row["kind"] == "assistant_response" for row in history(thread, interrupted))
+            assert audit_rows() == records_before_restart, "Restart implicitly launched or replayed ACP"
+            call("shutdown")
+            assert owner.wait(timeout=10) == 0
+    finally:
+        if sys.exc_info()[0] and handler_log.exists() and (log := handler_log.read_text()):
+            print(log, file=sys.stderr)
 
 
 if __name__ == "__main__":
