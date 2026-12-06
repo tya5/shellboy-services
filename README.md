@@ -52,6 +52,11 @@ For live team discovery and receipt-backed ask admission, see the [transactional
 
 ## Build and releases
 
+For prebuilt binaries and searchable guides, see [Install Services and register
+its Docs source](docs/install.md). Register the extracted recipes archive as
+`shellboy-services` to find the catalogue, docs and
+recipes from any Thread on the selected owner.
+
 With Rust 1.99.1 installed, run `cargo +1.99.1 build --release --locked --bins`.
 CI checks formatting, Clippy with warnings denied, and locked tests on Linux,
 macOS, and Windows. POSIX-only recipe checks run on Linux and macOS; Rust tests

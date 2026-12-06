@@ -12,14 +12,17 @@ Create a portable, static Shellboy app page and a separate local service. The pa
 
 ## Not built
 
-- `shellboy-cgi` is a planned prebuilt binary, not included here. Its contract is: `shellboy-cgi FOLDER`; `POST /<name>` runs `FOLDER/handlers/<name>.sh`, `.ps1`, or `.cmd`; the request body is stdin, stdout is the response, and non-zero exit becomes a typed error. The handlers here target that contract and cannot run until the binary is available.
+- `shellboy-cgi` is a prebuilt binary in the Services platform archive. Its contract is: `shellboy-cgi FOLDER`; `POST /<name>` runs `FOLDER/handlers/<name>.sh`, `.ps1`, or `.cmd`; the request body is stdin, stdout is the response, and non-zero exit becomes a typed error.
 - The Core `service.endpoint` read (#462) and Studio named `shellboy.call(serviceName, path, body)` API (#177) must be present in the installed versions. These capabilities are not added by this recipe.
 - No task creation/editing API, external kanban integration, OAuth, credential storage, MCP bridge, installer, registry, public listener, or Core modification is provided.
 
 ## Prerequisites
 
+For discovery from any Thread on your selected owner, [register the extracted
+Services docs and recipes as the `shellboy-services` Docs source](../../docs/install.md#register-services-docs-and-recipes).
+
 - Shellboy Core with named services and the endpoint lookup from #462, and Studio with the named-service app API from #177.
-- A released `shellboy-cgi` binary for the current operating system, available on `PATH`; it is not yet built.
+- A released `shellboy-cgi` binary for the current operating system, available on `PATH`.
 - POSIX `sh` on macOS/Linux, or PowerShell on Windows. The recipe registers only the handler for the current platform; keep both files in the service folder so the other platform can use the same recipe.
 - A Shellboy Thread in which you can add a service and a `shellboy-app:` artifact. The service and artifact must belong to that same Thread.
 - A place outside the artifact folder for the service files. The sample contains only local sample board data and needs no credentials.

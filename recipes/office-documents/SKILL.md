@@ -15,6 +15,9 @@ No document server, cloud Office API, Core adapter, OCR workflow, or promise of 
 
 ## Prerequisites
 
+For discovery from any Thread on your selected owner, [register the extracted
+Services docs and recipes as the `shellboy-services` Docs source](../../docs/install.md#register-services-docs-and-recipes).
+
 Use an approved private workspace outside synced folders, with disposable outputs and an opt-in tool install. Select only the tools needed. These are the versions tried, not a recommendation to run old builds on untrusted inputs:
 
 | Tool | Pinned version tried | No-admin setup on macOS |

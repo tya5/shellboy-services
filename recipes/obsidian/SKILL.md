@@ -23,6 +23,9 @@ configure existing Obsidian plugins or sync; they may react to an approved edit.
 
 ## Prerequisites
 
+For discovery from any Thread on your selected owner, [register the extracted
+Services docs and recipes as the `shellboy-services` Docs source](../../docs/install.md#register-services-docs-and-recipes).
+
 - Shellboy Core v0.23.0 or later, with the owner Docs registry and guarded
   source removal. Select the intended running local owner by its data directory.
 - The official [Obsidian CLI](https://help.obsidian.md/cli), registered from

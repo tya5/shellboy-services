@@ -1,5 +1,9 @@
 # Slack mentions as Shellboy requests
 
+For discovery from any Thread on your selected owner, [register the extracted
+Services docs and recipes as the `shellboy-services` Docs source](../../docs/install.md#register-services-docs-and-recipes).
+
+
 `shellboy-chat` connects out to Slack Socket Mode. It needs no inbound port,
 Slack signing secret, user token, or Core change. This slice accepts human bot
 mentions in explicitly mapped channels. It does not accept DMs, read Slack

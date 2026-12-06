@@ -1,5 +1,9 @@
 # Teams channel mentions as Shellboy requests
 
+For discovery from any Thread on your selected owner, [register the extracted
+Services docs and recipes as the `shellboy-services` Docs source](../../docs/install.md#register-services-docs-and-recipes).
+
+
 This recipe uses a single-tenant Azure Bot and a public HTTPS messaging endpoint.
 It accepts text mentions in mapped team channels that supply a thread-root ID.
 It does not use Graph, resource-specific consent, Teams Socket Mode, personal

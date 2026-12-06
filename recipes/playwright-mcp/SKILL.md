@@ -20,6 +20,9 @@ Use the pinned Playwright MCP package in either of two explicit modes. The `shel
 
 ## Prerequisites
 
+For discovery from any Thread on your selected owner, [register the extracted
+Services docs and recipes as the `shellboy-services` Docs source](../../docs/install.md#register-services-docs-and-recipes).
+
 - The built `shellboy-mcp` binary on `PATH`.
 - Node.js 20 or newer and npm with `npx` available; the first invocation may fetch the explicitly pinned package. Keep `PATH` allow-listed so the isolated child environment can locate `npx` and `node`.
 - A person-selected browser choice and target website. Do not point it at a sensitive account without explicit approval.
