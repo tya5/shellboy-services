@@ -258,7 +258,24 @@ mod tests {
                 attempt,
                 "rejected-issue" | "unresolved-issue" | "blocked-successor"
             ) {
-                return self.relay.issue_process(grant).await;
+                let result = self.relay.issue_process(grant).await;
+                if attempt == "unresolved-issue" {
+                    let error = result.as_ref().err().expect("uncertain issue receipt");
+                    let receipt = error
+                        .get_ref()
+                        .unwrap()
+                        .downcast_ref::<CoreRefusal>()
+                        .unwrap();
+                    let launch = receipt
+                        .launch_id
+                        .as_deref()
+                        .expect("qualified launch identity");
+                    assert!(receipt.may_have_been_applied);
+                    assert!(receipt.operation_id.starts_with("fixture.2:"));
+                    assert!(launch.starts_with("fixture.2:"));
+                    assert_ne!(receipt.operation_id, launch);
+                }
+                return result;
             }
             Ok((
                 format!("fixture:{attempt}"),
@@ -345,7 +362,7 @@ for line in sys.stdin:
     else:
         assert command == 'agent.turn.wait' and 'attempt_id' not in args
         record = 'pull'
-        code = 'resource_limit'
+        code = 'storage_limit'
         details.update(reason='operation_epoch_rolled', request_may_have_been_applied=False)
     with open('requests', 'a') as audit:
         audit.write(record+'\n')
