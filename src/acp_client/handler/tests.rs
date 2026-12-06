@@ -17,7 +17,7 @@ pub(super) struct FakeOwner {
     updates: Mutex<Vec<(String, String, Update)>>,
     pub(super) finishes: Mutex<Vec<(String, Outcome, Option<String>)>>,
     checks: Mutex<Vec<(String, CheckReport)>>,
-    held_append: Mutex<Option<HeldAppend>>,
+    pub(super) held_append: Mutex<Option<HeldAppend>>,
 }
 
 impl HandlerClient for FakeOwner {
@@ -107,7 +107,7 @@ async fn projects_one_declaration_and_one_terminal_result_per_tool() {
         }));
         let owner = FakeOwner::default();
         let mut agent = Agent::open(fixture.launch(), &fixture.cwd, None, PermissionPolicy::Ask, pending()).await.unwrap();
-        assert_eq!(run_prompt(&owner, &mut agent, "tool-attempt", "tools".into(), pending()).await.unwrap(), FinishReply::Reported);
+        assert_eq!(run_prompt(&owner, &mut agent, "tool-attempt", "tools".into(), pending()).await.unwrap(), (FinishReply::Reported, Outcome::Completed));
         assert!(agent.shutdown().await.unwrap().status.success());
         let updates = owner.updates.into_inner().unwrap();
         assert!(updates.iter().all(|(_, attempt, _)| attempt == "tool-attempt"));
@@ -150,9 +150,12 @@ async fn denies_the_correlated_permission_without_authority() {
             )
             .await
             .unwrap(),
-            FinishReply::Cancelled {
-                attempt_id: "permission-attempt".into()
-            }
+            (
+                FinishReply::Cancelled {
+                    attempt_id: "permission-attempt".into()
+                },
+                Outcome::Cancelled
+            )
         );
         assert!(agent.shutdown().await.unwrap().status.success());
         let records = audit(&path);
@@ -229,7 +232,7 @@ async fn cancels_the_peer_while_an_append_receipt_is_held() {
                 assert_eq!(result.unwrap_err().to_string(), "append receipt lost");
                 assert!(finishes.is_empty());
             } else {
-                assert_eq!(result.unwrap(), FinishReply::Cancelled { attempt_id: "quiet-attempt".into() });
+                assert_eq!(result.unwrap(), (FinishReply::Cancelled { attempt_id: "quiet-attempt".into() }, Outcome::Cancelled));
                 assert!(finishes.iter().any(|(attempt, outcome, _)| attempt == "quiet-attempt" && *outcome == Outcome::Cancelled));
             }
         }
@@ -282,7 +285,13 @@ async fn explicit_reply_check_uses_fresh_session_without_turn_updates() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("reply-audit");
-        let fixture = Fixture::new("reply-fixture").with_audit(&path);
+        let prompt = "Reply with OK.".repeat(30);
+        let fixture = Fixture::new("reply-fixture")
+            .with_script(
+                &root.path().join("script.json"),
+                json!({"prompts":{(&prompt):[reply_text("OK")]}}),
+            )
+            .with_audit(&path);
         let owner = FakeOwner::default();
         for id in ["first", "second"] {
             assert_eq!(
@@ -290,13 +299,13 @@ async fn explicit_reply_check_uses_fresh_session_without_turn_updates() {
                     &owner,
                     id,
                     fixture.launch(),
-                    root.path(),
-                    "Reply with OK.".into(),
+                    Ok(root.path()),
+                    prompt.clone(),
                     pending()
                 )
                 .await
                 .unwrap(),
-                CheckReply::Reported
+                ReplyCheckOutcome::Reported(CheckReply::Reported)
             );
         }
         let rows = audit(&path);
@@ -331,6 +340,83 @@ async fn explicit_reply_check_uses_fresh_session_without_turn_updates() {
                     }
                 )
             ]
+        );
+    })
+    .await
+    .unwrap();
+}
+
+fn reply_text(text: &str) -> Value {
+    json!({"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}})
+}
+
+#[tokio::test]
+async fn reply_check_reports_real_nonzero_exit_without_interrupting_live_prompt() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let root = tempfile::tempdir().unwrap();
+        let audit_path = root.path().join("diagnostic-audit");
+        let check = Fixture::new("diagnostic")
+            .with_script(
+                &root.path().join("diagnostic.json"),
+                json!({"exitCode":7,"prompts":{"check":[reply_text("OK")]}}),
+            )
+            .with_audit(&audit_path);
+        let live = Fixture::new("live");
+        let mut agent = Agent::open(
+            live.launch(),
+            &live.cwd,
+            None,
+            PermissionPolicy::Ask,
+            pending(),
+        )
+        .await
+        .unwrap();
+        let (observed, append_in_flight) = oneshot::channel();
+        let (release, receipt) = oneshot::channel();
+        let owner = FakeOwner {
+            held_append: Mutex::new(Some((observed, receipt))),
+            ..FakeOwner::default()
+        };
+        let ordinary = run_prompt(&owner, &mut agent, "live", "identity".into(), pending());
+        let diagnostic = async {
+            append_in_flight.await.unwrap();
+            assert_eq!(
+                run_reply_check(
+                    &owner,
+                    "negative",
+                    check.launch(),
+                    Ok(root.path()),
+                    "check".into(),
+                    pending()
+                )
+                .await
+                .unwrap(),
+                ReplyCheckOutcome::Reported(CheckReply::Reported)
+            );
+            assert_eq!(
+                *owner.checks.lock().unwrap(),
+                [(
+                    "negative".into(),
+                    CheckReport::Reply {
+                        received_reply: false
+                    }
+                )]
+            );
+            assert!(owner.finishes.lock().unwrap().is_empty());
+            release.send(Ok(AppendReply::Accepted)).unwrap();
+        };
+        let (ordinary, ()) = tokio::join!(ordinary, diagnostic);
+        assert_eq!(
+            ordinary.unwrap(),
+            (FinishReply::Reported, Outcome::Completed)
+        );
+        assert!(agent.shutdown().await.unwrap().status.success());
+        assert_eq!(
+            audit(&audit_path)
+                .iter()
+                .filter(|row| row["method"] == "session/prompt")
+                .count(),
+            1
         );
     })
     .await

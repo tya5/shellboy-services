@@ -191,55 +191,112 @@ pub async fn run_check(
         .await
 }
 
-/// An explicit owner grant opens a disposable session, never a Thread lane.
-/// A lost prompt or finish receipt never causes another prompt.
+/// The diagnostic owns its child and one report, never a Thread lane.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReplyCheckOutcome {
+    Reported(CheckReply),
+    Uncertain,
+}
+
 pub async fn run_reply_check(
     owner: &impl HandlerClient,
     check_id: &str,
     launch: Launch<'_>,
-    cwd: &std::path::Path,
+    cwd: io::Result<&std::path::Path>,
     prompt: String,
     cancel: impl Future<Output = ()>,
-) -> io::Result<CheckReply> {
-    if prompt.trim().is_empty() || prompt.len() > 256 {
-        return Err(io::Error::other("Invalid ACP reply check prompt"));
-    }
+) -> io::Result<ReplyCheckOutcome> {
     let mut cancel = std::pin::pin!(cancel);
-    let mut agent =
-        Agent::open(launch, cwd, None, super::PermissionPolicy::Ask, &mut cancel).await?;
-    let result = async {
-        agent.hold_prompt(prompt)?;
-        if !agent.start_next()? {
-            return Err(io::Error::other("ACP reply check did not start"));
+    let opened = match cwd {
+        Ok(cwd) => Agent::open(launch, cwd, None, super::PermissionPolicy::Ask, &mut cancel).await,
+        Err(error) => Err(error),
+    };
+    let mut agent = match opened {
+        Ok(agent) => agent,
+        Err(error) => {
+            if error
+                .get_ref()
+                .and_then(|cause| cause.downcast_ref::<super::StartupFailure>())
+                .is_some_and(|failure| failure.disposition.is_err())
+            {
+                return Err(error);
+            }
+            return Ok(report_reply_check(owner, check_id, false).await);
         }
-        let mut received_text = false;
-        loop {
-            let event = tokio::select! {
-                biased;
-                () = &mut cancel => {
-                    agent.cancel()?;
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, "ACP reply check did not settle"));
-                }
-                event = agent.next_event() => event?,
-            };
-            match event {
-                Event::TextDelta(text) => received_text |= !text.trim().is_empty(),
-                Event::Finished { reason } => return Ok(reason == "end_turn" && received_text),
-                Event::Approval { id, automated: None, .. } => agent.answer_permission(id, None)?,
-                _ => {},
+    };
+    // A rejected reservation has not reached ACP. After reservation, a lost
+    // terminal response is ambiguous, even if shutdown proves the child exited.
+    let started = agent.hold_prompt(prompt).and_then(|()| agent.start_next());
+    let result = if matches!(started, Ok(true)) {
+        drive_reply_check(&mut agent, &mut cancel).await.ok()
+    } else {
+        Some(false)
+    };
+    let exit = agent.shutdown().await?;
+    Ok(match result {
+        Some(received) => {
+            report_reply_check(owner, check_id, received && exit.status.success()).await
+        }
+        None => ReplyCheckOutcome::Uncertain,
+    })
+}
+
+async fn drive_reply_check(
+    agent: &mut Agent,
+    cancel: impl Future<Output = ()>,
+) -> io::Result<bool> {
+    let mut cancel = std::pin::pin!(cancel);
+    let mut received_text = false;
+    loop {
+        let event = tokio::select! {
+            biased;
+            () = &mut cancel => {
+                agent.cancel()?;
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "ACP reply check did not settle"));
+            }
+            event = agent.next_event() => event?,
+        };
+        match event {
+            Event::TextDelta(text) => received_text |= !text.trim().is_empty(),
+            Event::Finished { reason } => return Ok(reason == "end_turn" && received_text),
+            Event::Approval {
+                id,
+                automated: None,
+                ..
+            } => agent.answer_permission(id, None)?,
+            _ => {}
+        }
+    }
+}
+
+async fn report_reply_check(
+    owner: &impl HandlerClient,
+    check_id: &str,
+    received_reply: bool,
+) -> ReplyCheckOutcome {
+    match owner
+        .finish_check(None, check_id, CheckReport::Reply { received_reply })
+        .await
+    {
+        Ok(receipt) => ReplyCheckOutcome::Reported(receipt),
+        Err(_) => ReplyCheckOutcome::Uncertain,
+    }
+}
+
+pub async fn refuse_turn(owner: &impl HandlerClient, attempt: &str) -> io::Result<()> {
+    match owner.finish(None, attempt, Outcome::Failed, None).await? {
+        FinishReply::Reported => Ok(()),
+        FinishReply::Cancelled { attempt_id } if attempt_id == attempt => {
+            match owner
+                .finish(None, attempt, Outcome::Cancelled, None)
+                .await?
+            {
+                FinishReply::Cancelled { attempt_id } if attempt_id == attempt => Ok(()),
+                _ => Err(io::Error::other("Wrong refused Turn settlement")),
             }
         }
-    }.await;
-    agent.shutdown().await?;
-    owner
-        .finish_check(
-            None,
-            check_id,
-            CheckReport::Reply {
-                received_reply: result?,
-            },
-        )
-        .await
+        _ => Err(io::Error::other("Wrong refused Turn settlement")),
+    }
 }
 
 /// Drive one already-open session. The caller owns process cleanup on error and
@@ -250,7 +307,7 @@ pub async fn run_prompt(
     attempt: &str,
     prompt: String,
     cancel: impl Future<Output = ()>,
-) -> io::Result<FinishReply> {
+) -> io::Result<(FinishReply, Outcome)> {
     if !matches!(agent.policy, super::PermissionPolicy::Ask) {
         return Err(io::Error::other(
             "Core step one cannot authorize ACP permissions",
@@ -337,7 +394,7 @@ pub async fn run_prompt(
     if matches!(&receipt, FinishReply::Cancelled { attempt_id } if attempt_id != attempt) {
         return Err(io::Error::other("Wrong cancelled attempt"));
     }
-    Ok(receipt)
+    Ok((receipt, outcome))
 }
 
 fn check_append_attempt(reply: AppendReply, attempt: &str) -> io::Result<bool> {
