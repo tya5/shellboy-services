@@ -247,10 +247,10 @@ async fn reap(
         }),
         Err(_) => {
             // The wait status is authoritative; the request may race a natural exit.
-            child.start_kill()?;
+            let termination_requested = child.start_kill().is_ok();
             child.wait().await.map(|status| ChildExit {
                 status,
-                termination_requested: true,
+                termination_requested,
             })
         }
     }

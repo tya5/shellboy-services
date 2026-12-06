@@ -201,6 +201,34 @@ pub struct Capabilities {
 
 pub mod runtime;
 
+pub(super) fn classify_launch_error(error: &io::Error) -> Option<LaunchFailure> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_BAD_EXE_FORMAT, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND,
+        };
+        match error.raw_os_error().map(|code| code as u32) {
+            Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) => Some(LaunchFailure::NotFound),
+            Some(ERROR_BAD_EXE_FORMAT | ERROR_ACCESS_DENIED) => Some(LaunchFailure::NotExecutable),
+            _ => None,
+        }
+    }
+    #[cfg(unix)]
+    match error.kind() {
+        io::ErrorKind::NotFound => Some(LaunchFailure::NotFound),
+        io::ErrorKind::PermissionDenied => Some(LaunchFailure::NotExecutable),
+        _ if error.raw_os_error() == Some(libc::ENOEXEC) => Some(LaunchFailure::NotExecutable),
+        _ => None,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum HandshakeOutcome {
+    Reported(CheckReply),
+    Cancelled,
+    Uncertain,
+}
+
 /// Stage one never opens a session or sends a prompt.
 pub async fn run_check(
     owner: &impl HandlerClient,
@@ -208,16 +236,16 @@ pub async fn run_check(
     check_id: &str,
     launch: Launch<'_>,
     cancel: impl Future<Output = ()>,
-) -> io::Result<CheckReply> {
+) -> io::Result<HandshakeOutcome> {
     let check = super::check(launch, cancel).await;
-    if check.cancelled || check.cleanup_ok == Some(false) {
+    if check.cleanup_ok == Some(false) {
         return Err(io::Error::other(check.message));
     }
+    if check.cancelled {
+        return Ok(HandshakeOutcome::Cancelled);
+    }
     let launch_failure = match check.spawn_error {
-        Some(io::ErrorKind::NotFound) => Some(LaunchFailure::NotFound),
-        Some(io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidInput) => {
-            Some(LaunchFailure::NotExecutable)
-        }
+        Some(failure) => Some(failure),
         _ if !check.version_ok && check.capabilities.is_none() => check
             .exit
             .filter(|exit| !exit.termination_requested)
@@ -242,7 +270,7 @@ pub async fn run_check(
                 == Some(true),
         ..Capabilities::default()
     };
-    owner
+    let outcome = owner
         .finish_check(
             operation,
             check_id,
@@ -254,7 +282,11 @@ pub async fn run_check(
                 launch_failure,
             },
         )
-        .await
+        .await;
+    Ok(match outcome {
+        Ok(receipt) => HandshakeOutcome::Reported(receipt),
+        Err(_) => HandshakeOutcome::Uncertain,
+    })
 }
 
 /// The diagnostic owns its child and one report, never a Thread lane.
