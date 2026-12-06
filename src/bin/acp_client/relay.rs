@@ -26,6 +26,16 @@ struct HandlerKey {
     token: String,
 }
 
+#[derive(Debug)]
+pub(super) struct PullEpochExpired;
+
+impl std::fmt::Display for PullEpochExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Core refused the fresh handler pull: operation_epoch_stale")
+    }
+}
+impl std::error::Error for PullEpochExpired {}
+
 enum Lane {
     Empty,
     Open(Pipe),
@@ -155,6 +165,17 @@ impl Client {
             ));
         }
         pipe.in_flight = false;
+        if !response.ok
+            && operation.is_none()
+            && command == "agent.turn.wait"
+            && args.get("attempt_id").is_none()
+            && response.error.as_ref().is_some_and(|error| {
+                error["code"] == "operation_expired"
+                    && error["details"]["reason"] == "operation_epoch_stale"
+            })
+        {
+            return Err(io::Error::other(PullEpochExpired));
+        }
         if !response.ok || response.error.is_some() {
             return Err(io::Error::other("Core refused the handler operation"));
         }
