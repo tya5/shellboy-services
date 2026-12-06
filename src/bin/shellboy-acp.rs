@@ -91,6 +91,7 @@ impl Output {
 
 #[derive(Clone, Parser)]
 #[command(
+    name = "shellboy-acp",
     version,
     about = "Bridge ACP editors to a local Shellboy owner",
     after_help = "Docs: https://github.com/tya5/shellboy-services/blob/main/docs/acp-zed.md\nRepository: https://github.com/tya5/shellboy-services"
