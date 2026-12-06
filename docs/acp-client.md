@@ -9,8 +9,8 @@ ACP agent to editors such as Zed.
 
 This guide describes the development branch for Services #68. No stable
 Core/Services pairing or released binary is declared here. Use an explicitly
-paired Core build with `shellboy handler connect` (the native relay checkpoint
-uses Core `92d46ee10e7ed648f6c1619de21bde52d63364a9`, protocol 102).
+paired Core build from [the development test pin](../.github/acp-core-pin.txt).
+This pin is for testing, not a released or install-qualified pairing.
 From the Services source checkout:
 
 ```sh
