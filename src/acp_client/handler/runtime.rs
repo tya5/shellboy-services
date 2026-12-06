@@ -108,6 +108,7 @@ pub async fn turn(
                 );
                 let exit_owner = Arc::clone(&owner);
                 let exit_launch = launch_id.clone();
+                let exit_notice = exit_notice.clone();
                 let agent = Agent::open_with_exit(
                     Launch::new(&config.argv, &env),
                     &grant.cwd,
