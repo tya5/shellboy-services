@@ -132,6 +132,8 @@ class Agent:
         elif "id" not in frame:
             return
         elif method == "initialize":
+            if self.script.get("quietInitialize") is True:
+                return
             self.initialized = True
             result(request, protocolVersion=1, agentCapabilities={"loadSession": True},
                    agentInfo={"name": "shellboy-fake-agent", "version": "1"}, authMethods=[])

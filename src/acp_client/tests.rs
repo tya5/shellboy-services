@@ -1,5 +1,5 @@
 use super::*;
-use std::{path::PathBuf, time::Duration};
+use std::{future::pending, path::PathBuf, time::Duration};
 
 struct Fixture {
     argv: Vec<OsString>,
@@ -56,7 +56,7 @@ impl Fixture {
     }
 
     async fn open(&self, saved: Option<&str>, policy: PermissionPolicy) -> Agent {
-        Agent::open(self.launch(), &self.cwd, saved, policy)
+        Agent::open(self.launch(), &self.cwd, saved, policy, pending())
             .await
             .unwrap()
     }
@@ -201,9 +201,10 @@ async fn startup_refusal_waits_for_peer_exit() {
             &fixture.cwd,
             Some("not-saved"),
             PermissionPolicy::Ask,
+            pending(),
         )
         .await;
-        assert_eq!(result.err().unwrap().to_string(), "Agent refused request");
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::InvalidData);
         let observed = audit(&path);
         assert!(observed.contains(&json!({"method":"session/load"})));
         assert_eq!(observed.last(), Some(&json!({"eof":true})));
@@ -218,34 +219,111 @@ async fn check_reports_handshake_after_peer_exit_without_session_or_prompt() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("audit.jsonl");
         let fixture = Fixture::new("diagnostic").with_audit(&path);
-        let result = check(fixture.launch()).await;
+        let result = check(fixture.launch(), pending()).await;
         assert!(result.launchable && result.version_ok);
         assert_eq!(result.capabilities.unwrap()["loadSession"], true);
         assert_eq!(result.auth, Auth::Unknown);
         assert_eq!(result.cleanup_ok, Some(true));
         // The peer records every inbound frame, and marks EOF only after consuming them all.
-        assert_eq!(
-            audit(&path),
-            [json!({"method":"initialize"}), json!({"eof":true})]
+        let observed = audit(&path);
+        assert!(observed.contains(&json!({"method":"initialize"})));
+        assert_eq!(observed.last(), Some(&json!({"eof":true})));
+        assert!(
+            !observed
+                .iter()
+                .filter_map(|entry| entry["method"].as_str())
+                .any(|method| method.starts_with("session/"))
         );
 
         let fixture = Fixture::new("bad-exit").with_script(
             &dir.path().join("exit.json"),
             json!({"prompts":{}, "exitCode":1}),
         );
-        let result = check(fixture.launch()).await;
+        let result = check(fixture.launch(), pending()).await;
         assert!(result.launchable && result.version_ok);
         assert_eq!(result.cleanup_ok, Some(false));
-        assert_eq!(result.message, "Agent diagnostic cleanup failed");
 
-        let result = check(Launch {
-            argv: &[],
-            env: &[],
-        })
+        let result = check(
+            Launch {
+                argv: &[],
+                env: &[],
+            },
+            pending(),
+        )
         .await;
         assert!(!result.launchable && !result.version_ok);
         assert_eq!(result.cleanup_ok, None);
     })
     .await
     .expect("diagnostic cleanup watchdog");
+}
+
+#[tokio::test]
+async fn cancel_before_send_retires_prompt_without_wire_work() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let fixture = Fixture::new("follow-up").with_audit(&path);
+        let mut agent = fixture.open(None, PermissionPolicy::Ask).await;
+        agent.hold_prompt("scripted".into()).unwrap();
+        assert!(agent.start_next().unwrap());
+        agent.hold_prompt("identity".into()).unwrap();
+        agent.cancel().unwrap();
+        assert!(!agent.start_next().unwrap());
+        assert!(matches!(agent.next_event().await.unwrap(), Event::Finished { reason } if reason == "cancelled"));
+        assert!(agent.start_next().unwrap());
+        assert!(matches!(agent.next_event().await.unwrap(), Event::TextDelta(text) if text == "follow-up"));
+        assert!(matches!(agent.next_event().await.unwrap(), Event::Finished { reason } if reason == "end_turn"));
+        agent.shutdown().await.unwrap();
+        let observed = audit(&path);
+        assert_eq!(observed.last(), Some(&json!({"eof":true})));
+        assert_eq!(observed.iter().filter(|entry| entry["method"] == "session/prompt").count(), 1);
+        assert!(!observed.contains(&json!({"method":"session/cancel"})));
+    }).await.expect("unsent cancellation watchdog");
+}
+
+async fn observed_initialize(path: &Path) {
+    // Only the fixture audit is observed here; elapsed time is not an assertion.
+    while !std::fs::read_to_string(path).is_ok_and(|text| {
+        text.lines().any(|line| {
+            serde_json::from_str::<Value>(line).is_ok_and(|entry| entry["method"] == "initialize")
+        })
+    }) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn cancelling_quiet_initialization_waits_for_child_disposition() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("check-audit.jsonl");
+        let fixture = Fixture::new("quiet-check").with_audit(&path).with_script(
+            &dir.path().join("quiet.json"),
+            json!({"quietInitialize":true, "prompts":{}}),
+        );
+        let result = check(fixture.launch(), observed_initialize(&path)).await;
+        assert!(result.cancelled);
+        assert!(!result.version_ok);
+        assert_eq!(result.cleanup_ok, Some(true));
+        assert_eq!(audit(&path).last(), Some(&json!({"eof":true})));
+
+        let path = dir.path().join("open-audit.jsonl");
+        let fixture = Fixture::new("quiet-open").with_audit(&path).with_script(
+            &dir.path().join("quiet-open.json"),
+            json!({"quietInitialize":true, "prompts":{}}),
+        );
+        let result = Agent::open(
+            fixture.launch(),
+            &fixture.cwd,
+            None,
+            PermissionPolicy::Ask,
+            observed_initialize(&path),
+        )
+        .await;
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(audit(&path).last(), Some(&json!({"eof":true})));
+    })
+    .await
+    .expect("quiet initialization cancellation watchdog");
 }

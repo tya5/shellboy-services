@@ -12,19 +12,22 @@ Load replay is discarded rather than reported as a new prompt's output. An
 unsupported or refused load is an error, not an implicit new session.
 
 The caller may hold follow-ups, but `start_next` does not enqueue a prompt until
-the prior prompt has settled. `cancel` enqueues once and does not release that
-slot; the matching prompt response settles it. `next_event` pumps both pipes,
+the prior prompt has settled. Cancellation retires a wholly unsent prompt
+locally without contacting the agent. Once writing has started, cancellation
+finishes the frame, sends one cancel, and waits for the matching prompt response.
+In either case, `next_event` reports settlement before releasing the slot. It pumps both pipes,
 including queued prompt, cancellation, and approval frames, and emits neutral events. In
 ask mode the caller answers the exact approval ID through `answer_permission`.
 Allow mode selects an offered allow option; the transport never executes the
 requested tool or implements client terminal or file-system callbacks.
 
 Use `check` for the launch and handshake only. It does not create a session,
-send a prompt, or infer sign-in from advertised auth methods. The caller owns
-outer cancellation and any policy for unresponsive processes. On transport or
-protocol failure, shut down the instance rather than replaying an uncertain
-prompt. Explicit shutdown, failed startup, and the diagnostic share direct-child
-cleanup: close stdin, drain output while waiting for exit, and kill and reap if
+send a prompt, or infer sign-in from advertised auth methods. To cancel `check`
+or `Agent::open`, resolve its cancellation future and await the result to observe
+cleanup. Dropping the wait also requests cleanup from the child supervisor, but
+does not report its result to the caller. On transport or protocol failure, shut
+down the instance rather than replaying an uncertain prompt. Explicit shutdown,
+failed startup, and the diagnostic share direct-child cleanup: close stdin, drain output while waiting for exit, and kill and reap if
 graceful cleanup fails. Diagnostic cleanup failure is reported separately from
 handshake facts. None of this proves native descendant or durable Core settlement.
 
