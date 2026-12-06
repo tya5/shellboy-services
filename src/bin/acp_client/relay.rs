@@ -275,6 +275,8 @@ mod tests {
         let mut command = Pipe::command(&python);
         command.current_dir(directory.path());
         let client = Client {
+            program: python,
+
             key: HandlerKey {
                 connection: "fixture".into(),
                 token: "fixture-key".into(),
