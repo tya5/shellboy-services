@@ -4,39 +4,19 @@ use std::{path::Path, process::Command};
 fn shipped_binaries_identify_themselves_and_their_docs_without_configuration() {
     let cwd = tempfile::tempdir().unwrap();
     let bins = [
-        (env!("CARGO_BIN_EXE_shellboy-acp"), "docs/acp-zed.md"),
-        (env!("CARGO_BIN_EXE_shellboy-cgi"), "README.md#cgi-limits"),
-        (
-            env!("CARGO_BIN_EXE_shellboy-chat"),
-            "README.md#slack-mention-bridge",
-        ),
-        (
-            env!("CARGO_BIN_EXE_shellboy-directory"),
-            "docs/team-directory.md",
-        ),
-        (
-            env!("CARGO_BIN_EXE_shellboy-editor"),
-            "recipes/editor/SKILL.md",
-        ),
-        (
-            env!("CARGO_BIN_EXE_shellboy-login"),
-            "README.md#local-oauth-login-helper",
-        ),
-        (
-            env!("CARGO_BIN_EXE_shellboy-mcp"),
-            "README.md#mcp-servers-as-cli-tools",
-        ),
-        (
-            env!("CARGO_BIN_EXE_shellboy-team"),
-            "docs/team-reporting.md",
-        ),
-        (
-            env!("CARGO_BIN_EXE_shellboy-trigger"),
-            "README.md#receiving-triggers",
-        ),
+        env!("CARGO_BIN_EXE_shellboy-acp"),
+        env!("CARGO_BIN_EXE_shellboy-cgi"),
+        env!("CARGO_BIN_EXE_shellboy-chat"),
+        env!("CARGO_BIN_EXE_shellboy-directory"),
+        env!("CARGO_BIN_EXE_shellboy-editor"),
+        env!("CARGO_BIN_EXE_shellboy-login"),
+        env!("CARGO_BIN_EXE_shellboy-mcp"),
+        env!("CARGO_BIN_EXE_shellboy-team"),
+        env!("CARGO_BIN_EXE_shellboy-trigger"),
     ];
     let repo = "https://github.com/tya5/shellboy-services";
-    for (bin, doc) in bins {
+    let guide_prefix = format!("{repo}/blob/main/");
+    for bin in bins {
         let name = Path::new(bin).file_stem().unwrap().to_str().unwrap();
         let run = |arg| {
             let out = Command::new(bin)
@@ -53,19 +33,67 @@ fn shipped_binaries_identify_themselves_and_their_docs_without_configuration() {
             format!("{name} {}", env!("CARGO_PKG_VERSION"))
         );
         let help = run("--help");
+        let mut guides = help
+            .split_whitespace()
+            .filter_map(|word| word.strip_prefix(&guide_prefix))
+            .peekable();
+        assert!(guides.peek().is_some(), "{name}: no guide link in {help}");
+        for guide in guides {
+            check_guide(guide);
+        }
         assert!(
-            help.contains(&format!("{repo}/blob/main/{doc}")),
-            "{name}: {help}"
-        );
-        assert!(
-            help.lines()
-                .any(|line| line.contains(repo) && !line.contains("/blob/")),
-            "{name}: {help}"
-        );
-        let file = doc.split('#').next().unwrap();
-        assert!(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join(file).is_file(),
-            "{doc}"
+            help.split_whitespace().any(|word| word == repo),
+            "{name}: no repository link in {help}"
         );
     }
+}
+
+fn check_guide(destination: &str) {
+    let (file, fragment) = destination
+        .split_once('#')
+        .map_or((destination, None), |(file, fragment)| {
+            (file, Some(fragment))
+        });
+    let file = Path::new(file);
+    assert!(
+        file.components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+    );
+    assert_eq!(
+        file.extension().and_then(|extension| extension.to_str()),
+        Some("md")
+    );
+    let guide = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(file))
+        .unwrap_or_else(|error| panic!("{destination}: {error}"));
+    if let Some(fragment) = fragment {
+        assert!(
+            !fragment.is_empty()
+                && guide
+                    .lines()
+                    .filter_map(heading_anchor)
+                    .any(|anchor| anchor == fragment),
+            "{destination}: heading not found"
+        );
+    }
+}
+
+// The advertised fragments point to plain ATX headings.
+fn heading_anchor(line: &str) -> Option<String> {
+    let heading = line
+        .strip_prefix('#')?
+        .trim_start_matches('#')
+        .strip_prefix(' ')?;
+    Some(
+        heading
+            .trim()
+            .chars()
+            .flat_map(char::to_lowercase)
+            .filter_map(|ch| match ch {
+                ' ' => Some('-'),
+                '-' | '_' => Some(ch),
+                ch if ch.is_alphanumeric() => Some(ch),
+                _ => None,
+            })
+            .collect(),
+    )
 }
