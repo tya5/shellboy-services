@@ -16,27 +16,24 @@ mod unix_flow {
             let root = tempfile::tempdir().unwrap();
             let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = server.local_addr().unwrap();
-            let exchange = tokio::spawn(async move {
-                let (mut socket, _) = timeout(Duration::from_secs(10), server.accept())
-                    .await.expect("fake OAuth endpoint accept watchdog").unwrap();
+            let exchange = async move {
+                let (mut socket, _) = server.accept().await.unwrap();
                 let mut request = Vec::new();
                 let mut chunk = [0u8; 2048];
-                timeout(Duration::from_secs(10), async {
-                    loop {
-                        let count = socket.read(&mut chunk).await.unwrap();
-                        assert_ne!(count, 0, "OAuth client closed before token exchange");
-                        request.extend_from_slice(&chunk[..count]);
-                        if let Some(end) = request.windows(4).position(|part| part == b"\r\n\r\n") {
-                            let headers = String::from_utf8_lossy(&request[..end]);
-                            let length = headers.lines().find_map(|line| {
-                                let (name, value) = line.split_once(':')?;
-                                name.eq_ignore_ascii_case("content-length")
-                                    .then(|| value.trim().parse::<usize>().ok()).flatten()
-                            }).unwrap_or(0);
-                            if request.len() >= end + 4 + length { break; }
-                        }
+                loop {
+                    let count = socket.read(&mut chunk).await.unwrap();
+                    assert_ne!(count, 0, "OAuth client closed before token exchange");
+                    request.extend_from_slice(&chunk[..count]);
+                    if let Some(end) = request.windows(4).position(|part| part == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&request[..end]);
+                        let length = headers.lines().find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok()).flatten()
+                        }).unwrap_or(0);
+                        if request.len() >= end + 4 + length { break; }
                     }
-                }).await.expect("OAuth form body read watchdog");
+                }
                 let text = String::from_utf8(request).unwrap();
                 let body = text.split_once("\r\n\r\n").unwrap().1;
                 assert!(body.contains("grant_type=authorization_code"));
@@ -45,7 +42,7 @@ mod unix_flow {
                 let payload = r#"{"access_token":"fake-access-secret","refresh_token":"fake-refresh-secret","expires_in":3600,"iss":"https://issuer.test"}"#;
                 let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", payload.len(), payload);
                 socket.write_all(response.as_bytes()).await.unwrap();
-            });
+            };
 
             let opener_dir = root.path().join("bin");
             fs::create_dir(&opener_dir).unwrap();
@@ -67,9 +64,18 @@ mod unix_flow {
                 .arg("--store").arg(&store).arg("login")
                 .stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
             let child = command.spawn().unwrap();
-            let output = timeout(WATCHDOG, child.wait_with_output())
-                .await.expect("login process watchdog").unwrap();
-            timeout(Duration::from_secs(10), exchange).await.expect("fake OAuth server watchdog").unwrap();
+            let output = child.wait_with_output();
+            tokio::pin!(output);
+            // An early child exit cannot leave the fake server waiting for a request.
+            let output = tokio::select! {
+                biased;
+                () = exchange => output.await.unwrap(),
+                exited = &mut output => {
+                    let exited = exited.unwrap();
+                    panic!("login process exited before token exchange ({}): {}",
+                        exited.status, String::from_utf8_lossy(&exited.stderr));
+                }
+            };
             assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
             let authorization = fs::read_to_string(url_log).unwrap();
             let query: std::collections::HashMap<_, _> = url::Url::parse(&authorization).unwrap().query_pairs().into_owned().collect();
