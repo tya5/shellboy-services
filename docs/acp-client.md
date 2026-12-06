@@ -10,7 +10,8 @@ ACP agent to editors such as Zed.
 This guide describes the development branch for Services #68. No stable
 Core/Services pairing or released binary is declared here. Use an explicitly
 paired Core build with `shellboy handler connect` (the native relay checkpoint
-uses the stage-qualified Core `ad07c1f` wire, protocol 100). From the Services source checkout:
+uses Core `facf0444106b2f75ec9fbae754461cf784024be2`, protocol 102).
+From the Services source checkout:
 
 ```sh
 cargo +1.99.1 install --locked --path . --bin shellboy-acp-client
