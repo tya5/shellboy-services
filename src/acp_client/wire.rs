@@ -71,7 +71,7 @@ impl Wire {
         let (observe, observed_exit) = oneshot::channel();
         let reaped = tokio::spawn(async move {
             let outcome = tokio::select! {
-                status = child.wait() => status.map(|status| ChildExit { status, forced: false }),
+                status = child.wait() => status.map(|status| ChildExit { status, termination_requested: false }),
                 request = requested => reap(child, request.ok()).await,
             };
             #[cfg(test)]
@@ -233,20 +233,14 @@ async fn reap(
     match graceful {
         Ok(status) => status.map(|status| ChildExit {
             status,
-            forced: false,
+            termination_requested: false,
         }),
         Err(_) => {
-            // If the child crossed the deadline by exiting, retain its natural status.
-            if let Some(status) = child.try_wait()? {
-                return Ok(ChildExit {
-                    status,
-                    forced: false,
-                });
-            }
+            // The wait status is authoritative; the request may race a natural exit.
             child.start_kill()?;
             child.wait().await.map(|status| ChildExit {
                 status,
-                forced: true,
+                termination_requested: true,
             })
         }
     }

@@ -318,7 +318,7 @@ async fn cancelling_quiet_initialization_waits_for_child_disposition() {
         assert!(!result.version_ok);
         let exit = result.exit.unwrap();
         assert_eq!(exit.status.code(), Some(23));
-        assert!(!exit.forced);
+        assert!(!exit.termination_requested);
 
         let (launch, ready) = quiet_readiness(&fixture);
         let error = Agent::open(launch, &fixture.cwd, None, PermissionPolicy::Ask, ready)
@@ -333,7 +333,7 @@ async fn cancelling_quiet_initialization_waits_for_child_disposition() {
             .unwrap();
         let exit = failure.disposition.as_ref().unwrap();
         assert_eq!(exit.status.code(), Some(23));
-        assert!(!exit.forced);
+        assert!(!exit.termination_requested);
     })
     .await
     .expect("quiet initialization cancellation watchdog");
@@ -351,7 +351,7 @@ async fn supervisor_observes_idle_exit_before_shutdown() {
         assert_eq!(initialize(&mut wire).await.unwrap().version, 1);
         let idle_exit = wire.observed_exit.take().unwrap().await.unwrap();
         assert_eq!(idle_exit.status.code(), Some(37));
-        assert!(!idle_exit.forced);
+        assert!(!idle_exit.termination_requested);
         assert_eq!(wire.shutdown().await.unwrap(), idle_exit);
     })
     .await

@@ -36,7 +36,7 @@ pub enum Auth {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChildExit {
     pub status: std::process::ExitStatus,
-    pub forced: bool,
+    pub termination_requested: bool,
 }
 
 #[derive(Debug)]
@@ -107,9 +107,7 @@ pub async fn check(launch: Launch<'_>, cancel: impl Future<Output = ()>) -> Chec
             };
         }
         check.exit = wire.shutdown().await.ok();
-        let cleaned = check
-            .exit
-            .is_some_and(|exit| !exit.forced && exit.status.success());
+        let cleaned = check.exit.is_some_and(|exit| exit.status.success());
         check.cleanup_ok = Some(cleaned);
         if !cleaned {
             check.message = "Agent diagnostic cleanup failed";
