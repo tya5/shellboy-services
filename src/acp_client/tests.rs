@@ -349,9 +349,13 @@ async fn supervisor_observes_idle_exit_before_shutdown() {
         );
         let mut wire = Wire::spawn(fixture.launch(), None).unwrap();
         assert_eq!(initialize(&mut wire).await.unwrap().version, 1);
+        // Reserve after handoff but do not begin the I/O until the child has exited.
+        let prompt = wire.request("session/prompt", json!({})).unwrap();
         let idle_exit = wire.observed_exit.take().unwrap().await.unwrap();
         assert_eq!(idle_exit.status.code(), Some(37));
         assert!(!idle_exit.termination_requested);
+        let error = wire.receive_prompt(prompt).await.unwrap_err();
+        assert!(error.get_ref().unwrap().is::<wire::UnsentPrompt>());
         assert_eq!(wire.shutdown().await.unwrap(), idle_exit);
     })
     .await
