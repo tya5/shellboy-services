@@ -26,6 +26,28 @@ struct HandlerKey {
     token: String,
 }
 
+#[derive(Debug)]
+pub(super) struct LaunchReplyUnresolved {
+    operation: String,
+    launch: String,
+    source: io::Error,
+}
+
+impl std::fmt::Display for LaunchReplyUnresolved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "No correlated launch receipt for {} (launch {})",
+            self.operation, self.launch
+        )
+    }
+}
+impl std::error::Error for LaunchReplyUnresolved {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
 enum Lane {
     Empty,
     Open(Box<Pipe>),
@@ -151,18 +173,31 @@ impl Client {
         }
         frame.push(b'\n');
         pipe.in_flight = true;
-        let reply = pipe.exchange(&frame).await?;
-        let response: Response<R> = serde_json::from_slice(&reply)
-            .map_err(|_| io::Error::other("Invalid handler relay response"))?;
+        let submitted_launch = (command == "agent.process.issue").then(|| {
+            args["launch_id"]
+                .as_str()
+                .expect("launch identity on issue")
+        });
+        let missing = |source| match submitted_launch {
+            Some(launch) => io::Error::other(LaunchReplyUnresolved {
+                operation: id.clone(),
+                launch: launch.to_owned(),
+                source,
+            }),
+            None => source,
+        };
+        let reply = pipe.exchange(&frame).await.map_err(missing)?;
+        let response: Response = serde_json::from_slice(&reply)
+            .map_err(|_| missing(io::Error::other("Invalid handler relay response")))?;
         let matches = if id.contains(':') || (!response.ok && response.operation_id == id) {
             response.operation_id == id
         } else {
             qualified_matches(&response.operation_id, &id)
         };
         if response.protocol_version != PROTOCOL_VERSION || !matches {
-            return Err(io::Error::other(
+            return Err(missing(io::Error::other(
                 "Wrong protocol or operation in handler relay response",
-            ));
+            )));
         }
         pipe.in_flight = false;
         let fresh_pull =
@@ -195,7 +230,9 @@ impl Client {
                         .is_some_and(|plain| qualified_matches(actual, plain))
                 })
             {
-                return Err(io::Error::other("Wrong identity in handler relay refusal"));
+                return Err(missing(io::Error::other(
+                    "Wrong identity in handler relay refusal",
+                )));
             }
             return Err(io::Error::other(CoreRefusal {
                 operation_id: response.operation_id,
@@ -206,21 +243,32 @@ impl Client {
             }));
         }
         if !response.ok || response.error.is_some() {
-            return Err(io::Error::other("Core refused the handler operation"));
+            return Err(missing(io::Error::other(
+                "Core refused the handler operation",
+            )));
         }
         let result = response
             .result
-            .ok_or_else(|| io::Error::other("Handler relay response has no result"))?;
-        Ok(result)
+            .ok_or_else(|| missing(io::Error::other("Handler relay response has no result")))?;
+        if let Some(plain) = submitted_launch
+            && !result["launch_id"]
+                .as_str()
+                .is_some_and(|actual| qualified_matches(actual, plain))
+        {
+            return Err(missing(io::Error::other(
+                "Wrong launch identity in handler relay response",
+            )));
+        }
+        serde_json::from_value(result).map_err(|error| missing(io::Error::from(error)))
     }
 }
 
 #[derive(Deserialize)]
-struct Response<R> {
+struct Response {
     protocol_version: u32,
     operation_id: String,
     ok: bool,
-    result: Option<R>,
+    result: Option<Value>,
     error: Option<Value>,
 }
 
@@ -277,11 +325,6 @@ impl HandlerClient for Client {
                 json!({"handler":self.key,"attempt_id":grant.attempt_id,"launch_id":launch}),
             )
             .await?;
-        if !qualified_matches(&issued.launch_id, &launch) {
-            return Err(io::Error::other(
-                "Wrong launch identity in handler relay response",
-            ));
-        }
         Ok((issued.launch_id, issued.origin))
     }
 
@@ -486,6 +529,29 @@ mod tests {
         let status = tokio::time::timeout(deadline, child.wait()).await??;
         assert!(status.success(), "relay fixture: {status}");
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn lost_launch_reply_is_unresolved_after_relay_join() -> io::Result<()> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let directory = tempfile::tempdir()?;
+            let client = Client::scripted(directory.path(), r#"
+import json, sys
+request = json.loads(sys.stdin.readline())
+assert request['command'] == 'agent.process.issue'
+with open('seen', 'w') as witness:
+    json.dump([request['operation_id'], request['args']['launch_id']], witness)
+"#)?;
+            let grant = serde_json::from_value(json!({"attempt_id":"fixture","thread_id":"thread",
+                "run_id":"run","turn_id":"turn","cwd":directory.path(),"input":[],"attachments":[]}))?;
+            let error = client.issue_process(&grant).await.err().expect("missing reply");
+            let lost = error.get_ref().unwrap().downcast_ref::<LaunchReplyUnresolved>().unwrap();
+            let seen: [String; 2] = serde_json::from_slice(&std::fs::read(directory.path().join("seen"))?)?;
+            assert_eq!([&lost.operation, &lost.launch], [&seen[0], &seen[1]]);
+            assert!(!lost.operation.contains(':') && !lost.launch.contains(':'));
+            assert!(matches!(*client.writes.lock().await, Lane::Empty));
+            Ok(())
+        }).await?
     }
 
     #[tokio::test]

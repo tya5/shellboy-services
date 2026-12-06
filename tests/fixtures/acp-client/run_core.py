@@ -8,6 +8,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import uuid
 
 
 def await_line(stream):
@@ -48,6 +49,22 @@ def running_owner(root, base, config, env):
                 print(diagnostic, file=sys.stderr)
 
 
+def launch_probe(core, protocol):
+    operation = str(uuid.uuid4())
+    request = dict(protocol_version=protocol, operation_id=operation,
+                   command="agent.process.issue", args=dict(
+                       handler=dict(connection=os.environ["SHELLBOY_AGENT_CONNECTION"],
+                                    token=os.environ["SHELLBOY_AGENT_HANDLER_TOKEN"]),
+                       attempt_id=str(uuid.uuid4()), launch_id=str(uuid.uuid4())))
+    relay = subprocess.run([core, "handler", "connect"], input=json.dumps(request)+"\n",
+                           text=True, capture_output=True, timeout=10)
+    reply = json.loads(relay.stdout)
+    error = reply.get("error") or {}
+    assert relay.returncode == 0 and not reply["ok"] and error.get("code") == "invalid_state"
+    assert reply["operation_id"].partition(":")[2] == operation
+    assert "request_may_have_been_applied" not in (error.get("details") or {})
+
+
 def smoke(core, handler, root):
     fixture = Path(__file__).resolve().parent
     audit = root / "audit.jsonl"
@@ -75,8 +92,9 @@ def smoke(core, handler, root):
             str(fixture / "origin_peer.py"), str(root), str(core)]
     handler_log = root / "handler.stderr"
     argv = [sys.executable, "-c",
-            "import os,sys; fd=os.open(sys.argv[1],os.O_WRONLY|os.O_CREAT|os.O_APPEND,0o600); "
-            "os.dup2(fd,2); os.execv(sys.argv[2],sys.argv[2:])", str(handler_log), *argv]
+            "import os,runpy,sys; fd=os.open(sys.argv[1],os.O_WRONLY|os.O_CREAT|os.O_APPEND,0o600); "
+            "os.dup2(fd,2); runpy.run_path(sys.argv[2])['launch_probe'](sys.argv[3],102); "
+            "os.execv(sys.argv[4],sys.argv[4:])", str(handler_log), __file__, str(core), *argv]
     config = root / "config.toml"
     config.write_text("default_connection='fixture'\n[connections.fixture]\nkind='agent'\n"
                       f"handler.command={json.dumps(argv)}\n")
