@@ -1,35 +1,33 @@
-# Shellboy Services v0.6.0
+# Shellboy Services v0.7.0
 
 ## English
 
-Changes since Services v0.5.1.
+Changes since Services v0.6.0.
 
-Core CLI contract: 1. Minimum Core release: v0.24.0. The release pairing is pinned to Core v0.24.0 (tag commit `c8d015c87c386e3cf4df1dc77e91a198d7dd0c63`, native IPC 95).
+Core CLI contract: 1. Minimum Core release: v0.25.0. Release pairing: Core v0.25.0 (tag commit `f97f064a3dc1417df0604fc059f4ed1a32d2082b`, native IPC 100).
 
-- **Send images and files from an ACP prompt** ([#45](https://github.com/tya5/shellboy-services/issues/45)). The ACP bridge passes images and binary embedded resources to Core with the original bytes. Core admits and stores the attachments with the message; Services keeps no copy. If Core refuses an attachment, the prompt is not resent as text. Existing saved ACP images remain readable until you remove them.
-- **Upgrade Core without waiting for a Services IPC repin** ([#62](https://github.com/tya5/shellboy-services/issues/62), following [#59](https://github.com/tya5/shellboy-services/issues/59) and [#61](https://github.com/tya5/shellboy-services/issues/61)). ACP checks the required Core CLI contract on every command rather than comparing native IPC numbers itself. The Core executable and the running owner for the selected data directory must still match on native IPC.
-- **Use an Obsidian vault in Shellboy** ([#6](https://github.com/tya5/shellboy-services/issues/6)). The new recipe shows how to use the official Obsidian CLI and register the vault as a Docs source in Core. It does not add a Services vault store or indexer.
-- **Use Core's terminal-agent guide** ([#56](https://github.com/tya5/shellboy-services/issues/56), [#60](https://github.com/tya5/shellboy-services/issues/60)). The guide for joining a Shellboy team from a terminal agent now ships with Core instead of the Services recipe archive.
-- **Clearer ACP replies and History.** The bridge keeps definite refusals separate from uncertain write outcomes and does not automatically resend. Saved assistant text replays separately from provisional progress, tool output and operational notices.
+- **Find every shipped command and recipe in one place** ([#66](https://github.com/tya5/shellboy-services/issues/66)). The [README catalogue](https://github.com/tya5/shellboy-services/blob/1af890d29be48408efc3e94f322b54a093b91000/README.md#whats-in-this-repository) lists what each item does, links to its guide and tells you whether to download the platform binary archive or the recipes archive. Recipes are instructions, not installers. The terminal-agent guide remains bundled with Core.
+- **Identify a Services executable before configuring it** ([#67](https://github.com/tya5/shellboy-services/issues/67)). All nine shipped binaries now report their own executable name and the Services build version with `--version`. Their `--help` links to the relevant guide and the Services repository. Neither flag needs a running owner or a configured service. An automated check covers all nine commands and verifies that their linked guide files exist.
+- **Find Services guides from a Thread** ([#67](https://github.com/tya5/shellboy-services/issues/67)). The [install guide](https://github.com/tya5/shellboy-services/blob/1af890d29be48408efc3e94f322b54a093b91000/docs/install.md), ACP setup guide and recipes point to registering the extracted recipe archive root or a local checkout as a Docs source named `shellboy-services`. After explicit registration on the intended owner, Threads on that owner can find ACP, MCP and CGI guides with `shellboy docs search --source shellboy-services --query shellboy-acp` (or substitute another command). This needs no running Services binary, and Core does not bundle or automatically register Services.
 
 ### Upgrade and verification
 
-Use Core v0.24.0 or a newer Core that supports CLI contract 1, and run the matching owner before connecting ACP. Check `SHA256SUMS` before extracting release archives. Standalone MCP commands do not require this ACP pairing.
+Use the release's confirmed Core pairing for ACP and start the matching owner before connecting. Check the binary and recipe archives against `SHA256SUMS` before extracting. Standalone MCP commands do not require the ACP pairing.
 
-The release workflow requires a published stable Core pin and verifies the required CLI contract against the paired executable. CI checks locked Rust dependencies on Linux, macOS and Windows and runs scripted ACP and editor checks against the exact pairing. These checks do not establish installation or real Zed or Obsidian desktop behavior.
+Release qualification is pending: verify the exact locked builds on Linux, macOS and Windows, the CLI contract against the paired executable, and the required archive checksums and producer notices. The discovery test checks local command output and guide files, not installed binaries or live Docs registration. No installed-device or editor behavior is claimed here.
 
 ## 日本語
 
-Services v0.5.1 以降の変更です。必要な Core CLI 契約は 1、最小 Core リリースは v0.24.0 です。リリースの組み合わせは Core v0.24.0（タグのコミット `c8d015c87c386e3cf4df1dc77e91a198d7dd0c63`、ネイティブ IPC 95）に固定します。
+Services v0.6.0 以降の変更です。必要な Core CLI 契約は 1 です。最小 Core リリースは v0.25.0 です。リリースの組み合わせは Core v0.25.0（タグのコミット `f97f064a3dc1417df0604fc059f4ed1a32d2082b`、ネイティブ IPC 100）に固定します。
 
-- **ACP のプロンプトから画像やファイルを送信**（[#45](https://github.com/tya5/shellboy-services/issues/45)）。ACP ブリッジは画像と埋め込みバイナリリソースを元のバイト列のまま Core に渡します。添付の受け付けとメッセージに紐づく保存は Core が行い、Services はコピーを保持しません。添付が拒否されても、テキストだけで再送しません。以前保存した ACP 画像は削除するまで参照できます。
-- **Services の IPC ピン更新を待たずに Core を更新**（[#62](https://github.com/tya5/shellboy-services/issues/62)、[#59](https://github.com/tya5/shellboy-services/issues/59)・[#61](https://github.com/tya5/shellboy-services/issues/61) からの変更）。ACP はネイティブ IPC 番号を比較する代わりに、コマンドごとに必要な Core CLI 契約を確認します。Core 実行ファイルと指定したデータディレクトリで稼働するオーナーのネイティブ IPC は、引き続き一致が必要です。
-- **Shellboy から Obsidian の保管庫を利用**（[#6](https://github.com/tya5/shellboy-services/issues/6)）。公式 Obsidian CLI の使い方と、保管庫を Core の Docs ソースとして登録する手順をレシピに追加しました。Services 独自の保管庫ストアやインデクサーは追加していません。
-- **ターミナルエージェントのガイドを Core に移動**（[#56](https://github.com/tya5/shellboy-services/issues/56)、[#60](https://github.com/tya5/shellboy-services/issues/60)）。ターミナルのエージェントから Shellboy チームに参加するためのガイドは、Services のレシピアーカイブではなく Core に同梱されます。
-- **ACP の応答と履歴を明確化。** 確実な拒否と結果を確認できない書き込みを区別し、自動再送はしません。保存済みのモデル回答は、途中経過、ツール出力、動作通知とは分けて再生します。
+- **同梱のコマンドとレシピを一覧で確認**（[#66](https://github.com/tya5/shellboy-services/issues/66)）。[README の一覧](https://github.com/tya5/shellboy-services/blob/1af890d29be48408efc3e94f322b54a093b91000/README.md#whats-in-this-repository)から、各項目の用途、ガイド、入手先（プラットフォーム別のバイナリアーカイブまたはレシピアーカイブ）を確認できます。レシピは手順書であり、インストーラーではありません。ターミナルエージェントのガイドは引き続き Core に同梱されます。
+- **設定前に Services の実行ファイルを確認**（[#67](https://github.com/tya5/shellboy-services/issues/67)）。同梱する 9 つの実行ファイルすべてで、`--version` に実行ファイル名と Services のビルドバージョンを表示します。`--help` には対応するガイドと Services リポジトリへのリンクを表示します。どちらもオーナーの起動やサービスの設定は不要です。自動テストは 9 つすべてのコマンドを対象とし、リンク先のガイドファイルが存在することも確認します。
+- **Thread から Services のガイドを検索**（[#67](https://github.com/tya5/shellboy-services/issues/67)）。[インストールガイド](https://github.com/tya5/shellboy-services/blob/1af890d29be48408efc3e94f322b54a093b91000/docs/install.md)、ACP の設定ガイド、各レシピに、展開したレシピアーカイブのルートまたはローカルのチェックアウトを `shellboy-services` という名前で Docs ソースに登録する手順への案内を追加しました。対象のオーナーに明示的に登録すると、そのオーナーの Thread から `shellboy docs search --source shellboy-services --query shellboy-acp` などで ACP、MCP、CGI のガイドを検索できます。Services の実行ファイルを起動する必要はなく、Core が Services を同梱したり自動登録したりすることもありません。
 
 ### アップグレードと検証
 
-Core v0.24.0、または CLI 契約 1 に対応した新しい Core を使用し、ACP の接続前に対応するオーナーを起動してください。アーカイブを展開する前に `SHA256SUMS` を照合してください。単独の MCP コマンドにはこの ACP の組み合わせは不要です。
+ACP にはリリースで確認済みの Core の組み合わせを使用し、接続前に対応するオーナーを起動してください。バイナリとレシピのアーカイブは展開前に `SHA256SUMS` で照合してください。単独の MCP コマンドにはこの ACP の組み合わせは不要です。
 
-リリースワークフローは公開済みの安定版 Core を要求し、指定の実行ファイルが必要な CLI 契約に対応していることを確認します。CI は Linux、macOS、Windows でロックファイルに従って Rust のチェックを行い、正確な組み合わせで ACP とエディターのスクリプト試験を実施します。インストールや、実際の Zed・Obsidian デスクトップでの動作を確認するものではありません。
+リリース検証は未完了です。Linux、macOS、Windows でロックファイルに従ったビルドを確認し、組み合わせる実行ファイルが CLI 契約に対応していること、アーカイブのチェックサムと配布元の通知文書が揃っていることを確認します。自動テストの対象はローカルのコマンド出力とガイドファイルです。インストール済みの実行ファイル、実際の Docs 登録、実機やエディターでの動作を確認したものではありません。
+
+**Full Changelog**: https://github.com/tya5/shellboy-services/compare/v0.6.0...v0.7.0
