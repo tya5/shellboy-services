@@ -50,8 +50,6 @@ pub enum CheckStage {
 
 #[derive(Debug, Deserialize)]
 pub struct TurnGrant {
-    #[serde(skip)]
-    pub operation_epoch: Option<String>,
     pub attempt_id: String,
     pub thread_id: String,
     pub run_id: String,
