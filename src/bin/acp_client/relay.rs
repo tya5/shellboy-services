@@ -1,0 +1,200 @@
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use shellboy_cgi::acp_client::handler::{
+    AppendReply, CheckReply, CheckReport, FinishReply, HandlerClient, Outcome, Update, Work,
+};
+use std::{ffi::OsStr, io, process::Stdio};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStdin, ChildStdout, Command},
+    sync::Mutex,
+};
+
+// Core #612 relay contract at 896a18e. Revisit with the landed protocol number.
+const PROTOCOL_VERSION: u32 = 100;
+const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Serialize)]
+struct HandlerKey {
+    connection: String,
+    token: String,
+}
+
+pub(super) struct Client {
+    key: HandlerKey,
+    pull: Mutex<Option<Pipe>>,
+    writes: Mutex<Option<Pipe>>,
+}
+
+impl Client {
+    pub(super) fn new(program: &OsStr, connection: String, token: String) -> io::Result<Self> {
+        // Each child is strictly request/reply. A blocked pull must not block
+        // appends or terminal receipts on the independent write lane.
+        Ok(Self {
+            key: HandlerKey { connection, token },
+            pull: Mutex::new(Some(Pipe::spawn(program)?)),
+            writes: Mutex::new(Some(Pipe::spawn(program)?)),
+        })
+    }
+
+    async fn request<R: DeserializeOwned>(
+        &self,
+        lane: &Mutex<Option<Pipe>>,
+        operation: Option<&str>,
+        command: &str,
+        args: Value,
+    ) -> io::Result<R> {
+        let id = match operation {
+            Some(id) => id.to_owned(),
+            None => {
+                let mut bytes = [0_u8; 16];
+                getrandom::fill(&mut bytes)
+                    .map_err(|_| io::Error::other("Cannot create handler operation ID"))?;
+                format!("acp-{:032x}", u128::from_be_bytes(bytes))
+            }
+        };
+        let mut frame = serde_json::to_vec(
+            &json!({"protocol_version":PROTOCOL_VERSION,"operation_id":id,"command":command,"args":args}),
+        )?;
+        if frame.len() > MAX_FRAME_BYTES {
+            return Err(io::Error::other(
+                "Handler request exceeds the native frame limit",
+            ));
+        }
+        frame.push(b'\n');
+        let mut slot = lane.lock().await;
+        // A dropped/failed exchange cannot leave a stale reply for the next request.
+        let mut pipe = slot
+            .take()
+            .ok_or_else(|| io::Error::other("Handler relay lane is closed"))?;
+        let reply = pipe.exchange(&frame).await?;
+        let response: Response<R> = serde_json::from_slice(&reply)
+            .map_err(|_| io::Error::other("Invalid handler relay response"))?;
+        if response.protocol_version != PROTOCOL_VERSION || response.operation_id != id {
+            return Err(io::Error::other(
+                "Wrong protocol or operation in handler relay response",
+            ));
+        }
+        if !response.ok || response.error.is_some() {
+            return Err(io::Error::other("Core refused the handler operation"));
+        }
+        let result = response
+            .result
+            .ok_or_else(|| io::Error::other("Handler relay response has no result"))?;
+        *slot = Some(pipe);
+        Ok(result)
+    }
+}
+
+#[derive(Deserialize)]
+struct Response<R> {
+    protocol_version: u32,
+    operation_id: String,
+    ok: bool,
+    result: Option<R>,
+    error: Option<Value>,
+}
+
+impl HandlerClient for Client {
+    async fn wait(&self, operation: Option<&str>) -> io::Result<Work> {
+        self.request(
+            &self.pull,
+            operation,
+            "agent.turn.wait",
+            json!({"handler":self.key}),
+        )
+        .await
+    }
+
+    async fn append(
+        &self,
+        operation: Option<&str>,
+        attempt: &str,
+        update: Update,
+    ) -> io::Result<AppendReply> {
+        self.request(
+            &self.writes,
+            operation,
+            "agent.turn.append",
+            json!({"handler":self.key,"attempt_id":attempt,"update":update}),
+        )
+        .await
+    }
+
+    async fn finish(
+        &self,
+        operation: Option<&str>,
+        attempt: &str,
+        outcome: Outcome,
+        session: Option<String>,
+    ) -> io::Result<FinishReply> {
+        self.request(&self.writes, operation, "agent.turn.finish", json!({"handler":self.key,"attempt_id":attempt,"outcome":outcome,"backend_session":session})).await
+    }
+
+    async fn finish_check(
+        &self,
+        operation: Option<&str>,
+        check_id: &str,
+        report: CheckReport,
+    ) -> io::Result<CheckReply> {
+        self.request(
+            &self.writes,
+            operation,
+            "agent.check.finish",
+            json!({"handler":self.key,"check_id":check_id,"report":report}),
+        )
+        .await
+    }
+}
+
+struct Pipe {
+    _child: Child,
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+}
+
+impl Pipe {
+    fn spawn(program: &OsStr) -> io::Result<Self> {
+        let mut child = Command::new(program)
+            .args(["handler", "connect"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let input = child.stdin.take().expect("piped relay stdin");
+        let output = BufReader::new(child.stdout.take().expect("piped relay stdout"));
+        Ok(Self {
+            _child: child,
+            input,
+            output,
+        })
+    }
+
+    async fn exchange(&mut self, frame: &[u8]) -> io::Result<Vec<u8>> {
+        self.input.write_all(frame).await?;
+        self.input.flush().await?;
+        let mut bytes = Vec::new();
+        loop {
+            let chunk = self.output.fill_buf().await?;
+            if chunk.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "Handler relay closed before a complete reply",
+                ));
+            }
+            let newline = chunk.iter().position(|&byte| byte == b'\n');
+            let length = newline.unwrap_or(chunk.len());
+            if length > MAX_FRAME_BYTES - bytes.len() {
+                return Err(io::Error::other(
+                    "Handler reply exceeds the native frame limit",
+                ));
+            }
+            bytes.extend_from_slice(&chunk[..length]);
+            self.output.consume(length + usize::from(newline.is_some()));
+            if newline.is_some() {
+                return Ok(bytes);
+            }
+        }
+    }
+}
