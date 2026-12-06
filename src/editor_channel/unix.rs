@@ -403,6 +403,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dropping_a_claim_allows_immediate_rebind_with_a_duplicate_fd() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let first = bind(temp.path(), FIRST).unwrap();
+        // Model a descriptor still open in a child between fork and exec.
+        let duplicate = first._claim.try_clone().unwrap();
+        drop(first);
+        let replacement = bind(temp.path(), FIRST).unwrap();
+        assert!(bind(temp.path(), FIRST).is_err());
+        drop(duplicate);
+        drop(replacement);
+    }
+
+    #[tokio::test]
     async fn a_new_claim_replaces_an_abandoned_socket() {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         let dir = temp.path();
