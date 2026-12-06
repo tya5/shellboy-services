@@ -35,14 +35,17 @@ impl HandlerClient for FakeOwner {
         Ok(None)
     }
     async fn issue_process(&self, attempt: &str) -> io::Result<(String, ProcessOrigin)> {
-        Ok((format!("fixture:{attempt}"), ProcessOrigin {
-            instance_id: "fixture".into(),
-            thread_id: (if attempt == "saved" { "B" } else { "A" })).into(),
-            run_id: "run".into(),
-            turn_id: "turn".into(),
-            execution_id: "execution".into(),
-            token: "synthetic".into(),
-        }))
+        Ok((
+            format!("fixture:{attempt}"),
+            ProcessOrigin {
+                instance_id: "fixture".into(),
+                thread_id: (if attempt == "saved" { "B" } else { "A" }).into(),
+                run_id: "run".into(),
+                turn_id: "turn".into(),
+                execution_id: "execution".into(),
+                token: "synthetic".into(),
+            },
+        ))
     }
     async fn retire_process(&self, _: &str) -> io::Result<()> {
         Ok(())
