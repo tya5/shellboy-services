@@ -251,14 +251,14 @@ mod tests {
             let grant = |id: &str, thread: &str, saved: Option<String>| {
                 serde_json::from_value(json!({"attempt_id":id,"thread_id":thread,"run_id":"run","turn_id":"turn","cwd":fixture.cwd,"model":"","backend_session":saved,"input":[{"content":[{"type":"input_text","text":"identity"}]}],"attachments":[]})).unwrap()
             };
-            let (_first_sender, first_cancel, Arc::new(Notify::new())) = oneshot::channel();
+            let (_first_sender, first_cancel) = oneshot::channel();
             let first = turn(owner.clone(), &config, grant("first", "A", None), None, first_cancel, Arc::new(Notify::new())).await.unwrap().unwrap();
             let session_id = first.agent.session_id.clone();
-            let (_next_sender, next_cancel, Arc::new(Notify::new())) = oneshot::channel();
+            let (_next_sender, next_cancel) = oneshot::channel();
             let next = turn(owner.clone(), &config, grant("next", "A", Some(session_id.clone())), Some(first), next_cancel, Arc::new(Notify::new())).await.unwrap().unwrap();
             assert_eq!(next.agent.session_id, session_id);
             assert!(next.shutdown().await.unwrap().status.success());
-            let (_saved_sender, saved_cancel, Arc::new(Notify::new())) = oneshot::channel();
+            let (_saved_sender, saved_cancel) = oneshot::channel();
             let loaded = turn(owner.clone(), &config, grant("saved", "B", Some("saved-fixture-session".into())), None, saved_cancel, Arc::new(Notify::new())).await.unwrap().unwrap();
             assert_eq!(loaded.agent.session_id, "saved-fixture-session");
             assert!(loaded.shutdown().await.unwrap().status.success());
