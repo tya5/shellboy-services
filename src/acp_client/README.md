@@ -31,8 +31,9 @@ failed startup, and the diagnostic share direct-child cleanup. The supervisor
 observes natural exit even while protocol I/O is idle and retains its status
 for shutdown. Otherwise shutdown closes stdin, drains output while waiting for
 exit, and terminates and reaps if
-graceful cleanup fails. The joined exit status and whether termination was
-forced are reported separately from handshake or cancellation facts. None of this proves native descendant or durable Core settlement.
+graceful cleanup fails. The joined exit status and whether the watchdog
+requested termination are separate facts. A termination request does not imply
+it caused the exit. None of this proves native descendant or durable Core settlement.
 
 Offline tests use the scripted Python agent in `tests/fixtures/acp-client`.
 `SHELLBOY_TEST_PYTHON` can select the interpreter.
