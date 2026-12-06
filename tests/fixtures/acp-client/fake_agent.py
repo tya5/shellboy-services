@@ -199,6 +199,15 @@ class Agent:
                 error(request, -32602, "Expected text prompt")
                 return
             text = "".join(block["text"] for block in blocks)
+            is_reminder = any(
+                part.startswith("Shellboy event v1: ")
+                and json.loads(part.removeprefix("Shellboy event v1: ")).get("kind") == "reply_reminder"
+                for part in text.split("\n\n")
+            ) if self.script.get("replyReminderGate") else False
+            if is_reminder:
+                with open(self.script["replyReminderGate"], "rb", buffering=0) as gate:
+                    assert gate.readline() == b"settle\n"
+                text = "identity"
             if self.script.get("matchPromptParagraph"):
                 text = next((part for part in reversed(text.split("\n\n"))
                              if part in self.script["prompts"]), "")
