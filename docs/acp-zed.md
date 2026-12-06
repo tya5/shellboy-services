@@ -1,5 +1,8 @@
 # Shellboy in Zed / Zed で Shellboy を使う
 
+To delegate a Shellboy Thread to an external ACP agent instead, use the
+[ACP client development guide](acp-client.md). This page covers the editor bridge.
+
 The ACP bridge creates a Shellboy Thread in the open project's directory and
 runs prompts through the existing local owner. Live provisional text is sent as
 `agent_thought_chunk` (collapsible progress in supporting editors); provider

@@ -37,3 +37,8 @@ Run the fixture's subprocess tests with
 `python -B -m unittest discover -s scripts/tests -p test_fake_acp_agent.py`.
 The existing CI script-test discovery also picks them up; this fixture does not
 implement the Services handler or depend on that handler landing.
+
+`fake_relay.py` is a separate offline peer for the binary transport test.
+`cargo test --locked --bin shellboy-acp-client relay_preserves_windows_paths_across_crlf_replies`
+checks literal drive-letter and UNC working folders through JSONL pipes and
+CRLF replies. Running it on a non-Windows host does not verify Windows IPC.

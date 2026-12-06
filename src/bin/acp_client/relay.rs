@@ -155,8 +155,17 @@ struct Pipe {
 
 impl Pipe {
     fn spawn(program: &OsStr) -> io::Result<Self> {
-        let mut child = Command::new(program)
-            .args(["handler", "connect"])
+        Self::start(&mut Self::command(program))
+    }
+
+    fn command(program: &OsStr) -> Command {
+        let mut command = Command::new(program);
+        command.args(["handler", "connect"]);
+        command
+    }
+
+    fn start(command: &mut Command) -> io::Result<Self> {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -196,5 +205,56 @@ impl Pipe {
                 return Ok(bytes);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{path::Path, time::Duration};
+
+    #[tokio::test]
+    async fn relay_preserves_windows_paths_across_crlf_replies() -> io::Result<()> {
+        let python = std::env::var_os("SHELLBOY_TEST_PYTHON")
+            .unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into());
+        let directory = tempfile::Builder::new()
+            .prefix("relay workspace ")
+            .tempdir()?;
+        std::fs::write(
+            directory.path().join("handler"),
+            include_str!("../../../tests/fixtures/acp-client/fake_relay.py"),
+        )?;
+        let mut command = Pipe::command(&python);
+        command.current_dir(directory.path());
+        let client = Client {
+            key: HandlerKey {
+                connection: "fixture".into(),
+                token: "fixture-key".into(),
+            },
+            pull: Mutex::new(Some(Pipe::start(&mut command)?)),
+            writes: Mutex::new(None),
+        };
+        let deadline = Duration::from_secs(15);
+        let paths = [
+            r"C:\Program Files\Agent Workspace\team & notes",
+            r"\\server\share\Work Space\notes",
+        ];
+        for (operation, path) in ["first", "second"].into_iter().zip(paths) {
+            let result = tokio::time::timeout(deadline, client.wait(Some(operation))).await??;
+            let Work::Turn(turn) = result else {
+                panic!("expected turn grant")
+            };
+            assert_eq!(turn.cwd.as_os_str(), Path::new(path).as_os_str());
+        }
+        let pipe = client.pull.into_inner().expect("serial lane remains open");
+        let Pipe {
+            _child: mut child,
+            input,
+            ..
+        } = pipe;
+        drop(input);
+        let status = tokio::time::timeout(deadline, child.wait()).await??;
+        assert!(status.success(), "relay fixture: {status}");
+        Ok(())
     }
 }

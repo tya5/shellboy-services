@@ -8,6 +8,9 @@ executables you intend to use on `PATH` (the Windows binaries end in `.exe`).
 usage guide and the Services repository. Neither flag requires a running owner
 or service configuration.
 
+For the unreleased `shellboy-acp-client`, follow the [ACP client source install
+guide](acp-client.md) rather than looking for it in a release archive.
+
 ## Register Services docs and recipes
 
 Extract the recipes archive into a dedicated, persistent directory. Use the
