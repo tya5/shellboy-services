@@ -1,20 +1,11 @@
 //! Adapter for the published Core #612 step-one handler wire.
 //!
-//! The owner IPC endpoint and per-Thread process lifecycle are not wired here.
-//! Stage-two checks, execution-scoped origin, approval reporting, and exact
-//! attempt usage require additional Core fields. The handler key stays in IPC.
+//! The handler key stays in owner IPC and is never an agent origin.
 
 use std::{future::Future, io, path::PathBuf};
 
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use shellboy_protocol::{
-    Command,
-    agent::{
-        AppendArgs, AuthState, Capabilities, CheckFinishArgs, CheckReport, FinishArgs, HandlerKey,
-        Outcome, Update, WaitArgs,
-    },
-};
 
 use super::{Agent, Event, Launch};
 
@@ -66,128 +57,85 @@ pub enum CheckReply {
 /// Transport binds the authenticated handler key. Operation IDs belong to the
 /// request envelope, not the command arguments or the delegated attempt ID.
 pub trait HandlerClient {
-    fn wait(&self, operation: &str) -> impl Future<Output = io::Result<Work>> + Send;
+    fn wait(&self, operation: Option<&str>) -> impl Future<Output = io::Result<Work>> + Send;
     fn append(
         &self,
-        operation: &str,
+        operation: Option<&str>,
         attempt: &str,
         update: Update,
     ) -> impl Future<Output = io::Result<AppendReply>> + Send;
     fn finish(
         &self,
-        operation: &str,
+        operation: Option<&str>,
         attempt: &str,
         outcome: Outcome,
         session: Option<String>,
     ) -> impl Future<Output = io::Result<FinishReply>> + Send;
     fn finish_check(
         &self,
-        operation: &str,
+        operation: Option<&str>,
         check_id: &str,
         report: CheckReport,
     ) -> impl Future<Output = io::Result<CheckReply>> + Send;
 }
 
-/// The endpoint implementation must bind each envelope to the selected owner.
-/// It returns the successful Core result body or an error, not a synthetic receipt.
-pub trait HandlerTransport: Sync {
-    fn call(
-        &self,
-        operation: &str,
-        command: Command,
-    ) -> impl Future<Output = io::Result<Value>> + Send;
+// These bodies mirror Core's published step-one facts, not a relay envelope.
+// The relay transport must translate them once Core publishes its CLI contract.
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Update {
+    Text {
+        delta: String,
+    },
+    ToolCall {
+        call_id: String,
+        name: String,
+        arguments: String,
+    },
+    ToolResult {
+        call_id: String,
+        output: String,
+    },
 }
 
-pub struct WireClient<T> {
-    key: HandlerKey,
-    transport: T,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Completed,
+    Failed,
+    Cancelled,
 }
 
-impl<T: HandlerTransport> WireClient<T> {
-    pub fn new(key: HandlerKey, transport: T) -> Self {
-        Self { key, transport }
-    }
-
-    async fn invoke<R: DeserializeOwned>(
-        &self,
-        operation: &str,
-        command: Command,
-    ) -> io::Result<R> {
-        let reply = self.transport.call(operation, command).await?;
-        serde_json::from_value(reply)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
-    }
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct CheckReport {
+    pub launchable: bool,
+    pub protocol_supported: bool,
+    pub auth: AuthState,
+    pub capabilities: Capabilities,
 }
 
-impl<T: HandlerTransport> HandlerClient for WireClient<T> {
-    async fn wait(&self, operation: &str) -> io::Result<Work> {
-        self.invoke(
-            operation,
-            Command::AgentTurnWait(WaitArgs {
-                handler: self.key.clone(),
-            }),
-        )
-        .await
-    }
-
-    async fn append(
-        &self,
-        operation: &str,
-        attempt: &str,
-        update: Update,
-    ) -> io::Result<AppendReply> {
-        self.invoke(
-            operation,
-            Command::AgentTurnAppend(AppendArgs {
-                handler: self.key.clone(),
-                attempt_id: attempt.into(),
-                update,
-            }),
-        )
-        .await
-    }
-
-    async fn finish(
-        &self,
-        operation: &str,
-        attempt: &str,
-        outcome: Outcome,
-        session: Option<String>,
-    ) -> io::Result<FinishReply> {
-        self.invoke(
-            operation,
-            Command::AgentTurnFinish(FinishArgs {
-                handler: self.key.clone(),
-                attempt_id: attempt.into(),
-                outcome,
-                backend_session: session,
-            }),
-        )
-        .await
-    }
-
-    async fn finish_check(
-        &self,
-        operation: &str,
-        check_id: &str,
-        report: CheckReport,
-    ) -> io::Result<CheckReply> {
-        self.invoke(
-            operation,
-            Command::AgentCheckFinish(CheckFinishArgs {
-                handler: self.key.clone(),
-                check_id: check_id.into(),
-                report,
-            }),
-        )
-        .await
-    }
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthState {
+    Unknown,
 }
+
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Capabilities {
+    pub cwd_change: bool,
+    pub resume: bool,
+    pub rewind: bool,
+    pub branch: bool,
+    pub model_options: bool,
+    pub mid_turn_input: bool,
+}
+
+pub mod runtime;
 
 /// Stage one is the only check published on this wire. No session or prompt.
 pub async fn run_check(
     owner: &impl HandlerClient,
-    operation: &str,
+    operation: Option<&str>,
     check_id: &str,
     launch: Launch<'_>,
     cancel: impl Future<Output = ()>,
@@ -226,7 +174,6 @@ pub async fn run_prompt(
     agent: &mut Agent,
     attempt: &str,
     prompt: String,
-    mut operation: impl FnMut() -> String,
     cancel: impl Future<Output = ()>,
 ) -> io::Result<FinishReply> {
     if !matches!(agent.policy, super::PermissionPolicy::Ask) {
@@ -264,14 +211,14 @@ pub async fn run_prompt(
                 };
                 let session = Some(agent.session_id.clone());
                 let mut receipt = owner
-                    .finish(&operation(), attempt, outcome, session.clone())
+                    .finish(None, attempt, outcome, session.clone())
                     .await?;
                 if matches!(&receipt, FinishReply::Cancelled { attempt_id } if attempt_id == attempt)
                     && outcome != Outcome::Cancelled
                 {
                     // The prior receipt explicitly fenced completion, not an ambiguous send.
                     receipt = owner
-                        .finish(&operation(), attempt, Outcome::Cancelled, session)
+                        .finish(None, attempt, Outcome::Cancelled, session)
                         .await?;
                 }
                 if matches!(&receipt, FinishReply::Cancelled { attempt_id } if attempt_id != attempt)
@@ -310,9 +257,7 @@ pub async fn run_prompt(
             }
             _ => continue,
         };
-        if let AppendReply::Cancelled { attempt_id } =
-            owner.append(&operation(), attempt, update).await?
-        {
+        if let AppendReply::Cancelled { attempt_id } = owner.append(None, attempt, update).await? {
             if attempt_id.is_some_and(|id| id != attempt) {
                 return Err(io::Error::other("Wrong cancelled attempt"));
             }
