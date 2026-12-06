@@ -80,6 +80,7 @@ pub struct Check {
     pub capabilities: Option<Value>,
     pub auth: Auth,
     pub cleanup_ok: Option<bool>,
+    pub spawn_error: Option<io::ErrorKind>,
     pub exit: Option<ChildExit>,
     pub cancelled: bool,
     pub message: &'static str,
@@ -93,11 +94,19 @@ pub async fn check(launch: Launch<'_>, cancel: impl Future<Output = ()>) -> Chec
         capabilities: None,
         auth: Auth::Unknown,
         cleanup_ok: None,
+        spawn_error: None,
         exit: None,
         cancelled: false,
         message: "Could not launch agent",
     };
-    if let Ok(mut wire) = Wire::spawn(launch, None) {
+    let mut wire = match Wire::spawn(launch, None) {
+        Ok(wire) => wire,
+        Err(error) => {
+            check.spawn_error = Some(error.kind());
+            return check;
+        }
+    };
+    {
         check.launchable = true;
         check.message = "Agent handshake failed";
         let handshake = tokio::select! {
@@ -119,7 +128,7 @@ pub async fn check(launch: Launch<'_>, cancel: impl Future<Output = ()>) -> Chec
             };
         }
         check.exit = wire.shutdown().await.ok();
-        let cleaned = check.exit.is_some_and(|exit| exit.status.success());
+        let cleaned = check.exit.is_some();
         check.cleanup_ok = Some(cleaned);
         if !cleaned {
             check.message = "Agent diagnostic cleanup failed";

@@ -2,8 +2,16 @@
 
 use super::{FinishReply, HandlerClient, Outcome, TurnGrant, refuse_turn, run_prompt};
 use crate::acp_client::{Agent, Launch, PermissionPolicy};
-use std::{ffi::OsString, io, path::PathBuf, sync::Arc};
-use tokio::sync::oneshot;
+use std::{
+    ffi::OsString,
+    io,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use tokio::sync::{Notify, oneshot};
 
 pub struct AgentCommand {
     pub argv: Vec<OsString>,
@@ -15,9 +23,13 @@ pub struct ThreadSession {
     thread: String,
     cwd: PathBuf,
     agent: Agent,
+    exited: Arc<AtomicBool>,
 }
 
 impl ThreadSession {
+    pub fn exited(&self) -> bool {
+        self.exited.load(Ordering::Acquire)
+    }
     pub async fn shutdown(self) -> io::Result<crate::acp_client::ChildExit> {
         self.agent.shutdown().await
     }
@@ -31,10 +43,12 @@ pub async fn turn(
     grant: TurnGrant,
     session: Option<ThreadSession>,
     mut cancel: oneshot::Receiver<()>,
+    exit_notice: Arc<Notify>,
 ) -> io::Result<Option<ThreadSession>> {
     let session = match session {
         Some(session)
-            if session.thread == grant.thread_id
+            if !session.exited()
+                && session.thread == grant.thread_id
                 && session.cwd == grant.cwd
                 && grant.backend_session.as_deref() == Some(session.agent.session_id.as_str()) =>
         {
@@ -101,6 +115,8 @@ pub async fn turn(
                     .cloned(),
             );
             let exit_owner = Arc::clone(&owner);
+            let exited = Arc::new(AtomicBool::new(false));
+            let exit_state = exited.clone();
             let exit_launch = launch_id.clone();
             let agent = Agent::open_with_exit(
                 Launch::new(&config.argv, &env),
@@ -110,7 +126,12 @@ pub async fn turn(
                 async {
                     let _ = (&mut cancel).await;
                 },
-                async move { exit_owner.retire_process(&exit_launch).await },
+                async move {
+                    exit_state.store(true, Ordering::Release);
+                    let result = exit_owner.retire_process(&exit_launch).await;
+                    exit_notice.notify_one();
+                    result
+                },
             )
             .await;
             match agent {
@@ -118,6 +139,7 @@ pub async fn turn(
                     thread: grant.thread_id,
                     cwd: grant.cwd,
                     agent,
+                    exited,
                 },
                 // Startup failure never certifies descendant cleanup. Retire this
                 // handler rather than acknowledging and allowing overlap.
@@ -229,15 +251,15 @@ mod tests {
             let grant = |id: &str, thread: &str, saved: Option<String>| {
                 serde_json::from_value(json!({"attempt_id":id,"thread_id":thread,"run_id":"run","turn_id":"turn","cwd":fixture.cwd,"model":"","backend_session":saved,"input":[{"content":[{"type":"input_text","text":"identity"}]}],"attachments":[]})).unwrap()
             };
-            let (_first_sender, first_cancel) = oneshot::channel();
-            let first = turn(owner.clone(), &config, grant("first", "A", None), None, first_cancel).await.unwrap().unwrap();
+            let (_first_sender, first_cancel, Arc::new(Notify::new())) = oneshot::channel();
+            let first = turn(owner.clone(), &config, grant("first", "A", None), None, first_cancel, Arc::new(Notify::new())).await.unwrap().unwrap();
             let session_id = first.agent.session_id.clone();
-            let (_next_sender, next_cancel) = oneshot::channel();
-            let next = turn(owner.clone(), &config, grant("next", "A", Some(session_id.clone())), Some(first), next_cancel).await.unwrap().unwrap();
+            let (_next_sender, next_cancel, Arc::new(Notify::new())) = oneshot::channel();
+            let next = turn(owner.clone(), &config, grant("next", "A", Some(session_id.clone())), Some(first), next_cancel, Arc::new(Notify::new())).await.unwrap().unwrap();
             assert_eq!(next.agent.session_id, session_id);
             assert!(next.shutdown().await.unwrap().status.success());
-            let (_saved_sender, saved_cancel) = oneshot::channel();
-            let loaded = turn(owner.clone(), &config, grant("saved", "B", Some("saved-fixture-session".into())), None, saved_cancel).await.unwrap().unwrap();
+            let (_saved_sender, saved_cancel, Arc::new(Notify::new())) = oneshot::channel();
+            let loaded = turn(owner.clone(), &config, grant("saved", "B", Some("saved-fixture-session".into())), None, saved_cancel, Arc::new(Notify::new())).await.unwrap().unwrap();
             assert_eq!(loaded.agent.session_id, "saved-fixture-session");
             assert!(loaded.shutdown().await.unwrap().status.success());
             let records = audit(&audit_path);
@@ -264,7 +286,7 @@ mod tests {
             let (release, receipt) = oneshot::channel();
             *owner.held_append.lock().unwrap() = Some((seen, receipt));
             let (stop, cancel) = oneshot::channel();
-            let (first, ()) = tokio::join!(turn(owner.clone(), &config, grant("first"), None, cancel), async {
+            let (first, ()) = tokio::join!(turn(owner.clone(), &config, grant("first"), None, cancel, Arc::new(Notify::new())), async {
                 in_flight.await.unwrap();
                 stop.send(()).unwrap();
                 release.send(Ok(crate::acp_client::handler::AppendReply::Accepted)).unwrap();
@@ -273,7 +295,7 @@ mod tests {
             assert!(first.is_none());
             assert!(audit(&path).last().is_some_and(|row| row["eof"] == true));
             let (_stop, cancel) = oneshot::channel();
-            let second = turn(owner.clone(), &config, grant("second"), first, cancel).await.unwrap().unwrap();
+            let second = turn(owner.clone(), &config, grant("second"), first, cancel, Arc::new(Notify::new())).await.unwrap().unwrap();
             assert!(second.shutdown().await.unwrap().status.success());
             let records = audit(&path);
             assert_eq!(records.iter().filter(|row| row["method"] == "session/new").count(), 2);
