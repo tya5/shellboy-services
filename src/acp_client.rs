@@ -80,7 +80,7 @@ pub struct Check {
     pub capabilities: Option<Value>,
     pub auth: Auth,
     pub cleanup_ok: Option<bool>,
-    pub spawn_error: Option<io::ErrorKind>,
+    pub spawn_error: Option<handler::LaunchFailure>,
     pub exit: Option<ChildExit>,
     pub cancelled: bool,
     pub message: &'static str,
@@ -102,7 +102,7 @@ pub async fn check(launch: Launch<'_>, cancel: impl Future<Output = ()>) -> Chec
     let mut wire = match Wire::spawn(launch, None) {
         Ok(wire) => wire,
         Err(error) => {
-            check.spawn_error = Some(error.kind());
+            check.spawn_error = handler::classify_launch_error(&error);
             return check;
         }
     };

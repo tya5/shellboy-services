@@ -274,7 +274,7 @@ async fn check_reports_handshake_without_session_or_prompt() {
             run_check(&owner, None, "exact-check", fixture.launch(), pending())
                 .await
                 .unwrap(),
-            CheckReply::Reported
+            HandshakeOutcome::Reported(CheckReply::Reported)
         );
         let [(id, report)] = &owner.checks.into_inner().unwrap()[..] else {
             panic!("expected one check")
@@ -497,7 +497,7 @@ async fn missing_agent_reports_typed_handshake_failure() {
     let receipt = run_check(&owner, None, "missing", Launch::new(&argv, &[]), pending())
         .await
         .unwrap();
-    assert_eq!(receipt, CheckReply::Reported);
+    assert_eq!(receipt, HandshakeOutcome::Reported(CheckReply::Reported));
     let checks = owner.checks.lock().unwrap();
     assert!(matches!(
         &checks[..],
@@ -513,4 +513,16 @@ async fn missing_agent_reports_typed_handshake_failure() {
     ));
     let report = serde_json::to_string(&checks[0].1).unwrap();
     assert!(!report.contains("absent-agent"));
+}
+
+#[test]
+fn bad_executable_format_is_a_typed_launch_failure() {
+    #[cfg(unix)]
+    let code = libc::ENOEXEC;
+    #[cfg(windows)]
+    let code = windows_sys::Win32::Foundation::ERROR_BAD_EXE_FORMAT as i32;
+    assert_eq!(
+        classify_launch_error(&io::Error::from_raw_os_error(code)),
+        Some(LaunchFailure::NotExecutable)
+    );
 }
