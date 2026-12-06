@@ -7,7 +7,7 @@ mod wire;
 
 use serde_json::{Value, json};
 use std::{collections::VecDeque, ffi::OsString, io, path::Path};
-use wire::{Wire, invalid, response};
+use wire::{SendDisposition, Wire, invalid, response};
 
 const MAX_PENDING: usize = 16;
 const MAX_PROMPT_BYTES: usize = 64 * 1024;
@@ -38,23 +38,34 @@ pub struct Check {
     pub capabilities: Option<Value>,
     pub auth: Auth,
     pub cleanup_ok: Option<bool>,
+    pub cancelled: bool,
     pub message: &'static str,
 }
 
 /// Stage 1 only. The process is diagnostic-scoped; never create a session or prompt.
-pub async fn check(launch: Launch<'_>) -> Check {
+pub async fn check(launch: Launch<'_>, cancel: impl Future<Output = ()>) -> Check {
     let mut check = Check {
         launchable: false,
         version_ok: false,
         capabilities: None,
         auth: Auth::Unknown,
         cleanup_ok: None,
+        cancelled: false,
         message: "Could not launch agent",
     };
     if let Ok(mut wire) = Wire::spawn(launch.argv, launch.env, None) {
         check.launchable = true;
         check.message = "Agent handshake failed";
-        if let Ok(handshake) = initialize(&mut wire).await {
+        let handshake = tokio::select! {
+            biased;
+            () = cancel => {
+                check.cancelled = true;
+                check.message = "Agent diagnostic cancelled";
+                None
+            }
+            result = initialize(&mut wire) => result.ok(),
+        };
+        if let Some(handshake) = handshake {
             check.version_ok = handshake.version == 1;
             check.capabilities = Some(handshake.capabilities);
             check.message = if check.version_ok {
@@ -165,9 +176,16 @@ struct PendingApproval {
     options: Vec<String>,
 }
 
+#[derive(PartialEq, Eq)]
+enum PromptPhase {
+    Running,
+    Cancelling,
+    CancelledBeforeSend,
+}
+
 struct Active {
     id: u64,
-    cancelled: bool,
+    phase: PromptPhase,
     approval: Option<PendingApproval>,
 }
 
@@ -191,25 +209,30 @@ impl Agent {
         cwd: &Path,
         saved: Option<&str>,
         policy: PermissionPolicy,
+        cancel: impl Future<Output = ()>,
     ) -> io::Result<Self> {
         let session_cwd = cwd
             .to_str()
             .filter(|_| cwd.is_absolute())
             .ok_or_else(|| invalid("Agent cwd must be absolute UTF-8"))?;
         let mut wire = Wire::spawn(launch.argv, launch.env, Some(cwd))?;
-        let (handshake, session_id, config_options) =
-            match open_session(&mut wire, session_cwd, saved).await {
-                Ok(session) => session,
-                Err(startup) => {
-                    return match wire.shutdown().await {
-                        Ok(()) => Err(startup),
-                        Err(cleanup) => Err(io::Error::new(
-                            cleanup.kind(),
-                            format!("Agent startup failed ({startup}); cleanup failed ({cleanup})"),
-                        )),
-                    };
-                }
-            };
+        let startup = tokio::select! {
+            biased;
+            () = cancel => Err(io::Error::new(io::ErrorKind::Interrupted, "Agent startup cancelled")),
+            result = open_session(&mut wire, session_cwd, saved) => result,
+        };
+        let (handshake, session_id, config_options) = match startup {
+            Ok(session) => session,
+            Err(startup) => {
+                return match wire.shutdown().await {
+                    Ok(()) => Err(startup),
+                    Err(cleanup) => Err(io::Error::new(
+                        cleanup.kind(),
+                        format!("Agent startup failed ({startup}); cleanup failed ({cleanup})"),
+                    )),
+                };
+            }
+        };
         Ok(Self {
             wire,
             handshake,
@@ -251,7 +274,7 @@ impl Agent {
         )?;
         self.active = Some(Active {
             id,
-            cancelled: false,
+            phase: PromptPhase::Running,
             approval: None,
         });
         Ok(true)
@@ -261,10 +284,17 @@ impl Agent {
         let Some(active) = self.active.as_mut() else {
             return Ok(());
         };
-        if active.cancelled {
+        if active.phase != PromptPhase::Running {
             return Ok(());
         }
-        active.cancelled = true;
+        if matches!(
+            self.wire.retire_unsent(active.id),
+            SendDisposition::UnsentRetired
+        ) {
+            active.phase = PromptPhase::CancelledBeforeSend;
+            return Ok(());
+        }
+        active.phase = PromptPhase::Cancelling;
         self.wire.send(json!({"jsonrpc":"2.0", "method":"session/cancel", "params":{"sessionId":self.session_id}}))?;
         if let Some(pending) = active.approval.take() {
             self.permission_response(pending.id, None)?;
@@ -308,6 +338,12 @@ impl Agent {
                 .active
                 .as_ref()
                 .ok_or_else(|| invalid("No active prompt"))?;
+            if active.phase == PromptPhase::CancelledBeforeSend {
+                self.active = None;
+                return Ok(Event::Finished {
+                    reason: "cancelled".into(),
+                });
+            }
             let frame = self.wire.receive().await?;
             if let Some(reply) = response(&frame, active.id) {
                 let reason = text(reply?, "stopReason")?.to_owned();
@@ -317,7 +353,8 @@ impl Agent {
             let params = &frame["params"];
             match frame["method"].as_str() {
                 Some("session/update")
-                    if params["sessionId"] == self.session_id && !active.cancelled =>
+                    if params["sessionId"] == self.session_id
+                        && active.phase == PromptPhase::Running =>
                 {
                     if let Some(event) = map_update(&params["update"])? {
                         return Ok(event);
@@ -340,7 +377,7 @@ impl Agent {
             .ok_or_else(|| invalid("Missing permission request ID"))?
             .clone();
         let active = self.active.as_mut().expect("permission with active prompt");
-        if active.cancelled {
+        if active.phase == PromptPhase::Cancelling {
             self.permission_response(id, None)?;
             return Ok(None);
         }

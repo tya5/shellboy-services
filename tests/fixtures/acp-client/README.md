@@ -26,6 +26,8 @@ commands; it emits scripted protocol facts only.
 - `burstAfterNew: true` emits 128 large user updates before reading another
   request. A `burst` prompt action emits 1 to 128 large agent text updates
   before resuming the script. These exercise full pipes without timing guesses.
+- `quietInitialize: true` receives `initialize` without answering, and continues
+  reading stdin to make cancellation observable.
 - Optional `SHELLBOY_FAKE_ACP_AUDIT` appends inbound method names (no payloads)
   and a final EOF marker to a test-owned file. Optional `exitCode` sets the
   peer's exit status after EOF.
