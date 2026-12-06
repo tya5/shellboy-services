@@ -1,5 +1,6 @@
+use super::{ChildExit, Launch};
 use serde_json::{Value, json};
-use std::{collections::VecDeque, ffi::OsString, io, path::Path, process::Stdio, time::Duration};
+use std::{collections::VecDeque, io, path::Path, process::Stdio, time::Duration};
 use tokio::{
     io::{self as async_io, AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
@@ -28,7 +29,9 @@ pub(super) enum SendDisposition {
 pub(super) struct Wire {
     // Dropping the sender and pipes asks the detached supervisor to reap as well.
     cleanup: oneshot::Sender<BufReader<ChildStdout>>,
-    reaped: JoinHandle<io::Result<()>>,
+    reaped: JoinHandle<io::Result<ChildExit>>,
+    #[cfg(test)]
+    pub(super) observed_exit: Option<oneshot::Receiver<ChildExit>>,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
     partial: Vec<u8>,
@@ -39,34 +42,49 @@ pub(super) struct Wire {
 }
 
 impl Wire {
-    pub(super) fn spawn(
-        argv: &[OsString],
-        env: &[(OsString, OsString)],
-        cwd: Option<&Path>,
-    ) -> io::Result<Self> {
-        let (program, args) = argv
+    pub(super) fn spawn(launch: Launch<'_>, cwd: Option<&Path>) -> io::Result<Self> {
+        let (program, args) = launch
+            .argv
             .split_first()
             .ok_or_else(|| invalid("Missing agent command"))?;
         let mut command = Command::new(program);
         if let Some(cwd) = cwd {
             command.current_dir(cwd);
         }
+        #[cfg(not(test))]
+        let stderr = Stdio::null();
+        #[cfg(test)]
+        let stderr = launch.test_stderr.unwrap_or_else(Stdio::null);
         let mut child = command
             .args(args)
             .env_clear()
-            .envs(env.iter().map(|(name, value)| (name, value)))
+            .envs(launch.env.iter().map(|(name, value)| (name, value)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(stderr)
             .kill_on_drop(true)
             .spawn()?;
         let input = child.stdin.take().expect("piped stdin");
         let output = BufReader::new(child.stdout.take().expect("piped stdout"));
         let (cleanup, requested) = oneshot::channel();
-        let reaped = tokio::spawn(async move { reap(child, requested.await.ok()).await });
+        #[cfg(test)]
+        let (observe, observed_exit) = oneshot::channel();
+        let reaped = tokio::spawn(async move {
+            let outcome = tokio::select! {
+                status = child.wait() => status.map(|status| ChildExit { status, forced: false }),
+                request = requested => reap(child, request.ok()).await,
+            };
+            #[cfg(test)]
+            if let Ok(exit) = &outcome {
+                let _ = observe.send(*exit);
+            }
+            outcome
+        });
         Ok(Self {
             cleanup,
             reaped,
+            #[cfg(test)]
+            observed_exit: Some(observed_exit),
             input,
             output,
             partial: Vec::new(),
@@ -77,7 +95,7 @@ impl Wire {
         })
     }
 
-    pub(super) async fn shutdown(self) -> io::Result<()> {
+    pub(super) async fn shutdown(self) -> io::Result<ChildExit> {
         let Self {
             cleanup,
             reaped,
@@ -196,37 +214,40 @@ impl Wire {
     }
 }
 
-async fn reap(mut child: Child, mut output: Option<BufReader<ChildStdout>>) -> io::Result<()> {
+async fn reap(
+    mut child: Child,
+    mut output: Option<BufReader<ChildStdout>>,
+) -> io::Result<ChildExit> {
     let mut sink = async_io::sink();
     let graceful = tokio::time::timeout(SHUTDOWN_GRACE, async {
         tokio::select! {
             status = child.wait() => status,
-            drained = async {
+            _ = async {
                 if let Some(output) = &mut output {
-                    async_io::copy(output, &mut sink).await?;
+                    let _ = async_io::copy(output, &mut sink).await;
                 }
-                Ok::<(), io::Error>(())
-            } => {
-                drained?;
-                child.wait().await
-            }
+            } => child.wait().await,
         }
     })
     .await;
     match graceful {
-        Ok(Ok(status)) if status.success() => Ok(()),
-        Ok(Ok(status)) => Err(io::Error::other(format!("Agent exited with {status}"))),
-        failure => {
-            // Tokio's kill waits for the direct child, including after a graceful-wait error.
-            child.kill().await?;
-            match failure {
-                Ok(Err(error)) => Err(error),
-                Err(_) => Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "Agent did not exit after stdin closed",
-                )),
-                Ok(Ok(_)) => unreachable!(),
+        Ok(status) => status.map(|status| ChildExit {
+            status,
+            forced: false,
+        }),
+        Err(_) => {
+            // If the child crossed the deadline by exiting, retain its natural status.
+            if let Some(status) = child.try_wait()? {
+                return Ok(ChildExit {
+                    status,
+                    forced: false,
+                });
             }
+            child.start_kill()?;
+            child.wait().await.map(|status| ChildExit {
+                status,
+                forced: true,
+            })
         }
     }
 }

@@ -27,9 +27,12 @@ or `Agent::open`, resolve its cancellation future and await the result to observ
 cleanup. Dropping the wait also requests cleanup from the child supervisor, but
 does not report its result to the caller. On transport or protocol failure, shut
 down the instance rather than replaying an uncertain prompt. Explicit shutdown,
-failed startup, and the diagnostic share direct-child cleanup: close stdin, drain output while waiting for exit, and kill and reap if
-graceful cleanup fails. Diagnostic cleanup failure is reported separately from
-handshake facts. None of this proves native descendant or durable Core settlement.
+failed startup, and the diagnostic share direct-child cleanup. The supervisor
+observes natural exit even while protocol I/O is idle and retains its status
+for shutdown. Otherwise shutdown closes stdin, drains output while waiting for
+exit, and terminates and reaps if
+graceful cleanup fails. The joined exit status and whether termination was
+forced are reported separately from handshake or cancellation facts. None of this proves native descendant or durable Core settlement.
 
 Offline tests use the scripted Python agent in `tests/fixtures/acp-client`.
 `SHELLBOY_TEST_PYTHON` can select the interpreter.

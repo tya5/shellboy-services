@@ -52,6 +52,7 @@ impl Fixture {
         Launch {
             argv: &self.argv,
             env: &self.env,
+            test_stderr: None,
         }
     }
 
@@ -247,6 +248,7 @@ async fn check_reports_handshake_after_peer_exit_without_session_or_prompt() {
             Launch {
                 argv: &[],
                 env: &[],
+                test_stderr: None,
             },
             pending(),
         )
@@ -282,48 +284,76 @@ async fn cancel_before_send_retires_prompt_without_wire_work() {
     }).await.expect("unsent cancellation watchdog");
 }
 
-async fn observed_initialize(path: &Path) {
-    // Only the fixture audit is observed here; elapsed time is not an assertion.
-    while !std::fs::read_to_string(path).is_ok_and(|text| {
-        text.lines().any(|line| {
-            serde_json::from_str::<Value>(line).is_ok_and(|entry| entry["method"] == "initialize")
+fn quiet_readiness(fixture: &Fixture) -> (Launch<'_>, impl Future<Output = ()> + use<>) {
+    let (reader, writer) = io::pipe().unwrap();
+    let launch = Launch {
+        test_stderr: Some(writer.into()),
+        ..fixture.launch()
+    };
+    let ready = async move {
+        let line = tokio::task::spawn_blocking(move || {
+            use std::io::BufRead;
+            let mut line = String::new();
+            io::BufReader::new(reader).read_line(&mut line).unwrap();
+            line
         })
-    }) {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+        .await
+        .unwrap();
+        assert_eq!(line.trim_end(), "initialize received");
+    };
+    (launch, ready)
 }
 
 #[tokio::test]
 async fn cancelling_quiet_initialization_waits_for_child_disposition() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("check-audit.jsonl");
-        let fixture = Fixture::new("quiet-check").with_audit(&path).with_script(
+        let fixture = Fixture::new("quiet-check").with_script(
             &dir.path().join("quiet.json"),
-            json!({"quietInitialize":true, "prompts":{}}),
+            json!({"quietInitialize":true, "prompts":{}, "exitCode":23}),
         );
-        let result = check(fixture.launch(), observed_initialize(&path)).await;
+        let (launch, ready) = quiet_readiness(&fixture);
+        let result = check(launch, ready).await;
         assert!(result.cancelled);
         assert!(!result.version_ok);
-        assert_eq!(result.cleanup_ok, Some(true));
-        assert_eq!(audit(&path).last(), Some(&json!({"eof":true})));
+        let exit = result.exit.unwrap();
+        assert_eq!(exit.status.code(), Some(23));
+        assert!(!exit.forced);
 
-        let path = dir.path().join("open-audit.jsonl");
-        let fixture = Fixture::new("quiet-open").with_audit(&path).with_script(
-            &dir.path().join("quiet-open.json"),
-            json!({"quietInitialize":true, "prompts":{}}),
-        );
-        let result = Agent::open(
-            fixture.launch(),
-            &fixture.cwd,
-            None,
-            PermissionPolicy::Ask,
-            observed_initialize(&path),
-        )
-        .await;
-        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::Interrupted);
-        assert_eq!(audit(&path).last(), Some(&json!({"eof":true})));
+        let (launch, ready) = quiet_readiness(&fixture);
+        let error = Agent::open(launch, &fixture.cwd, None, PermissionPolicy::Ask, ready)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        let failure = error
+            .get_ref()
+            .unwrap()
+            .downcast_ref::<StartupFailure>()
+            .unwrap();
+        let exit = failure.disposition.as_ref().unwrap();
+        assert_eq!(exit.status.code(), Some(23));
+        assert!(!exit.forced);
     })
     .await
     .expect("quiet initialization cancellation watchdog");
+}
+
+#[tokio::test]
+async fn supervisor_observes_idle_exit_before_shutdown() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = Fixture::new("idle-exit").with_script(
+            &dir.path().join("idle.json"),
+            json!({"prompts":{}, "exitAfterInitialize":37}),
+        );
+        let mut wire = Wire::spawn(fixture.launch(), None).unwrap();
+        assert_eq!(initialize(&mut wire).await.unwrap().version, 1);
+        let idle_exit = wire.observed_exit.take().unwrap().await.unwrap();
+        assert_eq!(idle_exit.status.code(), Some(37));
+        assert!(!idle_exit.forced);
+        assert_eq!(wire.shutdown().await.unwrap(), idle_exit);
+    })
+    .await
+    .expect("idle exit watchdog");
 }

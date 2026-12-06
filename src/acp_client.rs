@@ -17,6 +17,8 @@ const MAX_PROMPT_BYTES: usize = 64 * 1024;
 pub struct Launch<'a> {
     pub argv: &'a [OsString],
     pub env: &'a [(OsString, OsString)],
+    #[cfg(test)]
+    test_stderr: Option<std::process::Stdio>,
 }
 
 #[derive(Debug)]
@@ -31,6 +33,34 @@ pub enum Auth {
     Unknown,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChildExit {
+    pub status: std::process::ExitStatus,
+    pub forced: bool,
+}
+
+#[derive(Debug)]
+struct StartupFailure {
+    cause: io::Error,
+    disposition: io::Result<ChildExit>,
+}
+
+impl std::fmt::Display for StartupFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Agent startup failed ({}); child disposition: {:?}",
+            self.cause, self.disposition
+        )
+    }
+}
+
+impl std::error::Error for StartupFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+
 #[derive(Debug)]
 pub struct Check {
     pub launchable: bool,
@@ -38,6 +68,7 @@ pub struct Check {
     pub capabilities: Option<Value>,
     pub auth: Auth,
     pub cleanup_ok: Option<bool>,
+    pub exit: Option<ChildExit>,
     pub cancelled: bool,
     pub message: &'static str,
 }
@@ -50,10 +81,11 @@ pub async fn check(launch: Launch<'_>, cancel: impl Future<Output = ()>) -> Chec
         capabilities: None,
         auth: Auth::Unknown,
         cleanup_ok: None,
+        exit: None,
         cancelled: false,
         message: "Could not launch agent",
     };
-    if let Ok(mut wire) = Wire::spawn(launch.argv, launch.env, None) {
+    if let Ok(mut wire) = Wire::spawn(launch, None) {
         check.launchable = true;
         check.message = "Agent handshake failed";
         let handshake = tokio::select! {
@@ -74,7 +106,10 @@ pub async fn check(launch: Launch<'_>, cancel: impl Future<Output = ()>) -> Chec
                 "Unsupported agent protocol version"
             };
         }
-        let cleaned = wire.shutdown().await.is_ok();
+        check.exit = wire.shutdown().await.ok();
+        let cleaned = check
+            .exit
+            .is_some_and(|exit| !exit.forced && exit.status.success());
         check.cleanup_ok = Some(cleaned);
         if !cleaned {
             check.message = "Agent diagnostic cleanup failed";
@@ -215,7 +250,7 @@ impl Agent {
             .to_str()
             .filter(|_| cwd.is_absolute())
             .ok_or_else(|| invalid("Agent cwd must be absolute UTF-8"))?;
-        let mut wire = Wire::spawn(launch.argv, launch.env, Some(cwd))?;
+        let mut wire = Wire::spawn(launch, Some(cwd))?;
         let startup = tokio::select! {
             biased;
             () = cancel => Err(io::Error::new(io::ErrorKind::Interrupted, "Agent startup cancelled")),
@@ -223,14 +258,12 @@ impl Agent {
         };
         let (handshake, session_id, config_options) = match startup {
             Ok(session) => session,
-            Err(startup) => {
-                return match wire.shutdown().await {
-                    Ok(()) => Err(startup),
-                    Err(cleanup) => Err(io::Error::new(
-                        cleanup.kind(),
-                        format!("Agent startup failed ({startup}); cleanup failed ({cleanup})"),
-                    )),
-                };
+            Err(cause) => {
+                let disposition = wire.shutdown().await;
+                return Err(io::Error::new(
+                    cause.kind(),
+                    StartupFailure { cause, disposition },
+                ));
             }
         };
         Ok(Self {
@@ -245,7 +278,7 @@ impl Agent {
         })
     }
 
-    pub async fn shutdown(self) -> io::Result<()> {
+    pub async fn shutdown(self) -> io::Result<ChildExit> {
         self.wire.shutdown().await
     }
 
@@ -257,7 +290,8 @@ impl Agent {
         Ok(())
     }
 
-    /// Queues a held prompt only once the prior prompt has returned a result.
+    /// Reserves a held prompt only once the prior prompt has settled. Wire owns
+    /// the distinction between a reservation and a write that has started.
     /// The caller decides when it is ready to dispatch (e.g. after settlement).
     pub fn start_next(&mut self) -> io::Result<bool> {
         if self.active.is_some() {
