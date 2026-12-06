@@ -337,28 +337,49 @@ mod tests {
         }).await.unwrap();
     }
     #[tokio::test]
-    async fn missing_load_capability_refuses_only_the_saved_grant_without_prompting() {
+    async fn dead_session_replacement_without_load_refuses_only_its_own_grant() {
         tokio::time::timeout(Duration::from_secs(10), async {
             let root = tempfile::tempdir().unwrap();
             let path = root.path().join("audit");
             let fixture = Fixture::new("unused").with_audit(&path).with_script(
-                &root.path().join("script.json"), json!({"loadSession":false,"prompts":{"live":[{"thread_identity":true}]}}));
+                &root.path().join("script.json"), json!({"loadSession":false,"exitAfterPrompt":"prime",
+                    "prompts":{"prime":[{"thread_identity":true}],"live":[{"thread_identity":true}]}}));
             let config = AgentCommand { argv: fixture.launch().argv.to_vec(), env: fixture.launch().env.to_vec() };
             let owner = Arc::new(FakeOwner::default());
-            let grant = |attempt: &str, thread: &str, session: Option<&str>| serde_json::from_value(json!({
+            let grant = |attempt: &str, thread: &str, session: Option<&str>, text: &str| serde_json::from_value(json!({
                 "attempt_id":attempt,"thread_id":thread,"run_id":"run","turn_id":"turn","cwd":fixture.cwd,
-                "backend_session":session,"input":[{"content":[{"type":"input_text","text":"live"}]}],"attachments":[]
+                "backend_session":session,"input":[{"content":[{"type":"input_text","text":text}]}],"attachments":[]
             })).unwrap();
+            let notice = Arc::new(Notify::new());
             let (_stop, cancel) = oneshot::channel();
-            let refused = turn(owner.clone(), &config, grant("saved", "B", Some("saved-session")), None, cancel, Arc::new(Notify::new())).await.unwrap();
-            assert!(refused.is_none());
-            assert!(audit(&path).iter().all(|row| row["method"] != "session/prompt"));
-            let (_stop, cancel) = oneshot::channel();
-            let live = turn(owner.clone(), &config, grant("live", "A", None), None, cancel, Arc::new(Notify::new())).await.unwrap().unwrap();
-            live.shutdown().await.unwrap();
-            let finishes = owner.finishes.lock().unwrap();
-            assert_eq!(finishes[0], ("saved".into(), Outcome::Failed, None));
-            assert_eq!(finishes[1].1, Outcome::Completed);
+            let prior = turn(owner.clone(), &config, grant("prime", "B", None, "prime"), None, cancel, notice.clone()).await.unwrap().unwrap();
+            notice.notified().await; // The child join and origin retirement have both run.
+            let saved = owner.finishes.lock().unwrap()[0].2.clone().unwrap();
+            assert_eq!(&*owner.origins.lock().unwrap(), &[(true, "prime".into()), (false, "prime".into())]);
+
+            let (seen, active) = oneshot::channel();
+            let (release, receipt) = oneshot::channel();
+            *owner.held_append.lock().unwrap() = Some((seen, receipt));
+            let (_live_stop, live_cancel) = oneshot::channel();
+            let (_saved_stop, saved_cancel) = oneshot::channel();
+            let (live, ()) = tokio::join!(
+                turn(owner.clone(), &config, grant("live", "A", None, "live"), None, live_cancel, Arc::new(Notify::new())),
+                async {
+                    active.await.unwrap();
+                    let prefix = audit(&path).len();
+                    let refused = turn(owner.clone(), &config, grant("saved", "B", Some(&saved), "live"), Some(prior), saved_cancel, notice).await.unwrap();
+                    assert!(refused.is_none());
+                    let rows = audit(&path);
+                    assert!(rows.iter().any(|row| row["exit_after_prompt"] == "prime"));
+                    assert!(rows[prefix..].iter().any(|row| row["method"] == "initialize"));
+                    assert!(!rows[prefix..].iter().any(|row| row["method"].as_str().is_some_and(|method| method.starts_with("session/"))));
+                    assert_eq!(&*owner.origins.lock().unwrap(), &[(true, "prime".into()), (false, "prime".into()), (true, "live".into()), (true, "saved".into()), (false, "saved".into())]);
+                    assert_eq!(owner.finishes.lock().unwrap()[1], ("saved".into(), Outcome::Failed, None));
+                    release.send(Ok(super::super::AppendReply::Accepted)).unwrap();
+                }
+            );
+            live.unwrap().unwrap().shutdown().await.unwrap();
+            assert_eq!(owner.finishes.lock().unwrap()[2].1, Outcome::Completed);
         }).await.unwrap();
     }
 }

@@ -84,6 +84,22 @@ impl Client {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn scripted(directory: &std::path::Path, script: &str) -> io::Result<Self> {
+        std::fs::write(directory.join("handler"), script)?;
+        Ok(Self {
+            program: std::env::var_os("SHELLBOY_TEST_PYTHON")
+                .unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into()),
+            cwd: Some(directory.into()),
+            key: HandlerKey {
+                connection: "fixture".into(),
+                token: "fixture-key".into(),
+            },
+            pull: Mutex::new(Lane::Empty),
+            writes: Mutex::new(Lane::Empty),
+        })
+    }
+
     async fn request<R: DeserializeOwned>(
         &self,
         lane: &Mutex<Lane>,
@@ -91,18 +107,6 @@ impl Client {
         command: &str,
         args: Value,
     ) -> io::Result<R> {
-        self.correlated_request(lane, operation, command, args)
-            .await
-            .map(|(value, _)| value)
-    }
-
-    async fn correlated_request<R: DeserializeOwned>(
-        &self,
-        lane: &Mutex<Lane>,
-        operation: Option<&str>,
-        command: &str,
-        args: Value,
-    ) -> io::Result<(R, String)> {
         let mut slot = lane.lock().await;
         if matches!(&*slot, Lane::Open(pipe) if pipe.in_flight) {
             slot.retire().await?;
@@ -133,7 +137,7 @@ impl Client {
         operation: Option<&str>,
         command: &str,
         args: Value,
-    ) -> io::Result<(R, String)> {
+    ) -> io::Result<R> {
         let id = match operation {
             Some(id) => id.to_owned(),
             None => nonce()?,
@@ -154,10 +158,7 @@ impl Client {
         let matches = if id.contains(':') || (!response.ok && response.operation_id == id) {
             response.operation_id == id
         } else {
-            response
-                .operation_id
-                .split_once(':')
-                .is_some_and(|(epoch, nonce)| !epoch.is_empty() && nonce == id)
+            qualified_matches(&response.operation_id, &id)
         };
         if response.protocol_version != PROTOCOL_VERSION || !matches {
             return Err(io::Error::other(
@@ -182,7 +183,7 @@ impl Client {
         let result = response
             .result
             .ok_or_else(|| io::Error::other("Handler relay response has no result"))?;
-        Ok((result, response.operation_id))
+        Ok(result)
     }
 }
 
@@ -197,18 +198,13 @@ struct Response<R> {
 
 impl HandlerClient for Client {
     async fn wait(&self, operation: Option<&str>) -> io::Result<Work> {
-        let (mut work, qualified): (Work, _) = self
-            .correlated_request(
-                &self.pull,
-                operation,
-                "agent.turn.wait",
-                json!({"handler":self.key}),
-            )
-            .await?;
-        if let Work::Turn(grant) = &mut work {
-            grant.operation_epoch = qualified.split_once(':').map(|(epoch, _)| epoch.to_owned());
-        }
-        Ok(work)
+        self.request(
+            &self.pull,
+            operation,
+            "agent.turn.wait",
+            json!({"handler":self.key}),
+        )
+        .await
     }
 
     async fn observe_attempt(
@@ -222,7 +218,7 @@ impl HandlerClient for Client {
             _ = &mut stop => Ok(None),
             result = async {
                 loop {
-                    match Self::exchange(&mut pipe, None, "agent.turn.wait", json!({"handler":self.key,"attempt_id":attempt})).await?.0 {
+                    match Self::exchange(&mut pipe, None, "agent.turn.wait", json!({"handler":self.key,"attempt_id":attempt})).await? {
                         AttemptObservation::Cancelled { attempt_id } if attempt_id == attempt => return Ok(Some(AttemptEnd::Cancelled)),
                         AttemptObservation::Retired { attempt_id } if attempt_id == attempt => return Ok(Some(AttemptEnd::Retired)),
                         AttemptObservation::Timeout { attempt_id } if attempt_id == attempt => {},
@@ -238,12 +234,14 @@ impl HandlerClient for Client {
     }
 
     async fn issue_process(&self, grant: &TurnGrant) -> io::Result<(String, ProcessOrigin)> {
-        let epoch = grant
-            .operation_epoch
-            .as_deref()
-            .ok_or_else(|| io::Error::other("Missing qualified pull epoch"))?;
-        let launch = format!("{epoch}:{}", nonce()?);
-        let origin = self
+        #[derive(Deserialize)]
+        struct Issued {
+            launch_id: String,
+            #[serde(flatten)]
+            origin: ProcessOrigin,
+        }
+        let launch = nonce()?;
+        let issued: Issued = self
             .request(
                 &self.writes,
                 None,
@@ -251,7 +249,12 @@ impl HandlerClient for Client {
                 json!({"handler":self.key,"attempt_id":grant.attempt_id,"launch_id":launch}),
             )
             .await?;
-        Ok((launch, origin))
+        if !qualified_matches(&issued.launch_id, &launch) {
+            return Err(io::Error::other(
+                "Wrong launch identity in handler relay response",
+            ));
+        }
+        Ok((issued.launch_id, issued.origin))
     }
 
     async fn retire_process(&self, launch: &str) -> io::Result<()> {
@@ -308,6 +311,12 @@ impl HandlerClient for Client {
         )
         .await
     }
+}
+
+fn qualified_matches(qualified: &str, plain: &str) -> bool {
+    qualified
+        .split_once(':')
+        .is_some_and(|(prefix, nonce)| !prefix.is_empty() && nonce == plain)
 }
 
 fn nonce() -> io::Result<String> {
@@ -438,7 +447,6 @@ mod tests {
                 panic!("expected turn grant")
             };
             assert_eq!(turn.cwd.as_os_str(), Path::new(path).as_os_str());
-            assert_eq!(turn.operation_epoch.as_deref(), Some("fixture.0"));
         }
         let Lane::Open(pipe) = client.pull.into_inner() else {
             panic!("serial lane remains open")

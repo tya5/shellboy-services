@@ -205,6 +205,7 @@ mod tests {
 
     struct Owner {
         work: Mutex<mpsc::UnboundedReceiver<Work>>,
+        relay: super::super::relay::Client,
         events: mpsc::UnboundedSender<Event>,
         release: Mutex<std::collections::VecDeque<oneshot::Receiver<()>>>,
     }
@@ -213,8 +214,9 @@ mod tests {
         async fn wait(&self, _: Option<&str>) -> io::Result<Work> {
             match self.work.lock().await.recv().await {
                 Some(Work::Timeout) => {
+                    let result = self.relay.wait(None).await;
                     self.events.send(Event::PullRefused).unwrap();
-                    Err(io::Error::other(PullEpochExpired))
+                    result
                 }
                 Some(work) => Ok(work),
                 None => Err(io::Error::other("fixture ended")),
@@ -297,8 +299,21 @@ mod tests {
             let (events, mut seen) = mpsc::unbounded_channel();
             let (release, hold) = oneshot::channel();
             let (release_successor, hold_successor) = oneshot::channel();
-            let owner = Owner { work: Mutex::new(work), events, release: Mutex::new([hold, hold_successor].into()) };
             let root = tempfile::tempdir().unwrap();
+            let relay = super::super::relay::Client::scripted(root.path(), r#"
+import json, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    assert request['command'] == 'agent.turn.wait'
+    assert 'attempt_id' not in request['args'] and ':' not in request['operation_id']
+    with open('pulls', 'a') as audit:
+        audit.write('pull\n')
+    print(json.dumps(dict(protocol_version=request['protocol_version'],
+        operation_id='old.0:'+request['operation_id'], ok=False,
+        error=dict(code='operation_expired', details=dict(reason='operation_epoch_stale',
+          request_may_have_been_applied=True)))), flush=True)
+"#).unwrap();
+            let owner = Owner { work: Mutex::new(work), relay, events, release: Mutex::new([hold, hold_successor].into()) };
             let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/acp-client/fake_agent.py");
             let scenario = |file: &str, code: i32| {
                 let path = root.path().join(file);
@@ -341,6 +356,7 @@ mod tests {
             };
             let (result, ()) = tokio::join!(handler, drive);
             assert!(result.unwrap_err().get_ref().unwrap().is::<PullEpochExpired>());
+            assert_eq!(std::fs::read_to_string(root.path().join("pulls")).unwrap(), "pull\n");
         }).await.unwrap();
     }
 }

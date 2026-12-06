@@ -17,6 +17,7 @@ pub(super) struct FakeOwner {
     updates: Mutex<Vec<(String, String, Update)>>,
     pub(super) finishes: Mutex<Vec<(String, Outcome, Option<String>)>>,
     checks: Mutex<Vec<(String, CheckReport)>>,
+    pub(super) origins: Mutex<Vec<(bool, String)>>,
     pub(super) held_append: Mutex<Option<HeldAppend>>,
 }
 
@@ -36,11 +37,12 @@ impl HandlerClient for FakeOwner {
     }
     async fn issue_process(&self, grant: &TurnGrant) -> io::Result<(String, ProcessOrigin)> {
         let attempt = grant.attempt_id.as_str();
+        self.origins.lock().unwrap().push((true, attempt.into()));
         Ok((
             format!("fixture:{attempt}"),
             ProcessOrigin {
                 instance_id: "fixture".into(),
-                thread_id: (if attempt == "saved" { "B" } else { "A" }).into(),
+                thread_id: grant.thread_id.clone(),
                 run_id: "run".into(),
                 turn_id: "turn".into(),
                 execution_id: "execution".into(),
@@ -48,7 +50,11 @@ impl HandlerClient for FakeOwner {
             },
         ))
     }
-    async fn retire_process(&self, _: &str) -> io::Result<()> {
+    async fn retire_process(&self, launch: &str) -> io::Result<()> {
+        self.origins
+            .lock()
+            .unwrap()
+            .push((false, launch.strip_prefix("fixture:").unwrap().into()));
         Ok(())
     }
     async fn append(

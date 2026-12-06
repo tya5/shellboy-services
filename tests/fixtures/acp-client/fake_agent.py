@@ -220,6 +220,9 @@ class Agent:
                 return
             self.active[session] = (request, iter(steps))
             self.advance(session)
+            if self.script.get("exitAfterPrompt") == text:
+                audit({"exit_after_prompt": text})
+                sys.exit(0)
         else:
             error(request, -32601, "Unknown method")
 
