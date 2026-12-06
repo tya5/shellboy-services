@@ -26,7 +26,8 @@ type Result<T> = std::result::Result<T, &'static str>;
 #[derive(Parser)]
 #[command(
     version,
-    about = "Relay chat mentions through configured Shellboy Threads"
+    about = "Relay chat mentions through configured Shellboy Threads",
+    after_help = "Docs: https://github.com/tya5/shellboy-services/blob/main/README.md#slack-mention-bridge\nRepository: https://github.com/tya5/shellboy-services"
 )]
 struct Args {
     #[arg(long)]

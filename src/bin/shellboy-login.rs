@@ -16,7 +16,8 @@ use url::Url;
 #[derive(Parser)]
 #[command(
     version,
-    about = "Local OAuth 2.0 authorization-code + PKCE and device login"
+    about = "Local OAuth 2.0 authorization-code + PKCE and device login",
+    after_help = "Docs: https://github.com/tya5/shellboy-services/blob/main/README.md#local-oauth-login-helper\nRepository: https://github.com/tya5/shellboy-services"
 )]
 struct Cli {
     #[arg(long)]

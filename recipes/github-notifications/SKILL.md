@@ -19,6 +19,9 @@ Run the read-only receiving-trigger binary against GitHub notifications using `g
 
 ## Prerequisites
 
+For discovery from any Thread on your selected owner, [register the extracted
+Services docs and recipes as the `shellboy-services` Docs source](../../docs/install.md#register-services-docs-and-recipes).
+
 - A built `shellboy-trigger` binary on `PATH`.
 - `gh` installed and already authenticated as the intended GitHub account (`gh auth status` succeeds).
 - A Shellboy owner reachable by `shellboy message send`, and the exact recipient Thread ID.

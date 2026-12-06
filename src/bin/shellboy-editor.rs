@@ -9,6 +9,11 @@ use std::{
 };
 
 #[derive(Parser)]
+#[command(
+    version,
+    about = "Use the editor attached to a Shellboy Thread",
+    after_help = "Docs: https://github.com/tya5/shellboy-services/blob/main/recipes/editor/SKILL.md\nRepository: https://github.com/tya5/shellboy-services"
+)]
 struct Args {
     #[command(subcommand)]
     command: Command,

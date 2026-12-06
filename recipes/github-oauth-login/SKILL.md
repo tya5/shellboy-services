@@ -19,6 +19,9 @@ Use the prebuilt `shellboy-login` helper for local GitHub OAuth App authorizatio
 
 ## Prerequisites
 
+For discovery from any Thread on your selected owner, [register the extracted
+Services docs and recipes as the `shellboy-services` Docs source](../../docs/install.md#register-services-docs-and-recipes).
+
 - A trusted, prebuilt `shellboy-login` executable from the approved release.
 - A person-owned GitHub OAuth App and its client ID. Verify current endpoint and callback requirements in GitHub's official [OAuth App authorization guide](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps) and [device-flow guide](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps#device-flow).
 - For confidential app exchanges, a client secret set in a private environment variable before launching the helper.

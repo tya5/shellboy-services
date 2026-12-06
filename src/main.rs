@@ -27,7 +27,11 @@ const MAX_CONNECTIONS: usize = 4;
 const ENDPOINT_ENV: &str = "SHELLBOY_SERVICE_ENDPOINT_FILE";
 
 #[derive(Parser)]
-#[command(version, about = "Run local POST handlers from FOLDER/handlers")]
+#[command(
+    version,
+    about = "Run local POST handlers from FOLDER/handlers",
+    after_help = "Docs: https://github.com/tya5/shellboy-services/blob/main/README.md#cgi-limits\nRepository: https://github.com/tya5/shellboy-services"
+)]
 struct Args {
     folder: PathBuf,
     /// Use the host's PowerShell execution policy instead of Bypass.

@@ -25,6 +25,9 @@ fake adapter in a live service and call that a mailbox check.
 
 ## Prerequisites
 
+For discovery from any Thread on your selected owner, [register the extracted
+Services docs and recipes as the `shellboy-services` Docs source](../../docs/install.md#register-services-docs-and-recipes).
+
 - For the offline witness: POSIX shell, Python 3, and a built `shellboy-trigger`.
 - For an approved live setup: Himalaya with IMAP/JSON support, an existing
   account and person-managed IMAP app password, and a Shellboy owner that

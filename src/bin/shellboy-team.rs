@@ -753,11 +753,19 @@ CONFIG is a JSON file. All modes require absolute shellboy and data_dir paths.
   reach --socket PATH [--incoming]  Live directory discovery (JSON).
 
 Byte bounds are request_bytes and answer_bytes (1 through 8192).
+
+Docs: https://github.com/tya5/shellboy-services/blob/main/docs/team-reporting.md
+Bridge guide: https://github.com/tya5/shellboy-services/blob/main/docs/team-bridge.md
+Repository: https://github.com/tya5/shellboy-services
 ";
 
 async fn run() -> Result<()> {
     let mut args = env::args_os().skip(1).peekable();
     let mode = args.next();
+    if mode.as_deref() == Some(std::ffi::OsStr::new("--version")) && args.peek().is_none() {
+        println!("shellboy-team {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     if mode.is_none()
         || (matches!(
             mode.as_deref().and_then(|s| s.to_str()),

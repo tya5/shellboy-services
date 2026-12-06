@@ -35,6 +35,11 @@ fn read(path: &Path) -> Result<String> {
 }
 
 #[derive(Parser)]
+#[command(
+    version,
+    about = "Manage the local Shellboy team directory",
+    after_help = "Docs: https://github.com/tya5/shellboy-services/blob/main/docs/team-directory.md\nRepository: https://github.com/tya5/shellboy-services"
+)]
 struct Args {
     #[command(subcommand)]
     action: Action,

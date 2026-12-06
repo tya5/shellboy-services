@@ -13,7 +13,11 @@ use std::{
 };
 
 #[derive(Parser)]
-#[command(version, about = "Use configured MCP servers as one-shot CLI commands")]
+#[command(
+    version,
+    about = "Use configured MCP servers as one-shot CLI commands",
+    after_help = "Docs: https://github.com/tya5/shellboy-services/blob/main/README.md#mcp-servers-as-cli-tools\nRepository: https://github.com/tya5/shellboy-services"
+)]
 struct Cli {
     #[arg(long)]
     config: Option<PathBuf>,

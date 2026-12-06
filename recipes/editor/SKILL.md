@@ -19,6 +19,9 @@ Use the editor channel attached to this Shellboy Thread to publish a plan and re
 
 ## Prerequisites
 
+For discovery from any Thread on your selected owner, [register the extracted
+Services docs and recipes as the `shellboy-services` Docs source](../../docs/install.md#register-services-docs-and-recipes).
+
 - A Shellboy Thread with a locally attached editor channel (currently through the ACP bridge).
 - `shellboy-editor` available in that Thread's shell.
 - The target path must resolve inside the editor session's project. Relative paths start in the shell's current directory.
