@@ -1,3 +1,4 @@
+use super::relay::PullEpochExpired;
 use shellboy_cgi::acp_client::{
     Launch,
     handler::{
@@ -48,7 +49,18 @@ async fn run_with_session_budget(
     let exit_notice = Arc::new(Notify::new());
     // Never abandon an in-flight pull simply because a worker settled.
     let mut pull = Box::pin(owner.wait(None));
+    let mut refused_pull = None;
     loop {
+        if jobs.is_empty() {
+            if let Some(error) = refused_pull.take() {
+                for lane in threads.into_values() {
+                    if let Some(session) = lane.session {
+                        session.shutdown().await?;
+                    }
+                }
+                return Err(error);
+            }
+        }
         tokio::select! {
             biased;
             () = exit_notice.notified() => {
@@ -77,8 +89,16 @@ async fn run_with_session_budget(
                     }
                 }
             }
-            work = &mut pull => {
-                match work? {
+            work = &mut pull, if refused_pull.is_none() => {
+                let work = match work {
+                    Err(error) if error.get_ref().is_some_and(|cause| cause.is::<PullEpochExpired>()) => {
+                        // Do not replay or claim more work; already admitted Turns can settle.
+                        refused_pull = Some(error);
+                        continue;
+                    }
+                    result => result?,
+                };
+                match work {
                     Work::Timeout => {},
                     Work::Cancelled => return Err(io::Error::other("Core retired the ACP handler")),
                     Work::Check { check_id, stage } => {
