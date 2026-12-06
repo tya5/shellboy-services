@@ -5,6 +5,9 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
+# Task-only Core #612 wire pin; Services lands after Core.
+shellboy-protocol = { git = "https://github.com/tya5/shellboy", rev = "9a44d02601e45cecdedefe7fcfea6000fbadcf0e" }
+
 bytes = "1"
 base64 = "0.22"
 chrono = "0.4"

@@ -31,7 +31,7 @@ impl Fixture {
         }
     }
 
-    fn with_script(mut self, path: &Path, script: Value) -> Self {
+    pub(super) fn with_script(mut self, path: &Path, script: Value) -> Self {
         std::fs::write(path, serde_json::to_vec(&script).unwrap()).unwrap();
         let (_, value) = self
             .env
