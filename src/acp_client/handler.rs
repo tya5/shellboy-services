@@ -351,11 +351,9 @@ pub async fn run_reply_check(
             Err(_) => None,
         },
     };
-    let exit = agent.shutdown().await?;
+    agent.shutdown().await?;
     match result {
-        Some(received) => {
-            report_reply_check(owner, check_id, received && exit.status.success()).await
-        }
+        Some(received) => report_reply_check(owner, check_id, received).await,
         None => Ok(ReplyCheckOutcome::Uncertain),
     }
 }

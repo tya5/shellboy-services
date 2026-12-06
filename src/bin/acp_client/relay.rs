@@ -34,16 +34,17 @@ enum Lane {
 
 impl Lane {
     async fn retire(&mut self) -> io::Result<()> {
+        self.retire_with(Pipe::retire).await
+    }
+
+    async fn retire_with<F>(&mut self, join: impl FnOnce(Pipe) -> F) -> io::Result<()>
+    where
+        F: Future<Output = io::Result<std::process::ExitStatus>>,
+    {
         let Self::Open(pipe) = std::mem::replace(self, Self::CleanupUnconfirmed) else {
             return Err(io::Error::other(RelayCleanupUnconfirmed));
         };
-        self.confirm_retirement(pipe.retire()).await
-    }
-
-    async fn confirm_retirement(
-        &mut self,
-        joined: impl Future<Output = io::Result<std::process::ExitStatus>>,
-    ) -> io::Result<()> {
+        let joined = join(pipe);
         joined
             .await
             .map_err(|_| io::Error::other(RelayCleanupUnconfirmed))?;
@@ -467,6 +468,11 @@ for line in sys.stdin:
 #[cfg(test)]
 #[tokio::test]
 async fn failed_relay_join_cannot_admit_a_successor() {
+    let python = std::env::var_os("SHELLBOY_TEST_PYTHON")
+        .unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into());
+    let mut command = Command::new(python);
+    command.args(["-c", "import sys; sys.stdin.read()"]);
+    let pipe = Pipe::start(&mut command).unwrap();
     let client = Client {
         program: "must-not-launch".into(),
         cwd: None,
@@ -475,13 +481,16 @@ async fn failed_relay_join_cannot_admit_a_successor() {
             token: "fixture".into(),
         },
         pull: Mutex::new(Lane::Empty),
-        writes: Mutex::new(Lane::CleanupUnconfirmed),
+        writes: Mutex::new(Lane::Open(pipe)),
     };
     let error = client
         .writes
         .lock()
         .await
-        .confirm_retirement(async { Err(io::Error::other("fixture join failure")) })
+        .retire_with(|pipe| async move {
+            pipe.retire().await.unwrap();
+            Err(io::Error::other("fixture join failure"))
+        })
         .await
         .unwrap_err();
     assert!(error.get_ref().unwrap().is::<RelayCleanupUnconfirmed>());
