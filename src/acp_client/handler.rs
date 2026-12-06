@@ -21,7 +21,7 @@ use super::{Agent, Event, Launch};
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Work {
-    Turn(TurnGrant),
+    Turn(Box<TurnGrant>),
     Check { check_id: String },
     Cancelled { attempt_id: Option<String> },
     Timeout,
