@@ -495,8 +495,8 @@ pub async fn run_prompt(
                 () = &mut cancel => {
                     // The owner still owns this append, even while ACP is settling.
                     let (receipt, settlement) = tokio::join!(&mut append, cancel_and_settle(agent));
-                    settlement?;
                     check_append_attempt(receipt?, attempt)?;
+                    settlement?;
                     break 'prompt "cancelled".into();
                 }
                 receipt = &mut append => receipt,
@@ -505,7 +505,7 @@ pub async fn run_prompt(
                 Ok(rejected) => rejected,
                 Err(error) => {
                     // Do not manufacture a terminal Core receipt after an uncertain append.
-                    cancel_and_settle(agent).await?;
+                    let _ = cancel_and_settle(agent).await;
                     return Err(error);
                 }
             };

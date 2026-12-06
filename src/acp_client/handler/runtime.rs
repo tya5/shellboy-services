@@ -302,4 +302,39 @@ mod tests {
             assert_eq!(finishes.iter().map(|(_, outcome, _)| *outcome).collect::<Vec<_>>(), [Outcome::Cancelled, Outcome::Completed]);
         }).await.unwrap();
     }
+    #[tokio::test]
+    async fn missing_terminal_fails_only_that_attempt_without_replay() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let root = tempfile::tempdir().unwrap();
+            let audit_path = root.path().join("audit");
+            let fixture = Fixture::new("unused").with_audit(&audit_path).with_script(
+                &root.path().join("script.json"), json!({"prompts": {
+                    "cut": [{"exit": true}], "live": [{"thread_identity": true}]
+                }}));
+            let config = AgentCommand { argv: fixture.launch().argv.to_vec(), env: fixture.launch().env.to_vec() };
+            let owner = Arc::new(FakeOwner::default());
+            let grant = |id: &str, thread: &str, text: &str| serde_json::from_value(json!({
+                "attempt_id":id,"thread_id":thread,"run_id":"run","turn_id":"turn","cwd":fixture.cwd,
+                "input":[{"content":[{"type":"input_text","text":text}]}],"attachments":[]
+            })).unwrap();
+            let (seen, active) = oneshot::channel();
+            let (release, receipt) = oneshot::channel();
+            *owner.held_append.lock().unwrap() = Some((seen, receipt));
+            let (_live_stop, live_cancel) = oneshot::channel();
+            let (_cut_stop, cut_cancel) = oneshot::channel();
+            let (live, ()) = tokio::join!(
+                turn(owner.clone(), &config, grant("saved", "B", "live"), None, live_cancel, Arc::new(Notify::new())),
+                async {
+                    active.await.unwrap();
+                    let cut = turn(owner.clone(), &config, grant("cut", "A", "cut"), None, cut_cancel, Arc::new(Notify::new())).await.unwrap();
+                    assert!(cut.is_none());
+                    assert_eq!(&*owner.finishes.lock().unwrap(), &[("cut".into(), Outcome::Failed, None)]);
+                    release.send(Ok(super::super::AppendReply::Accepted)).unwrap();
+                }
+            );
+            live.unwrap().unwrap().shutdown().await.unwrap();
+            assert_eq!(owner.finishes.lock().unwrap()[1].1, Outcome::Completed);
+            assert_eq!(audit(&audit_path).iter().filter(|row| row["method"] == "session/prompt").count(), 2);
+        }).await.unwrap();
+    }
 }
