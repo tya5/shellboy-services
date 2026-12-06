@@ -356,7 +356,8 @@ for line in sys.stdin:
             };
             let (result, ()) = tokio::join!(handler, drive);
             assert!(result.unwrap_err().get_ref().unwrap().is::<PullEpochExpired>());
-            assert_eq!(std::fs::read_to_string(root.path().join("pulls")).unwrap(), "pull\n");
+            let pulls = std::fs::read_to_string(root.path().join("pulls")).unwrap();
+            assert!(pulls.lines().eq(["pull"]), "expected one pull, got {pulls:?}");
         }).await.unwrap();
     }
 }
