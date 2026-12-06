@@ -176,6 +176,8 @@ def smoke(core, handler, root):
                 assert await_line(peer_lifetime) == b"", "Old fake peer survived owner death"
 
         records_before_restart = audit_rows()
+        scenario["loadSession"] = False
+        script.write_text(json.dumps(scenario))
         with running_owner(root, base, config, env) as (owner, recovered_instance):
             assert recovered_instance not in (original_instance, replacement_instance)
             recovery = call("run", "get", "--run", interrupted)
@@ -184,6 +186,21 @@ def smoke(core, handler, root):
             assert recovery["context"]["recovery_reason"]["result_uncertain"], recovery
             assert not any(row["kind"] == "assistant_response" for row in history(thread, interrupted))
             assert audit_rows() == records_before_restart, "Restart implicitly launched or replayed ACP"
+
+            # A new owner has neither its predecessor's capability report nor
+            # a live session to fall back on. Keep the saved session binding.
+            call(*edit, refusal="agent_capabilities_unknown")
+            report = call("connection", "test", "--connection", "fixture")
+            assert report["protocol_supported"] and not report["capabilities"]["resume"], report
+            prefix = len(audit_rows())
+            refused_run = send(first, "identity")
+            refused = wait_for_run(refused_run)
+            assert refused["status"] == "recovery_wait", refused
+            assert not any(row["kind"] == "assistant_response" for row in history(first, refused_run))
+            attempted = audit_rows()[prefix:]
+            assert any(row.get("method") == "initialize" for row in attempted), attempted
+            assert not any((row.get("method") or "").startswith("session/")
+                           for row in attempted), attempted
             call("shutdown")
             assert owner.wait(timeout=10) == 0
     finally:
