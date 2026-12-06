@@ -1,0 +1,447 @@
+//! Internal Services transport for one native ACP v1 process per Thread.
+//! This module does not issue Core calls or execute a tool on behalf of an agent.
+
+#[cfg(test)]
+mod tests;
+mod wire;
+
+use serde_json::{Value, json};
+use std::{collections::VecDeque, ffi::OsString, io, path::Path};
+use wire::{Wire, invalid, response};
+
+const MAX_PENDING: usize = 16;
+const MAX_PROMPT_BYTES: usize = 64 * 1024;
+
+/// The caller supplies the complete process environment, including any Thread
+/// identity, owner endpoint and PATH it intends the native process to inherit.
+pub struct Launch<'a> {
+    pub argv: &'a [OsString],
+    pub env: &'a [(OsString, OsString)],
+}
+
+#[derive(Debug)]
+pub struct Handshake {
+    pub version: u64,
+    pub capabilities: Value,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Auth {
+    // ACP v1 initialization advertises methods, not a signed-in assertion.
+    Unknown,
+}
+
+#[derive(Debug)]
+pub struct Check {
+    pub launchable: bool,
+    pub version_ok: bool,
+    pub capabilities: Option<Value>,
+    pub auth: Auth,
+    pub message: &'static str,
+}
+
+/// Stage 1 only. The process is diagnostic-scoped; never create a session or prompt.
+pub async fn check(launch: Launch<'_>) -> Check {
+    let mut check = Check {
+        launchable: false,
+        version_ok: false,
+        capabilities: None,
+        auth: Auth::Unknown,
+        message: "Could not launch agent",
+    };
+    if let Ok(mut wire) = Wire::spawn(launch.argv, launch.env, None) {
+        check.launchable = true;
+        check.message = "Agent handshake failed";
+        if let Ok(handshake) = initialize(&mut wire).await {
+            check.version_ok = handshake.version == 1;
+            check.capabilities = Some(handshake.capabilities);
+            check.message = if check.version_ok {
+                "Agent handshake complete"
+            } else {
+                "Unsupported agent protocol version"
+            };
+        }
+        let _ = wire.shutdown().await;
+    }
+    check
+}
+
+async fn initialize(wire: &mut Wire) -> io::Result<Handshake> {
+    let id = wire
+        .request(
+            "initialize",
+            json!({"protocolVersion":1, "clientCapabilities":{}}),
+        )
+        .await?;
+    loop {
+        let frame = wire.receive().await?;
+        if let Some(result) = response(&frame, id) {
+            let result = result?;
+            let version = result["protocolVersion"]
+                .as_u64()
+                .ok_or_else(|| invalid("Missing agent protocol version"))?;
+            let capabilities = match result.get("agentCapabilities") {
+                None => json!({}),
+                Some(value) if value.is_object() => value.clone(),
+                _ => return Err(invalid("Invalid agent capabilities")),
+            };
+            return Ok(Handshake {
+                version,
+                capabilities,
+            });
+        }
+        wire.refuse_request(&frame).await?;
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum PermissionPolicy {
+    Allow,
+    /// The caller gets an approval event and answers it through `answer_permission`.
+    Ask,
+}
+
+#[derive(Debug)]
+pub struct Tool {
+    pub id: String,
+    pub title: Option<String>,
+    pub status: Option<String>,
+    pub content: Option<Value>,
+    pub input: Option<Value>,
+    pub output: Option<Value>,
+}
+
+impl Tool {
+    fn parse(payload: &Value) -> io::Result<Self> {
+        Ok(Self {
+            id: text(payload, "toolCallId")?.to_owned(),
+            title: payload["title"].as_str().map(str::to_owned),
+            status: payload["status"].as_str().map(str::to_owned),
+            content: payload.get("content").cloned(),
+            input: payload.get("rawInput").cloned(),
+            output: payload.get("rawOutput").cloned(),
+        })
+    }
+}
+
+#[derive(Debug)]
+pub struct Choice {
+    pub id: String,
+    pub label: String,
+    pub kind: String,
+}
+
+#[derive(Debug)]
+pub enum Event {
+    TextDelta(String),
+    ToolCall(Tool),
+    ToolProgress(Tool),
+    ToolResult(Tool),
+    Plan(Value),
+    Approval {
+        id: u64,
+        tool: Tool,
+        choices: Vec<Choice>,
+        automated: Option<Option<String>>,
+    },
+    Finished {
+        reason: String,
+    },
+}
+
+fn text<'a>(value: &'a Value, key: &str) -> io::Result<&'a str> {
+    value[key]
+        .as_str()
+        .ok_or_else(|| invalid("Missing agent text field"))
+}
+
+struct PendingApproval {
+    key: u64,
+    id: Value,
+    options: Vec<String>,
+}
+
+struct Active {
+    id: u64,
+    cancelled: bool,
+    approval: Option<PendingApproval>,
+}
+
+/// The caller owns one instance per Thread. It alone drives reads and writes.
+/// `next_event` may be raced with control input; the writing operations must
+/// be driven to completion. An I/O or protocol error means discard the process.
+pub struct Agent {
+    wire: Wire,
+    pub handshake: Handshake,
+    pub session_id: String,
+    pub config_options: Vec<Value>,
+    policy: PermissionPolicy,
+    pending: VecDeque<String>,
+    active: Option<Active>,
+    approval_serial: u64,
+    deferred_event: Option<Event>,
+}
+
+impl Agent {
+    pub async fn open(
+        launch: Launch<'_>,
+        cwd: &Path,
+        saved: Option<&str>,
+        policy: PermissionPolicy,
+    ) -> io::Result<Self> {
+        let session_cwd = cwd
+            .to_str()
+            .filter(|_| cwd.is_absolute())
+            .ok_or_else(|| invalid("Agent cwd must be absolute UTF-8"))?;
+        let mut wire = Wire::spawn(launch.argv, launch.env, Some(cwd))?;
+        let handshake = initialize(&mut wire).await?;
+        if handshake.version != 1 {
+            return Err(invalid("Unsupported agent protocol version"));
+        }
+        let mut params = json!({"cwd":session_cwd, "mcpServers":[]});
+        let method = if let Some(saved) = saved {
+            if saved.is_empty() || handshake.capabilities["loadSession"] != true {
+                return Err(invalid("Agent cannot load the saved session"));
+            }
+            params["sessionId"] = json!(saved);
+            "session/load"
+        } else {
+            "session/new"
+        };
+        let id = wire.request(method, params).await?;
+        let (session_id, config_options) = loop {
+            let frame = wire.receive().await?;
+            if let Some(reply) = response(&frame, id) {
+                let reply = reply?;
+                let session = match saved {
+                    Some(id) => id,
+                    None => text(reply, "sessionId")?,
+                };
+                if session.is_empty() {
+                    return Err(invalid("Empty agent session ID"));
+                }
+                let options = match reply.get("configOptions") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(Value::Array(options)) => options.clone(),
+                    _ => return Err(invalid("Invalid agent config options")),
+                };
+                break (session.to_owned(), options);
+            }
+            // Saved transcript replay is not output from a new prompt.
+            wire.refuse_request(&frame).await?;
+        };
+        Ok(Self {
+            wire,
+            handshake,
+            session_id,
+            config_options,
+            policy,
+            pending: VecDeque::new(),
+            active: None,
+            approval_serial: 0,
+            deferred_event: None,
+        })
+    }
+
+    pub async fn shutdown(self) -> io::Result<()> {
+        self.wire.shutdown().await
+    }
+
+    pub fn hold_prompt(&mut self, text: String) -> io::Result<()> {
+        if text.len() > MAX_PROMPT_BYTES || self.pending.len() >= MAX_PENDING {
+            return Err(invalid("Agent prompt queue limit exceeded"));
+        }
+        self.pending.push_back(text);
+        Ok(())
+    }
+
+    /// Starts a held prompt only once the prior prompt has returned a result.
+    /// The caller decides when it is ready to dispatch (e.g. after settlement).
+    pub async fn start_next(&mut self) -> io::Result<bool> {
+        if self.active.is_some() {
+            return Ok(false);
+        }
+        let Some(text) = self.pending.pop_front() else {
+            return Ok(false);
+        };
+        let id = self
+            .wire
+            .request(
+                "session/prompt",
+                json!({
+                    "sessionId":self.session_id, "prompt":[{"type":"text", "text":text}]
+                }),
+            )
+            .await?;
+        self.active = Some(Active {
+            id,
+            cancelled: false,
+            approval: None,
+        });
+        Ok(true)
+    }
+
+    pub async fn cancel(&mut self) -> io::Result<()> {
+        let Some(active) = self.active.as_mut() else {
+            return Ok(());
+        };
+        if active.cancelled {
+            return Ok(());
+        }
+        active.cancelled = true;
+        self.deferred_event = None;
+        self.wire.send(json!({"jsonrpc":"2.0", "method":"session/cancel", "params":{"sessionId":self.session_id}})).await?;
+        if let Some(pending) = active.approval.take() {
+            self.permission_response(pending.id, None).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn answer_permission(&mut self, key: u64, option: Option<&str>) -> io::Result<()> {
+        let active = self
+            .active
+            .as_mut()
+            .ok_or_else(|| invalid("No active prompt"))?;
+        let pending = active
+            .approval
+            .as_ref()
+            .ok_or_else(|| invalid("No pending approval"))?;
+        if pending.key != key {
+            return Err(invalid("Stale approval"));
+        }
+        if option.is_some_and(|choice| !pending.options.iter().any(|value| value == choice)) {
+            return Err(invalid("Unknown approval option"));
+        }
+        let id = active.approval.take().expect("checked approval").id;
+        self.permission_response(id, option).await
+    }
+
+    async fn permission_response(&mut self, id: Value, option: Option<&str>) -> io::Result<()> {
+        let outcome = match option {
+            Some(option) => json!({"outcome":"selected", "optionId":option}),
+            None => json!({"outcome":"cancelled"}),
+        };
+        self.wire
+            .send(json!({"jsonrpc":"2.0", "id":id, "result":{"outcome":outcome}}))
+            .await
+    }
+
+    /// Read one event. A human decision can stay pending while the caller
+    /// handles cancellation; a cancelled prompt cannot publish late deltas.
+    pub async fn next_event(&mut self) -> io::Result<Event> {
+        loop {
+            if self.deferred_event.is_some() {
+                self.wire.flush_outgoing().await?;
+                return Ok(self.deferred_event.take().expect("checked event"));
+            }
+            let active = self
+                .active
+                .as_ref()
+                .ok_or_else(|| invalid("No active prompt"))?;
+            let frame = self.wire.receive().await?;
+            if let Some(reply) = response(&frame, active.id) {
+                let reason = text(reply?, "stopReason")?.to_owned();
+                self.active = None;
+                return Ok(Event::Finished { reason });
+            }
+            let params = &frame["params"];
+            match frame["method"].as_str() {
+                Some("session/update")
+                    if params["sessionId"] == self.session_id && !active.cancelled =>
+                {
+                    if let Some(event) = map_update(&params["update"])? {
+                        return Ok(event);
+                    }
+                }
+                Some("session/request_permission") if params["sessionId"] == self.session_id => {
+                    if let Some(event) = self.permission(&frame).await? {
+                        return Ok(event);
+                    }
+                }
+                _ => self.wire.refuse_request(&frame).await?,
+            }
+        }
+    }
+
+    async fn permission(&mut self, frame: &Value) -> io::Result<Option<Event>> {
+        let id = frame
+            .get("id")
+            .filter(|id| id.is_string() || id.is_number())
+            .ok_or_else(|| invalid("Missing permission request ID"))?
+            .clone();
+        let active = self.active.as_mut().expect("permission with active prompt");
+        if active.cancelled {
+            self.permission_response(id, None).await?;
+            return Ok(None);
+        }
+        if active.approval.is_some() {
+            return Err(invalid("Overlapping permission requests are unsupported"));
+        }
+        let params = &frame["params"];
+        let tool = Tool::parse(&params["toolCall"])?;
+        let options = params["options"]
+            .as_array()
+            .ok_or_else(|| invalid("Missing permission choices"))?;
+        let choices = options
+            .iter()
+            .map(|item| {
+                Ok(Choice {
+                    id: text(item, "optionId")?.to_owned(),
+                    label: text(item, "name")?.to_owned(),
+                    kind: text(item, "kind")?.to_owned(),
+                })
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        self.approval_serial = self
+            .approval_serial
+            .checked_add(1)
+            .ok_or_else(|| invalid("Approval IDs exhausted"))?;
+        let key = self.approval_serial;
+        if matches!(self.policy, PermissionPolicy::Allow) {
+            let selected = choices
+                .iter()
+                .find(|choice| choice.kind == "allow_once")
+                .or_else(|| choices.iter().find(|choice| choice.kind == "allow_always"));
+            let selected = selected.map(|choice| choice.id.clone());
+            self.deferred_event = Some(Event::Approval {
+                id: key,
+                tool,
+                choices,
+                automated: Some(selected.clone()),
+            });
+            self.permission_response(id, selected.as_deref()).await?;
+            Ok(self.deferred_event.take())
+        } else {
+            active.approval = Some(PendingApproval {
+                key,
+                id,
+                options: choices.iter().map(|choice| choice.id.clone()).collect(),
+            });
+            Ok(Some(Event::Approval {
+                id: key,
+                tool,
+                choices,
+                automated: None,
+            }))
+        }
+    }
+}
+
+fn map_update(update: &Value) -> io::Result<Option<Event>> {
+    Ok(match update["sessionUpdate"].as_str() {
+        Some("agent_message_chunk") if update["content"]["type"] == "text" => Some(
+            Event::TextDelta(text(&update["content"], "text")?.to_owned()),
+        ),
+        Some("tool_call") => Some(Event::ToolCall(Tool::parse(update)?)),
+        Some("tool_call_update") => {
+            let tool = Tool::parse(update)?;
+            if matches!(tool.status.as_deref(), Some("completed" | "failed")) {
+                Some(Event::ToolResult(tool))
+            } else {
+                Some(Event::ToolProgress(tool))
+            }
+        }
+        Some("plan") => Some(Event::Plan(update["entries"].clone())),
+        _ => None,
+    })
+}

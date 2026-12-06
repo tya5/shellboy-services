@@ -1,3 +1,5 @@
+pub mod acp_client;
+
 pub mod core_refusal;
 pub mod editor_channel;
 pub mod mcp_endpoint;
