@@ -171,10 +171,19 @@ impl Client {
         if !response.ok
             && (fresh_pull || issue)
             && let Some(error) = response.error.as_ref()
-            && let (Some(code), Some(may_have_been_applied)) = (
-                error["code"].as_str(),
-                error["details"]["request_may_have_been_applied"].as_bool(),
-            )
+            && let Some(code) = error["code"].as_str()
+            && let Some(may_have_been_applied) =
+                match error["details"].get("request_may_have_been_applied") {
+                    Some(evidence) => evidence.as_bool(),
+                    // Core's process-issue state checks reject before issuing an origin.
+                    None if issue
+                        && code == "invalid_state"
+                        && qualified_matches(&response.operation_id, &id) =>
+                    {
+                        Some(false)
+                    }
+                    None => None,
+                }
         {
             let launch_id = error["details"]["launch_id"].as_str();
             if error["details"]["operation_id"]
