@@ -258,7 +258,11 @@ mod tests {
             self.events
                 .send(Event::CheckFinished(id.into(), report))
                 .unwrap();
-            Ok(CheckReply::Reported)
+            if id == "lost-handshake" {
+                Err(io::Error::from(io::ErrorKind::UnexpectedEof))
+            } else {
+                Ok(CheckReply::Reported)
+            }
         }
     }
 
@@ -296,6 +300,8 @@ mod tests {
                 assert_eq!(seen.recv().await.unwrap(), Event::TurnFinished("refused".into(), Outcome::Failed, None));
                 send.send(Work::Check { check_id: "diagnostic".into(), stage: CheckStage::Reply { prompt: "check".into() } }).unwrap();
                 assert_eq!(seen.recv().await.unwrap(), Event::CheckFinished("diagnostic".into(), CheckReport::Reply { received_reply: false }));
+                send.send(Work::Check { check_id: "lost-handshake".into(), stage: CheckStage::Handshake }).unwrap();
+                assert!(matches!(seen.recv().await.unwrap(), Event::CheckFinished(id, CheckReport::Handshake { .. }) if id == "lost-handshake"));
                 release.send(()).unwrap();
                 let Event::TurnFinished(attempt, Outcome::Completed, Some(session)) = seen.recv().await.unwrap() else { panic!("live Turn did not finish") };
                 assert_eq!(attempt, "first");
