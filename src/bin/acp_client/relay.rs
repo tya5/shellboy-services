@@ -356,4 +356,37 @@ mod tests {
         assert!(status.success(), "relay fixture: {status}");
         Ok(())
     }
+
+    #[tokio::test]
+    async fn lost_check_receipt_does_not_replay_or_poison_later_writes() -> io::Result<()> {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let directory = tempfile::tempdir()?;
+            let python = std::env::var_os("SHELLBOY_TEST_PYTHON")
+                .unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into());
+            std::fs::write(directory.path().join("handler"), r#"
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    cmd = req['command']
+    with open('seen', 'a') as seen:
+        seen.write(cmd + '\n')
+    if cmd == 'agent.check.finish':
+        break
+    result = {'kind': {'agent.turn.append': 'accepted', 'agent.turn.finish': 'reported'}[cmd]}
+    print(json.dumps(dict(ok=True, protocol_version=102, operation_id=req['operation_id'], result=result)), flush=True)
+"#)?;
+            let client = Client {
+                program: python, cwd: Some(directory.path().into()),
+                key: HandlerKey { connection: "fixture".into(), token: "fixture-key".into() },
+                pull: Mutex::new(None), writes: Mutex::new(None),
+            };
+            let lost = client.finish_check(None, "check", CheckReport::Reply { received_reply: true }).await.unwrap_err();
+            assert_eq!(lost.kind(), io::ErrorKind::UnexpectedEof);
+            assert_eq!(client.append(None, "later", Update::Text { delta: "answer".into() }).await?, AppendReply::Accepted);
+            assert_eq!(client.finish(None, "later", Outcome::Completed, None).await?, FinishReply::Reported);
+            client.writes.into_inner().unwrap().retire().await?;
+            assert_eq!(std::fs::read_to_string(directory.path().join("seen"))?.lines().collect::<Vec<_>>(), ["agent.check.finish", "agent.turn.append", "agent.turn.finish"]);
+            Ok(())
+        }).await?
+    }
 }

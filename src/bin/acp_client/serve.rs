@@ -160,6 +160,7 @@ mod tests {
         LiveAppend(String),
         TurnFinished(String, Outcome, Option<String>),
         CheckFinished(String, CheckReport),
+        ObserverJoined(String),
     }
 
     struct Owner {
@@ -179,10 +180,13 @@ mod tests {
         }
         async fn observe_attempt(
             &self,
-            _: &str,
+            attempt: &str,
             stop: oneshot::Receiver<()>,
         ) -> io::Result<Option<AttemptEnd>> {
             let _ = stop.await;
+            self.events
+                .send(Event::ObserverJoined(attempt.into()))
+                .unwrap();
             Ok(None)
         }
         async fn issue_process(&self, attempt: &str, _: &str) -> io::Result<ProcessOrigin> {
@@ -274,8 +278,10 @@ mod tests {
                 let Event::TurnFinished(attempt, Outcome::Completed, Some(session)) = seen.recv().await.unwrap() else { panic!("live Turn did not finish") };
                 assert_eq!(attempt, "first");
                 send.send(grant("held", "successor", Some(session.clone()))).unwrap();
+                assert_eq!(seen.recv().await.unwrap(), Event::ObserverJoined("first".into()));
                 assert_eq!(seen.recv().await.unwrap(), Event::LiveAppend("successor".into()));
                 assert_eq!(seen.recv().await.unwrap(), Event::TurnFinished("successor".into(), Outcome::Completed, Some(session)));
+                assert_eq!(seen.recv().await.unwrap(), Event::ObserverJoined("successor".into()));
                 send.send(Work::Cancelled).unwrap();
             };
             let (result, ()) = tokio::join!(handler, drive);
