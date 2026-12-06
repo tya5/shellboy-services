@@ -72,6 +72,7 @@ class Agent:
         self.permissions = {}
         self.serial = 0
         self.initialized = False
+        self.lifetime = None
 
     def advance(self, session):
         request, steps = self.active[session]
@@ -95,9 +96,11 @@ class Agent:
                 })
                 return
             else:  # quiet: leave the prompt pending while stdin continues to be serviced
+                if (path := self.script.get("lifetimeWitness")) and self.lifetime is None:
+                    self.lifetime = open(path, "wb", buffering=0)
                 if path := self.script.get("quietWitness"):
                     with open(path, "w", encoding="ascii") as stream:
-                        print("prompt active", file=stream)
+                        print(request, file=stream)
                 return
         del self.active[session]
         result(request, stopReason="end_turn")
@@ -113,6 +116,12 @@ class Agent:
                     "type": "text", "text": "late after cancel",
                 }})
                 error(-1, -32603, "Not the active prompt")
+            if gate := self.script.get("cancelGate"):
+                with open(gate["seen"], "w", encoding="ascii") as stream:
+                    print(active[0], file=stream)
+                with open(gate["release"], encoding="ascii") as stream:
+                    if stream.readline() != "settle\n":
+                        raise RuntimeError("Fixture cancellation gate closed")
             result(active[0], stopReason="cancelled")
             if self.script.get("observeCancel"):
                 print("prompt cancellation answered", file=sys.stderr, flush=True)
@@ -148,7 +157,7 @@ class Agent:
                 print("initialize received", file=sys.stderr, flush=True)
                 return
             self.initialized = True
-            result(request, protocolVersion=1, agentCapabilities={"loadSession": True},
+            result(request, protocolVersion=1, agentCapabilities={"loadSession": self.script.get("loadSession", True)},
                    agentInfo={"name": "shellboy-fake-agent", "version": "1"}, authMethods=[])
             if "exitAfterInitialize" in self.script:
                 sys.exit(self.script["exitAfterInitialize"])
@@ -162,6 +171,7 @@ class Agent:
             if self.script.get("burstAfterNew") is True:
                 burst(session, 128, "user_message_chunk")
         elif method == "session/load":
+            audit({"load_session": session, "thread": os.environ.get(THREAD_ENV)})
             if not session or (session not in self.sessions and session != self.script.get("savedSessionId")):
                 error(request, -32602, "Unknown saved session")
             elif session in self.active:
