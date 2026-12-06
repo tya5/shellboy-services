@@ -26,6 +26,9 @@ impl HandlerClient for FakeOwner {
         serde_json::from_value(json!({"kind":"turn", "thread_id":"thread", "attempt_id":"exact-attempt", "run_id":"run", "turn_id":"turn", "cwd":"/fixture", "input":[], "attachments":[], "backend_session":"saved-fixture-session"})).map_err(io::Error::other)
     }
 
+    async fn observe_attempt(&self, _: &str) -> io::Result<AttemptEnd> {
+        pending().await
+    }
     async fn append(
         &self,
         operation: Option<&str>,
@@ -88,7 +91,7 @@ fn decodes_published_work_tags() {
         matches!(serde_json::from_value(json!({"kind":"check","check_id":"check","stage":"handshake"})).unwrap(), Work::Check { check_id, stage: CheckStage::Handshake } if check_id == "check")
     );
     assert!(
-        matches!(serde_json::from_value(json!({"kind":"cancelled","attempt_id":"attempt"})).unwrap(), Work::Cancelled { attempt_id: Some(id) } if id == "attempt")
+        matches!(serde_json::from_value(json!({"kind":"cancelled","attempt_id":"attempt"})).unwrap(), AttemptObservation::Cancelled { attempt_id: id } if id == "attempt")
     );
 }
 

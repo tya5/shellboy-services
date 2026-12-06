@@ -23,10 +23,22 @@ pub enum Work {
         #[serde(flatten)]
         stage: CheckStage,
     },
-    Cancelled {
-        attempt_id: Option<String>,
-    },
+    Cancelled,
     Timeout,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AttemptObservation {
+    Cancelled { attempt_id: String },
+    Retired { attempt_id: String },
+    Timeout { attempt_id: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttemptEnd {
+    Cancelled,
+    Retired,
 }
 
 #[derive(Debug, Deserialize)]
@@ -76,6 +88,8 @@ pub enum CheckReply {
 /// request envelope, not the command arguments or the delegated attempt ID.
 pub trait HandlerClient {
     fn wait(&self, operation: Option<&str>) -> impl Future<Output = io::Result<Work>> + Send;
+    fn observe_attempt(&self, attempt: &str)
+    -> impl Future<Output = io::Result<AttemptEnd>> + Send;
     fn append(
         &self,
         operation: Option<&str>,

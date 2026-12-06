@@ -1,33 +1,26 @@
 use shellboy_cgi::acp_client::{
     Launch,
     handler::{
-        CheckStage, HandlerClient, TurnGrant, Work, refuse_turn, run_check, run_reply_check,
+        AttemptEnd, CheckStage, HandlerClient, TurnGrant, Work, refuse_turn, run_check,
+        run_reply_check,
         runtime::{AgentCommand, ThreadSession, turn},
     },
 };
-use std::{
-    collections::{HashMap, VecDeque},
-    future::pending,
-    io,
-    sync::Arc,
-    time::Duration,
-};
-use tokio::{sync::oneshot, task::JoinSet, time::Instant};
+use std::{collections::HashMap, io, sync::Arc, time::Duration};
+use tokio::{sync::oneshot, task::JoinSet};
 
 const MAX_SESSION_LANES: usize = 256;
-const RECENT_ATTEMPTS: usize = 256;
 const SETTLEMENT_LIMIT: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 struct Lane {
     session: Option<ThreadSession>,
-    active: Option<(String, oneshot::Sender<()>)>,
+    active: Option<String>,
     next: Option<Box<TurnGrant>>,
 }
 
 struct Settled {
     thread: String,
-    attempt: String,
     session: Option<ThreadSession>,
 }
 
@@ -49,8 +42,6 @@ async fn run_with_session_budget(
     let config = Arc::new(config);
     let mut threads = HashMap::<String, Lane>::new();
     let mut jobs = Jobs::new();
-    let mut recently_settled = VecDeque::new();
-    let mut stopping = None;
     // Never abandon an in-flight pull simply because a worker settled.
     let mut pull = Box::pin(owner.wait(None));
     loop {
@@ -61,11 +52,6 @@ async fn run_with_session_budget(
                     let lane = threads.get_mut(&settled.thread).expect("existing Thread lane");
                     lane.active = None;
                     lane.session = settled.session;
-                    if stopping.as_ref().is_some_and(|(id, _)| id == &settled.attempt) {
-                        stopping = None;
-                        pull = Box::pin(owner.wait(None));
-                    }
-                    remember_settled(&mut recently_settled, settled.attempt);
                     if let Some(next) = lane.next.take() {
                         dispatch(&mut jobs, lane, *next, owner.clone(), config.clone());
                     } else if lane.session.is_none() {
@@ -73,25 +59,10 @@ async fn run_with_session_budget(
                     }
                 }
             }
-            () = settlement_deadline(&stopping) => {
-                // Timeout does not establish settlement: let Core retire the
-                // handler containment; do not send a terminal receipt.
-                return Err(io::Error::other("ACP cancellation did not settle"));
-            }
-            work = &mut pull, if stopping.is_none() => {
+            work = &mut pull => {
                 match work? {
                     Work::Timeout => {},
-                    Work::Cancelled { attempt_id: None } => return Err(io::Error::other("Core retired the ACP handler")),
-                    Work::Cancelled { attempt_id: Some(id) } => {
-                        let lane = threads.values_mut().find(|lane| lane.active.as_ref().is_some_and(|(attempt, _)| *attempt == id));
-                        if let Some(lane) = lane {
-                            let (_, stop) = lane.active.take().expect("matching attempt");
-                            let _ = stop.send(());
-                            stopping = Some((id, Instant::now() + SETTLEMENT_LIMIT));
-                        } else if !recently_settled.contains(&id) {
-                            return Err(io::Error::other("Core cancelled an unknown ACP attempt"));
-                        }
-                    }
+                    Work::Cancelled => return Err(io::Error::other("Core retired the ACP handler")),
                     Work::Check { check_id, stage } => {
                         let owner = owner.clone();
                         let config = config.clone();
@@ -112,12 +83,11 @@ async fn run_with_session_budget(
                     Work::Turn(grant) => {
                         if threads.len() >= session_budget && !threads.contains_key(&grant.thread_id) {
                             refuse_turn(&*owner, &grant.attempt_id).await?;
-                            remember_settled(&mut recently_settled, grant.attempt_id);
                             pull = Box::pin(owner.wait(None));
                             continue;
                         }
                         let lane = threads.entry(grant.thread_id.clone()).or_default();
-                        if let Some((active, _)) = &lane.active {
+                        if let Some(active) = &lane.active {
                             // The owner can publish a successor while the prior
                             // finish reply is still travelling back on the wire.
                             if *active == grant.attempt_id || lane.next.is_some() {
@@ -129,24 +99,9 @@ async fn run_with_session_budget(
                         }
                     }
                 }
-                if stopping.is_none() { pull = Box::pin(owner.wait(None)); }
+                pull = Box::pin(owner.wait(None));
             }
         }
-    }
-}
-
-fn remember_settled(recent: &mut VecDeque<String>, attempt: String) {
-    if recent.len() == RECENT_ATTEMPTS {
-        recent.pop_front();
-    }
-    recent.push_back(attempt);
-}
-
-async fn settlement_deadline(stopping: &Option<(String, Instant)>) {
-    if let Some((_, deadline)) = stopping {
-        tokio::time::sleep_until(*deadline).await;
-    } else {
-        pending().await
     }
 }
 
@@ -160,15 +115,26 @@ fn dispatch(
     let (stop, cancel) = oneshot::channel();
     let thread = grant.thread_id.clone();
     let attempt = grant.attempt_id.clone();
-    lane.active = Some((attempt.clone(), stop));
+    lane.active = Some(attempt.clone());
     let session = lane.session.take();
     jobs.spawn(async move {
-        let session = turn(&*owner, &config, grant, session, cancel).await?;
-        Ok(Some(Settled {
-            thread,
-            attempt,
-            session,
-        }))
+        let turn = turn(&*owner, &config, grant, session, cancel);
+        tokio::pin!(turn);
+        let session = tokio::select! {
+            biased;
+            session = &mut turn => session?,
+            observed = owner.observe_attempt(&attempt) => match observed? {
+                AttemptEnd::Cancelled => {
+                    let _ = stop.send(());
+                    tokio::time::timeout(SETTLEMENT_LIMIT, turn).await
+                        .map_err(|_| io::Error::other("ACP cancellation did not settle"))??
+                }
+                // Core may retire before the already issued finish reply arrives.
+                // Retirement is not a cancellation signal or a finish receipt.
+                AttemptEnd::Retired => turn.await?,
+            },
+        };
+        Ok(Some(Settled { thread, session }))
     });
 }
 
@@ -203,6 +169,9 @@ mod tests {
                 .recv()
                 .await
                 .ok_or_else(|| io::Error::other("fixture ended"))
+        }
+        async fn observe_attempt(&self, _: &str) -> io::Result<AttemptEnd> {
+            std::future::pending().await
         }
         async fn append(
             &self,
@@ -282,7 +251,7 @@ mod tests {
                 send.send(grant("held", "successor", Some(session.clone()))).unwrap();
                 assert_eq!(seen.recv().await.unwrap(), Event::LiveAppend("successor".into()));
                 assert_eq!(seen.recv().await.unwrap(), Event::TurnFinished("successor".into(), Outcome::Completed, Some(session)));
-                send.send(Work::Cancelled { attempt_id: None }).unwrap();
+                send.send(Work::Cancelled).unwrap();
             };
             let (result, ()) = tokio::join!(handler, drive);
             assert_eq!(result.unwrap_err().to_string(), "Core retired the ACP handler");
