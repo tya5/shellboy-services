@@ -208,15 +208,15 @@ mod tests {
                 .unwrap();
             Ok(None)
         }
-        async fn issue_process(&self, attempt: &str, _: &str) -> io::Result<ProcessOrigin> {
-            Ok(ProcessOrigin {
+        async fn issue_process(&self, attempt: &str) -> io::Result<(String, ProcessOrigin)> {
+            Ok((format!("fixture:{attempt}"), ProcessOrigin {
                 instance_id: "fixture".into(),
-                thread_id: (if attempt == "saved" { "B" } else { "held" }).into(),
+                thread_id: (if attempt == "saved" { "B" } else { "held" })).into(),
                 run_id: "run".into(),
                 turn_id: "turn".into(),
                 execution_id: "execution".into(),
                 token: "synthetic".into(),
-            })
+            }))
         }
         async fn retire_process(&self, _: &str) -> io::Result<()> {
             Ok(())

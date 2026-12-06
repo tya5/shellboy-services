@@ -87,8 +87,7 @@ pub async fn turn(
                 .filter(|(key, _)| !reserved.iter().any(|name| key.eq_ignore_ascii_case(name)))
                 .cloned()
                 .collect();
-            let launch_id = new_launch_id()?;
-            let origin = owner.issue_process(&grant.attempt_id, &launch_id).await?;
+            let (launch_id, origin) = owner.issue_process(&grant.attempt_id).await?;
             if origin.thread_id != grant.thread_id
                 || origin.run_id != grant.run_id
                 || origin.turn_id != grant.turn_id
@@ -183,17 +182,6 @@ pub async fn turn(
             Err(error)
         }
     }
-}
-
-fn new_launch_id() -> io::Result<String> {
-    let mut bytes = [0; 16];
-    getrandom::fill(&mut bytes).map_err(|_| io::Error::other("Cannot create ACP launch ID"))?;
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = bytes;
-    Ok(format!(
-        "{a:02x}{b:02x}{c:02x}{d:02x}-{e:02x}{f:02x}-{g:02x}{h:02x}-{i:02x}{j:02x}-{k:02x}{l:02x}{m:02x}{n:02x}{o:02x}{p:02x}"
-    ))
 }
 
 fn text_prompt(grant: &TurnGrant, first: bool) -> Option<String> {
