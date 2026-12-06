@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import select
+import socket
 import subprocess
 import sys
 import tempfile
@@ -68,8 +69,10 @@ def smoke(core, handler, root):
             "assert all(os.environ.get(k) for k in keys) if 'SHELLBOY_THREAD_ID' in os.environ else not any(k in os.environ for k in keys); "
             "os.environ['SHELLBOY_FAKE_ACP_SCRIPT']=sys.argv[2]; "
             "os.environ['SHELLBOY_FAKE_ACP_AUDIT']=sys.argv[3]; "
+            "runpy.run_path(sys.argv[4])['start'](sys.argv[5], sys.argv[6]); "
             "runpy.run_path(sys.argv[1],run_name='__main__')",
-            str(fixture / "fake_agent.py"), str(script), str(audit)]
+            str(fixture / "fake_agent.py"), str(script), str(audit),
+            str(fixture / "origin_peer.py"), str(root), str(core)]
     handler_log = root / "handler.stderr"
     argv = [sys.executable, "-c",
             "import os,sys; fd=os.open(sys.argv[1],os.O_WRONLY|os.O_CREAT|os.O_APPEND,0o600); "
@@ -168,6 +171,44 @@ def smoke(core, handler, root):
                 else:
                     assert len(new_sessions) == 2, rows
                     assert any(row.get("eof") for row in rows[new_sessions[0]:new_sessions[1]]), rows
+            # Start a fresh Thread whose peer can invoke the ordinary Core CLI while idle.
+            scenario["loadSession"] = True
+            script.write_text(json.dumps(scenario))
+            call("connection", "test", "--connection", "fixture")
+            origin_thread = call("thread", "create")["thread_id"]
+            (root / "origin-probe").write_text(origin_thread)
+            with socket.socket(socket.AF_UNIX) as probe:
+                probe.settimeout(10)
+                probe.bind(str(root / "origin.sock"))
+                probe.listen(1)
+                completed_prompt(origin_thread)
+                channel, _ = probe.accept()
+                with channel, channel.makefile("rwb", buffering=0) as peer:
+                    origin = json.loads(await_line(peer))
+                    def ask():
+                        grant = call("message", "ask", "--thread", origin_thread, "--text", "identity")
+                        assert wait_for_run(grant["run_id"])["status"] == "satisfied"
+                        return grant["message_id"]
+                    def state(message):
+                        return call("message", "get", "--message", message)["reply"]["state"]
+                    live = ask()
+                    assert state(live) == "pending"
+                    peer.write(json.dumps(live).encode() + b"\n")
+                    assert json.loads(await_line(peer))["ok"]
+                    assert state(live) == "replied"
+                    stale = ask()
+                    assert state(stale) == "pending"
+                    peer.write(b"null\n")
+                    assert await_line(peer) == b""
+                # A new process on this Thread cannot issue its own origin until
+                # the dead process's origin has been retired.
+                completed_prompt(origin_thread)
+                refused = subprocess.run([str(core), "message", "reply", "--message", stale,
+                                          "--text", "stale peer must not settle"], env=env | origin,
+                                         capture_output=True, timeout=10)
+                receipt = json.loads(refused.stdout)
+                assert refused.returncode != 0 and receipt["error"]["code"] == "invalid_argument"
+                assert state(stale) == "pending"
             call("shutdown")
             assert owner.wait(timeout=10) == 0
 
