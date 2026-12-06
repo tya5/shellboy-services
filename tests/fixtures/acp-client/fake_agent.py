@@ -95,6 +95,9 @@ class Agent:
                 })
                 return
             else:  # quiet: leave the prompt pending while stdin continues to be serviced
+                if path := self.script.get("quietWitness"):
+                    with open(path, "w", encoding="ascii") as stream:
+                        print("prompt active", file=stream)
                 return
         del self.active[session]
         result(request, stopReason="end_turn")
@@ -186,8 +189,12 @@ class Agent:
                 error(request, -32602, "Expected text prompt")
                 return
             text = "".join(block["text"] for block in blocks)
+            if self.script.get("matchPromptParagraph"):
+                text = next((part for part in reversed(text.split("\n\n"))
+                             if part in self.script["prompts"]), "")
             steps = self.script["prompts"].get(text)
             if steps is None:
+
                 error(request, -32602, "No script for prompt")
                 return
             self.active[session] = (request, iter(steps))

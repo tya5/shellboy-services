@@ -52,6 +52,17 @@ and one terminal result per ACP id. Permission requests without owner authority
 are refused. Stage-one checks negotiate only; they never start a session or
 send a prompt.
 
-There is no concrete CLI relay transport or handler entry point yet. Offline
-fake-owner tests are not evidence for Core replay, handler fencing, or native
-descendant containment.
+`shellboy-acp-client [--shellboy PATH] -- PROGRAM [ARG ...]` is launched by
+Core, not run standalone. It uses two children of the matching Core executable,
+each running `shellboy handler connect` with strictly serial JSONL exchanges. A
+long wait cannot block a write on the other child. Each reply must match the
+protocol and operation ID; malformed or ambiguous replies close the lane,
+without replaying the command or forwarding raw frames to logs. There is no
+Core crate dependency. The ACP subprocess gets a filtered environment, not the
+relay key. This task checkpoint targets protocol 100 at Core `896a18e`.
+
+For an offline smoke test on Unix, pass exact built executables to
+`python3 tests/fixtures/acp-client/run_core.py CORE_BIN ACP_CLIENT_BIN`.
+This uses a disposable owner and the fake ACP fixture, never a real model or
+external agent. Stage two, scoped origin, and approval/usage mapping are not
+implemented here.
