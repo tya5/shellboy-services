@@ -1,6 +1,6 @@
 //! One ACP session per Thread; the relay coordinator will own settlement and routing.
 
-use super::{FinishReply, HandlerClient, Outcome, TurnGrant, run_prompt};
+use super::{FinishReply, HandlerClient, Outcome, TurnGrant, refuse_turn, run_prompt};
 use crate::acp_client::{Agent, Launch, PermissionPolicy};
 use std::{ffi::OsString, io, path::PathBuf};
 use tokio::sync::oneshot;
@@ -32,33 +32,28 @@ pub async fn turn(
     session: Option<ThreadSession>,
     mut cancel: oneshot::Receiver<()>,
 ) -> io::Result<Option<ThreadSession>> {
+    let session = match session {
+        Some(session)
+            if session.thread == grant.thread_id
+                && session.cwd == grant.cwd
+                && grant.backend_session.as_deref() == Some(session.agent.session_id.as_str()) =>
+        {
+            Some(session)
+        }
+        Some(session) => {
+            session.shutdown().await?;
+            None
+        }
+        None => None,
+    };
     let Some(prompt) = text_prompt(&grant, session.is_none() && grant.backend_session.is_none())
     else {
-        let receipt = owner
-            .finish(None, &grant.attempt_id, Outcome::Failed, None)
-            .await?;
-        if let FinishReply::Cancelled { attempt_id } = receipt {
-            if attempt_id != grant.attempt_id {
-                return Err(io::Error::other("Wrong cancelled attempt"));
-            }
-            owner
-                .finish(None, &grant.attempt_id, Outcome::Cancelled, None)
-                .await?;
-        }
+        refuse_turn(owner, &grant.attempt_id).await?;
         return Ok(session);
     };
+    let already_adopted = grant.backend_session.is_some();
     let mut session = match session {
-        Some(session) => {
-            if session.thread != grant.thread_id
-                || session.cwd != grant.cwd
-                || grant.backend_session.as_deref() != Some(&session.agent.session_id)
-            {
-                return Err(io::Error::other(
-                    "Core grant does not match the held ACP session",
-                ));
-            }
-            session
-        }
+        Some(session) => session,
         None => {
             let reserved = [
                 "SHELLBOY_AGENT_HANDLER_TOKEN",
@@ -113,7 +108,16 @@ pub async fn turn(
     )
     .await;
     match result {
-        Ok(_) => Ok(Some(session)),
+        Ok((receipt, outcome))
+            if already_adopted
+                || (receipt == FinishReply::Reported && outcome == Outcome::Completed) =>
+        {
+            Ok(Some(session))
+        }
+        Ok(_) => {
+            session.shutdown().await?;
+            Ok(None)
+        }
         Err(error) => {
             let _ = session.agent.shutdown().await;
             Err(error)
@@ -192,6 +196,41 @@ mod tests {
             assert_eq!(records.iter().filter(|row| row["method"] == "session/load").count(), 1);
             let finishes = owner.finishes.into_inner().unwrap();
             assert!(finishes.iter().all(|(_, outcome, _)| *outcome == Outcome::Completed));
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reaps_unadopted_first_session_before_next_grant() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("audit");
+            let fixture = Fixture::new("unused").with_audit(&path).with_script(&root.path().join("script.json"), json!({
+                "prompts":{"first":[{"thread_identity":true},{"quiet":true}],"second":[{"thread_identity":true}]}
+            }));
+            let launch = fixture.launch();
+            let config = AgentCommand { argv: launch.argv.to_vec(), env: launch.env.to_vec() };
+            let grant = |attempt: &str| serde_json::from_value(json!({"attempt_id":attempt,"thread_id":"A","run_id":"run","turn_id":"turn","cwd":fixture.cwd,"input":[{"content":[{"type":"input_text","text":attempt}]}],"attachments":[]})).unwrap();
+            let owner = FakeOwner::default();
+            let (seen, in_flight) = oneshot::channel();
+            let (release, receipt) = oneshot::channel();
+            *owner.held_append.lock().unwrap() = Some((seen, receipt));
+            let (stop, cancel) = oneshot::channel();
+            let (first, ()) = tokio::join!(turn(&owner, &config, grant("first"), None, cancel), async {
+                in_flight.await.unwrap();
+                stop.send(()).unwrap();
+                release.send(Ok(crate::acp_client::handler::AppendReply::Accepted)).unwrap();
+            });
+            let first = first.unwrap();
+            assert!(first.is_none());
+            assert!(audit(&path).last().is_some_and(|row| row["eof"] == true));
+            let (_stop, cancel) = oneshot::channel();
+            let second = turn(&owner, &config, grant("second"), first, cancel).await.unwrap().unwrap();
+            assert!(second.shutdown().await.unwrap().status.success());
+            let records = audit(&path);
+            assert_eq!(records.iter().filter(|row| row["method"] == "session/new").count(), 2);
+            assert_eq!(records.iter().filter(|row| row["method"] == "session/load").count(), 0);
+            let finishes = owner.finishes.into_inner().unwrap();
+            assert_eq!(finishes.iter().map(|(_, outcome, _)| *outcome).collect::<Vec<_>>(), [Outcome::Cancelled, Outcome::Completed]);
         }).await.unwrap();
     }
 }

@@ -3,7 +3,11 @@ use serde_json::{Value, json};
 use shellboy_cgi::acp_client::handler::{
     AppendReply, CheckReply, CheckReport, FinishReply, HandlerClient, Outcome, Update, Work,
 };
-use std::{ffi::OsStr, io, process::Stdio};
+use std::{
+    ffi::{OsStr, OsString},
+    io,
+    process::Stdio,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
@@ -22,6 +26,7 @@ struct HandlerKey {
 
 pub(super) struct Client {
     key: HandlerKey,
+    program: OsString,
     pull: Mutex<Option<Pipe>>,
     writes: Mutex<Option<Pipe>>,
 }
@@ -32,6 +37,7 @@ impl Client {
         // appends or terminal receipts on the independent write lane.
         Ok(Self {
             key: HandlerKey { connection, token },
+            program: program.to_owned(),
             pull: Mutex::new(Some(Pipe::spawn(program)?)),
             writes: Mutex::new(Some(Pipe::spawn(program)?)),
         })
@@ -67,22 +73,38 @@ impl Client {
         let mut pipe = slot
             .take()
             .ok_or_else(|| io::Error::other("Handler relay lane is closed"))?;
-        let reply = pipe.exchange(&frame).await?;
-        let response: Response<R> = serde_json::from_slice(&reply)
-            .map_err(|_| io::Error::other("Invalid handler relay response"))?;
-        if response.protocol_version != PROTOCOL_VERSION || response.operation_id != id {
-            return Err(io::Error::other(
-                "Wrong protocol or operation in handler relay response",
-            ));
+        let result = async {
+            let reply = pipe.exchange(&frame).await?;
+            let response: Response<R> = serde_json::from_slice(&reply)
+                .map_err(|_| io::Error::other("Invalid handler relay response"))?;
+            if response.protocol_version != PROTOCOL_VERSION || response.operation_id != id {
+                return Err(io::Error::other(
+                    "Wrong protocol or operation in handler relay response",
+                ));
+            }
+            Ok::<_, io::Error>(response)
         }
-        if !response.ok || response.error.is_some() {
-            return Err(io::Error::other("Core refused the handler operation"));
+        .await;
+        match result {
+            Ok(response) => {
+                *slot = Some(pipe);
+                if !response.ok || response.error.is_some() {
+                    return Err(io::Error::other("Core refused the handler operation"));
+                }
+                response
+                    .result
+                    .ok_or_else(|| io::Error::other("Handler relay response has no result"))
+            }
+            Err(error) => {
+                if command == "agent.check.finish" {
+                    // Never replay the uncertain check. Replace its broken CLI
+                    // pipe only for later requests on the shared write lane.
+                    drop(pipe);
+                    *slot = Pipe::spawn(&self.program).ok();
+                }
+                Err(error)
+            }
         }
-        let result = response
-            .result
-            .ok_or_else(|| io::Error::other("Handler relay response has no result"))?;
-        *slot = Some(pipe);
-        Ok(result)
     }
 }
 
