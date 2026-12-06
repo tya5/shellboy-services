@@ -200,22 +200,25 @@ mod tests {
         TurnFinished(String, Outcome, Option<String>),
         CheckFinished(String, CheckReport),
         ObserverJoined(String),
+        PullRefused,
     }
 
     struct Owner {
         work: Mutex<mpsc::UnboundedReceiver<Work>>,
         events: mpsc::UnboundedSender<Event>,
-        release: Mutex<Option<oneshot::Receiver<()>>>,
+        release: Mutex<std::collections::VecDeque<oneshot::Receiver<()>>>,
     }
 
     impl HandlerClient for Owner {
         async fn wait(&self, _: Option<&str>) -> io::Result<Work> {
-            self.work
-                .lock()
-                .await
-                .recv()
-                .await
-                .ok_or_else(|| io::Error::other("fixture ended"))
+            match self.work.lock().await.recv().await {
+                Some(Work::Timeout) => {
+                    self.events.send(Event::PullRefused).unwrap();
+                    Err(io::Error::other(PullEpochExpired))
+                }
+                Some(work) => Ok(work),
+                None => Err(io::Error::other("fixture ended")),
+            }
         }
         async fn observe_attempt(
             &self,
@@ -252,7 +255,7 @@ mod tests {
             _: Update,
         ) -> io::Result<AppendReply> {
             self.events.send(Event::LiveAppend(attempt.into())).unwrap();
-            let release = self.release.lock().await.take();
+            let release = self.release.lock().await.pop_front();
             if let Some(release) = release {
                 release.await.unwrap();
             }
@@ -293,7 +296,8 @@ mod tests {
             let (send, work) = mpsc::unbounded_channel();
             let (events, mut seen) = mpsc::unbounded_channel();
             let (release, hold) = oneshot::channel();
-            let owner = Owner { work: Mutex::new(work), events, release: Mutex::new(Some(hold)) };
+            let (release_successor, hold_successor) = oneshot::channel();
+            let owner = Owner { work: Mutex::new(work), events, release: Mutex::new([hold, hold_successor].into()) };
             let root = tempfile::tempdir().unwrap();
             let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/acp-client/fake_agent.py");
             let scenario = |file: &str, code: i32| {
@@ -329,12 +333,14 @@ mod tests {
                 send.send(grant("held", "successor", Some(session.clone()))).unwrap();
                 assert_eq!(seen.recv().await.unwrap(), Event::ObserverJoined("first".into()));
                 assert_eq!(seen.recv().await.unwrap(), Event::LiveAppend("successor".into()));
+                send.send(Work::Timeout).unwrap();
+                assert_eq!(seen.recv().await.unwrap(), Event::PullRefused);
+                release_successor.send(()).unwrap();
                 assert_eq!(seen.recv().await.unwrap(), Event::TurnFinished("successor".into(), Outcome::Completed, Some(session)));
                 assert_eq!(seen.recv().await.unwrap(), Event::ObserverJoined("successor".into()));
-                send.send(Work::Cancelled).unwrap();
             };
             let (result, ()) = tokio::join!(handler, drive);
-            assert!(result.is_err());
+            assert!(result.unwrap_err().get_ref().unwrap().is::<PullEpochExpired>());
         }).await.unwrap();
     }
 }
