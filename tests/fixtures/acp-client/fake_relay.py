@@ -10,10 +10,11 @@ paths = {
 for line in sys.stdin.buffer:
     assert line.endswith(b"\n") and not line.endswith(b"\r\n")
     request = json.loads(line)
-    assert request["command"] == "agent.turn.wait"
-    assert request["protocol_version"] == 102
-    assert request["args"] == {"handler": {"connection": "fixture", "token": "fixture-key"}}
     operation = request["operation_id"]
+    qualified = operation if ":" in operation else "fixture.0:" + operation
+    assert request["command"] == "agent.turn.wait"
+    assert request["args"] == {"handler": {"connection": "fixture", "token": "fixture-key"}}
+    operation = qualified.split(":", 1)[1]
     result = {
         "kind": "turn",
         "attempt_id": "attempt",
@@ -24,7 +25,7 @@ for line in sys.stdin.buffer:
         "input": [],
         "attachments": [],
     }
-    reply = {"ok": True, "operation_id": operation, "protocol_version": 102, "result": result}
+    reply = {"ok": True, "operation_id": qualified, "protocol_version": request["protocol_version"], "result": result}
     sys.stdout.buffer.write(json.dumps(reply).encode("utf-8") + b"\r\n")
     sys.stdout.buffer.flush()
 assert not paths

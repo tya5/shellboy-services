@@ -50,6 +50,8 @@ pub enum CheckStage {
 
 #[derive(Debug, Deserialize)]
 pub struct TurnGrant {
+    #[serde(skip)]
+    pub operation_epoch: Option<String>,
     pub attempt_id: String,
     pub thread_id: String,
     pub run_id: String,
@@ -105,7 +107,7 @@ pub trait HandlerClient {
     ) -> impl Future<Output = io::Result<Option<AttemptEnd>>> + Send;
     fn issue_process(
         &self,
-        attempt: &str,
+        grant: &TurnGrant,
     ) -> impl Future<Output = io::Result<(String, ProcessOrigin)>> + Send;
     fn retire_process(&self, launch: &str) -> impl Future<Output = io::Result<()>> + Send;
     fn append(

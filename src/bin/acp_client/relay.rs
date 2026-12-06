@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use shellboy_cgi::acp_client::handler::RelayCleanupUnconfirmed;
 use shellboy_cgi::acp_client::handler::{
     AppendReply, AttemptEnd, AttemptObservation, CheckReply, CheckReport, FinishReply,
-    HandlerClient, Outcome, ProcessOrigin, Update, Work,
+    HandlerClient, Outcome, ProcessOrigin, TurnGrant, Update, Work,
 };
 use std::{
     ffi::{OsStr, OsString},
@@ -80,6 +80,18 @@ impl Client {
         command: &str,
         args: Value,
     ) -> io::Result<R> {
+        self.correlated_request(lane, operation, command, args)
+            .await
+            .map(|(value, _)| value)
+    }
+
+    async fn correlated_request<R: DeserializeOwned>(
+        &self,
+        lane: &Mutex<Lane>,
+        operation: Option<&str>,
+        command: &str,
+        args: Value,
+    ) -> io::Result<(R, String)> {
         let mut slot = lane.lock().await;
         if matches!(&*slot, Lane::Open(pipe) if pipe.in_flight) {
             slot.retire().await?;
@@ -105,47 +117,15 @@ impl Client {
         Pipe::start(&mut command)
     }
 
-    async fn fresh_identity(&self) -> io::Result<String> {
-        let expected = std::env::var("SHELLBOY_INSTANCE_ID").map_err(io::Error::other)?;
-        let output = Command::new(&self.program)
-            .args(["status", "--limit", "1"])
-            .kill_on_drop(true)
-            .stderr(Stdio::null())
-            .output()
-            .await?;
-        let message: Value = serde_json::from_slice(&output.stdout)
-            .map_err(|_| io::Error::other("Invalid owner status envelope"))?;
-        let status = &message["result"];
-        if !output.status.success()
-            || message["ok"] != true
-            || status["instance_id"] != expected
-            || status["protocol_version"] != PROTOCOL_VERSION
-        {
-            return Err(io::Error::other(
-                "Handler status does not match its launching owner",
-            ));
-        }
-        let epoch = status["operation_epoch"]
-            .as_str()
-            .filter(|epoch| !epoch.is_empty())
-            .ok_or_else(|| io::Error::other("Missing handler owner operation epoch"))?;
-        Ok(format!("{epoch}:{}", nonce()?))
-    }
-
     async fn exchange<R: DeserializeOwned>(
         pipe: &mut Pipe,
         operation: Option<&str>,
         command: &str,
         args: Value,
-    ) -> io::Result<R> {
+    ) -> io::Result<(R, String)> {
         let id = match operation {
             Some(id) => id.to_owned(),
-            None => {
-                let mut bytes = [0_u8; 16];
-                getrandom::fill(&mut bytes)
-                    .map_err(|_| io::Error::other("Cannot create handler operation ID"))?;
-                format!("acp-{:032x}", u128::from_be_bytes(bytes))
-            }
+            None => nonce()?,
         };
         let mut frame = serde_json::to_vec(
             &json!({"protocol_version":PROTOCOL_VERSION,"operation_id":id,"command":command,"args":args}),
@@ -160,7 +140,15 @@ impl Client {
         let reply = pipe.exchange(&frame).await?;
         let response: Response<R> = serde_json::from_slice(&reply)
             .map_err(|_| io::Error::other("Invalid handler relay response"))?;
-        if response.protocol_version != PROTOCOL_VERSION || response.operation_id != id {
+        let matches = if id.contains(':') || (!response.ok && response.operation_id == id) {
+            response.operation_id == id
+        } else {
+            response
+                .operation_id
+                .split_once(':')
+                .is_some_and(|(epoch, nonce)| !epoch.is_empty() && nonce == id)
+        };
+        if response.protocol_version != PROTOCOL_VERSION || !matches {
             return Err(io::Error::other(
                 "Wrong protocol or operation in handler relay response",
             ));
@@ -169,9 +157,10 @@ impl Client {
         if !response.ok || response.error.is_some() {
             return Err(io::Error::other("Core refused the handler operation"));
         }
-        response
+        let result = response
             .result
-            .ok_or_else(|| io::Error::other("Handler relay response has no result"))
+            .ok_or_else(|| io::Error::other("Handler relay response has no result"))?;
+        Ok((result, response.operation_id))
     }
 }
 
@@ -186,21 +175,18 @@ struct Response<R> {
 
 impl HandlerClient for Client {
     async fn wait(&self, operation: Option<&str>) -> io::Result<Work> {
-        let fresh;
-        let operation = match operation {
-            Some(operation) => operation,
-            None => {
-                fresh = self.fresh_identity().await?;
-                &fresh
-            }
-        };
-        self.request(
-            &self.pull,
-            Some(operation),
-            "agent.turn.wait",
-            json!({"handler":self.key}),
-        )
-        .await
+        let (mut work, qualified): (Work, _) = self
+            .correlated_request(
+                &self.pull,
+                operation,
+                "agent.turn.wait",
+                json!({"handler":self.key}),
+            )
+            .await?;
+        if let Work::Turn(grant) = &mut work {
+            grant.operation_epoch = qualified.split_once(':').map(|(epoch, _)| epoch.to_owned());
+        }
+        Ok(work)
     }
 
     async fn observe_attempt(
@@ -214,7 +200,7 @@ impl HandlerClient for Client {
             _ = &mut stop => Ok(None),
             result = async {
                 loop {
-                    match Self::exchange(&mut pipe, None, "agent.turn.wait", json!({"handler":self.key,"attempt_id":attempt})).await? {
+                    match Self::exchange(&mut pipe, None, "agent.turn.wait", json!({"handler":self.key,"attempt_id":attempt})).await?.0 {
                         AttemptObservation::Cancelled { attempt_id } if attempt_id == attempt => return Ok(Some(AttemptEnd::Cancelled)),
                         AttemptObservation::Retired { attempt_id } if attempt_id == attempt => return Ok(Some(AttemptEnd::Retired)),
                         AttemptObservation::Timeout { attempt_id } if attempt_id == attempt => {},
@@ -229,14 +215,18 @@ impl HandlerClient for Client {
         result
     }
 
-    async fn issue_process(&self, attempt: &str) -> io::Result<(String, ProcessOrigin)> {
-        let launch = self.fresh_identity().await?;
+    async fn issue_process(&self, grant: &TurnGrant) -> io::Result<(String, ProcessOrigin)> {
+        let epoch = grant
+            .operation_epoch
+            .as_deref()
+            .ok_or_else(|| io::Error::other("Missing qualified pull epoch"))?;
+        let launch = format!("{epoch}:{}", nonce()?);
         let origin = self
             .request(
                 &self.writes,
                 None,
                 "agent.process.issue",
-                json!({"handler":self.key,"attempt_id":attempt,"launch_id":launch}),
+                json!({"handler":self.key,"attempt_id":grant.attempt_id,"launch_id":launch}),
             )
             .await?;
         Ok((launch, origin))
@@ -420,12 +410,13 @@ mod tests {
             r"C:\Program Files\Agent Workspace\team & notes",
             r"\\server\share\Work Space\notes",
         ];
-        for (operation, path) in ["first", "second"].into_iter().zip(paths) {
+        for (operation, path) in ["first", "fixture.0:second"].into_iter().zip(paths) {
             let result = tokio::time::timeout(deadline, client.wait(Some(operation))).await??;
             let Work::Turn(turn) = result else {
                 panic!("expected turn grant")
             };
             assert_eq!(turn.cwd.as_os_str(), Path::new(path).as_os_str());
+            assert_eq!(turn.operation_epoch.as_deref(), Some("fixture.0"));
         }
         let Lane::Open(pipe) = client.pull.into_inner() else {
             panic!("serial lane remains open")
@@ -455,7 +446,7 @@ for line in sys.stdin:
     if cmd == 'agent.check.finish':
         break
     result = {'kind': {'agent.turn.append': 'accepted', 'agent.turn.finish': 'reported'}[cmd]}
-    print(json.dumps(dict(ok=True, protocol_version=req['protocol_version'], operation_id=req['operation_id'], result=result)), flush=True)
+    print(json.dumps(dict(ok=True, protocol_version=req['protocol_version'], operation_id='fixture.0:'+req['operation_id'], result=result)), flush=True)
 "#)?;
             let client = Client {
                 program: python, cwd: Some(directory.path().into()),
