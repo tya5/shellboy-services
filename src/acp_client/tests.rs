@@ -1,14 +1,14 @@
 use super::*;
 use std::{future::pending, path::PathBuf, time::Duration};
 
-struct Fixture {
+pub(super) struct Fixture {
     argv: Vec<OsString>,
     env: Vec<(OsString, OsString)>,
-    cwd: PathBuf,
+    pub(super) cwd: PathBuf,
 }
 
 impl Fixture {
-    fn new(identity: &str) -> Self {
+    pub(super) fn new(identity: &str) -> Self {
         let cwd = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/acp-client");
         let python = std::env::var_os("SHELLBOY_TEST_PYTHON")
             .unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into());
@@ -42,13 +42,13 @@ impl Fixture {
         self
     }
 
-    fn with_audit(mut self, path: &Path) -> Self {
+    pub(super) fn with_audit(mut self, path: &Path) -> Self {
         self.env
             .push(("SHELLBOY_FAKE_ACP_AUDIT".into(), path.into()));
         self
     }
 
-    fn launch(&self) -> Launch<'_> {
+    pub(super) fn launch(&self) -> Launch<'_> {
         Launch {
             argv: &self.argv,
             env: &self.env,
@@ -154,7 +154,7 @@ async fn load_cancel_and_allow_on_independent_threads() {
     }).await.expect("fake agent watchdog");
 }
 
-fn audit(path: &Path) -> Vec<Value> {
+pub(super) fn audit(path: &Path) -> Vec<Value> {
     std::fs::read_to_string(path)
         .unwrap()
         .lines()

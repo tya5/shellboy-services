@@ -1,6 +1,6 @@
 # Services ACP client boundary
 
-This internal library module is the agent-facing side only. There is no
+This internal library module implements the agent-facing side. There is no
 `shellboy-acp-client` command or Core IPC integration in this slice. The existing
 `shellboy-acp` binary is the opposite protocol endpoint and is unchanged.
 
@@ -37,3 +37,23 @@ it caused the exit. None of this proves native descendant or durable Core settle
 
 Offline tests use the scripted Python agent in `tests/fixtures/acp-client`.
 `SHELLBOY_TEST_PYTHON` can select the interpreter.
+
+## Provisional Core-side interface
+
+`handler::HandlerClient` is an injected Rust trait for the handler's side of
+[Core #612's accepted design](https://github.com/tya5/shellboy/blob/98287f114128ec624a1c2f4c09dda1eba4fcf6fa/docs/design/external-agent-backends.md).
+It has one typed pull path for Turn grants, check grants and cancellation
+observations. Turn appends and finishes carry the exact attempt, separate from
+their operation IDs. Checks carry their own request IDs and separate launch
+and reply results. Connection capability declarations are scoped by the client,
+which must be bound to an authenticated owner and handler generation when a
+transport exists.
+
+The types are not serialized and do not commit Core to field names, op names
+for result/declaration calls, or payload formats. Core owns receipts and
+adjudication: identical retries may recover a disposition, never authorize
+another prompt. A lost granted reply check can be uncertain, with no automatic
+retry. There is no production trait implementation, runtime loop, side effect
+from a capability declaration, or entry point. Fake-owner tests drive the real
+scripted ACP process for a Turn and a launch-only diagnostic; they are not
+witnesses for Core replay, handler fencing, or descendant containment.

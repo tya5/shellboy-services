@@ -1,6 +1,7 @@
 //! Internal Services transport for one native ACP v1 process per Thread.
 //! This module does not issue Core calls or execute a tool on behalf of an agent.
 
+pub mod handler;
 #[cfg(test)]
 mod tests;
 mod wire;
