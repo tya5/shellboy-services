@@ -208,7 +208,8 @@ mod tests {
                 .unwrap();
             Ok(None)
         }
-        async fn issue_process(&self, attempt: &str) -> io::Result<(String, ProcessOrigin)> {
+        async fn issue_process(&self, grant: &TurnGrant) -> io::Result<(String, ProcessOrigin)> {
+            let attempt = grant.attempt_id.as_str();
             Ok((
                 format!("fixture:{attempt}"),
                 ProcessOrigin {
