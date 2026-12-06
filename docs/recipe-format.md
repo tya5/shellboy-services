@@ -1,5 +1,7 @@
 # Recipe Format
 
+When adding or removing a recipe, bridge, or binary, update the root README's [What's in this repository](../README.md#whats-in-this-repository) table. It is the single catalogue; keep setup details in the linked guides.
+
 Recipes live in their own directory and begin with `SKILL.md`. Keep the frontmatter compatible with the common Agent Skills shape: a short `name`, a one-line `description`, and optional `metadata`. Do not require a proprietary loader.
 
 ```yaml

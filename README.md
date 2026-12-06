@@ -2,6 +2,33 @@
 
 A local-first collection of recipes for small services that work with Shellboy. A recipe explains what to ask, what files to create, how to run and verify the service, and how to stop or remove it. The repository is separate from Shellboy Core; recipes use documented command-line, environment-variable, file, and standard-input/output interfaces.
 
+## What's in this repository
+
+Get the archives from [Services Releases](https://github.com/tya5/shellboy-services/releases) and verify them against `SHA256SUMS` before extracting. **Binary archive** means `shellboy-services-<target>.tar.gz` for your platform; extract it and put the executable you need on your `PATH` (use the `.exe` on Windows). **Recipes archive** means `shellboy-services-recipes.tar.gz`; extract it and follow the linked guide. Recipes are instructions, not installers, and may require a separate executable.
+
+| Name | Purpose | Guide | Release asset |
+| --- | --- | --- | --- |
+| `shellboy-acp` | Connect Zed or another ACP editor to Shellboy. | [Shellboy in Zed](docs/acp-zed.md) | Binary archive |
+| `shellboy-cgi` | Run shell or PowerShell handlers behind named app services. | [CGI limits](#cgi-limits) | Binary archive |
+| `shellboy-chat` | Route approved Slack or Teams mentions to Threads and post saved replies. | [Slack](recipes/slack-chat/README.md) / [Teams](recipes/teams-chat/README.md) | Binary archive |
+| `shellboy-directory` | Manage the live team directory and its admission policy; live commands require Linux or macOS. | [Transactional directory](docs/team-directory.md) | Binary archive |
+| `shellboy-editor` | Use an attached editor for plans and unsaved text in the current Thread. | [Editor channel](recipes/editor/SKILL.md) | Binary archive |
+| `shellboy-login` | Sign in locally with OAuth and pass a token to an explicitly chosen client. | [OAuth login helper](#local-oauth-login-helper) | Binary archive |
+| `shellboy-mcp` | Discover and call MCP tools from the CLI over stdio or Streamable HTTP. | [MCP servers as CLI tools](#mcp-servers-as-cli-tools) | Binary archive |
+| `shellboy-team` | Report owner health and carry approved owner-to-owner asks. | [Health reporting](docs/team-reporting.md) / [Owner-to-owner asks](docs/team-bridge.md) | Binary archive |
+| `shellboy-trigger` | Poll a read-only source adapter and deliver new events to a Thread. | [Receiving triggers](#receiving-triggers) | Binary archive |
+| Editor channel | Set up an attached editor for plans and unsaved text. | [Recipe](recipes/editor/SKILL.md) | Recipes archive |
+| GitHub mention polling | Deliver new GitHub mentions to one Thread using an existing `gh` login. | [Recipe](recipes/github-notifications/SKILL.md) | Recipes archive |
+| GitHub OAuth login | Configure `shellboy-login` for a person's own GitHub OAuth App. | [Recipe](recipes/github-oauth-login/SKILL.md) | Recipes archive |
+| Kanban CGI | Set up a read-only board backed by a named CGI service in its owning Thread. | [Recipe](recipes/kanban-cgi/SKILL.md) | Recipes archive |
+| Mail sorting | Review new IMAP mail with Himalaya and approve sorting separately. | [Recipe](recipes/mail-sorting/SKILL.md) | Recipes archive |
+| Obsidian | Use the official Obsidian CLI and expose approved Markdown folders to Shellboy Docs. | [Recipe](recipes/obsidian/SKILL.md) | Recipes archive |
+| Office documents | Read, convert, and edit local documents without overwriting originals. | [Recipe](recipes/office-documents/SKILL.md) | Recipes archive |
+| Playwright MCP | Use a pinned Playwright MCP server for one-shot calls or as a local Thread service. | [Recipe](recipes/playwright-mcp/SKILL.md) | Recipes archive |
+| Slack mentions | Set up approved Slack mention routing over Socket Mode. | [Setup and recovery](recipes/slack-chat/README.md) | Recipes archive |
+| Team administration | Set up separate owners, push-only health reports, and approved owner-to-owner routes. | [Recipe](recipes/team-admin/SKILL.md) | Recipes archive |
+| Teams mentions | Set up approved Teams mention routing through an Azure Bot HTTPS endpoint. | [Setup and recovery](recipes/teams-chat/README.md) | Recipes archive |
+
 ## Principles
 
 - Keep services outside Core. Core does not name, embed, or depend on this repository.
@@ -17,15 +44,7 @@ A person can follow a recipe directly or ask a Shellboy Thread to follow it. A m
 
 Recipes are instructions, not installers or a registry. They do not grant permission to access an account or make changes on a person's behalf.
 
-## Recipes
-
-- [Kanban CGI](recipes/kanban-cgi/SKILL.md): a static Shellboy app page calls a named service in its owning Thread. The service runs `shellboy-cgi` with side-by-side POSIX shell and PowerShell handlers.
-- [Mail sorting](recipes/mail-sorting/SKILL.md): use Himalaya and a receiving trigger for mail review; verify delivery offline before configuring an account.
-- [Office documents](recipes/office-documents/SKILL.md): read, convert, and create or edit copies of local Office documents from a shell.
-
-- Terminal agent (see the bundled guide in `shellboy docs`): join a Shellboy team from an existing interactive Claude Code, Codex, or agy terminal.
-- [Team administration](recipes/team-admin/SKILL.md): set up separate owners, push-only health reports, and approved owner-to-owner routes.
-- [Obsidian](recipes/obsidian/SKILL.md): use the official desktop CLI for vault actions and expose approved Markdown folders to Shellboy Docs.
+To join a Shellboy team from an existing interactive terminal, see the terminal agent guide bundled with Core (`shellboy docs get --id shellboy/external-agent`); it is not a Services recipe or release asset.
 
 See [the recipe format](docs/recipe-format.md) before adding a recipe.
 
