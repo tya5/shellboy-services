@@ -43,11 +43,15 @@ async fn main() -> io::Result<()> {
         required("SHELLBOY_AGENT_CONNECTION")?,
         required("SHELLBOY_AGENT_HANDLER_TOKEN")?,
     )?;
+    // The native agent runs as the person's own CLI, so it needs the person's
+    // environment (HOME, USER, locale, proxy, its own login lookup). Shellboy's
+    // own variables (handler token, origin) never pass through; the per-Thread
+    // process gets its own origin at launch. SHELLBOY_DATA_DIR is kept.
     let env = std::env::vars_os()
         .filter(|(key, _)| {
-            ["PATH", "SystemRoot", "WINDIR", "SHELLBOY_DATA_DIR"]
-                .iter()
-                .any(|name| key.eq_ignore_ascii_case(name))
+            let key = key.to_string_lossy();
+            !key.to_ascii_uppercase().starts_with("SHELLBOY_")
+                || key.eq_ignore_ascii_case("SHELLBOY_DATA_DIR")
         })
         .collect();
     serve::run(
