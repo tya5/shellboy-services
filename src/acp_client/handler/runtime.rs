@@ -156,6 +156,24 @@ pub async fn turn(
                 }
             }
         };
+        let applied = tokio::select! {
+            biased;
+            _ = &mut cancel => None,
+            result = apply_selections(&mut session.agent, &grant) => Some(result),
+        };
+        match applied {
+            Some(Ok(())) => {}
+            // A reused session may have died; a fresh one decides the refusal.
+            Some(Err(_)) if reusing => {
+                session.shutdown().await?;
+                continue;
+            }
+            Some(Err(_)) | None => {
+                session.shutdown().await?;
+                refuse_turn(&*owner, &grant.attempt_id).await?;
+                return Ok(None);
+            }
+        }
         let result = run_prompt(
             &*owner,
             &mut session.agent,
@@ -204,13 +222,69 @@ pub async fn turn(
     }
 }
 
+/// The Thread's model and effort are opaque values for the agent's own model
+/// and thought-level options. An empty value restores what the session started
+/// with. A value the agent does not declare or refuses fails the Turn.
+async fn apply_selections(agent: &mut Agent, grant: &TurnGrant) -> io::Result<()> {
+    let wanted = [
+        ("model", grant.model.as_deref()),
+        ("thought_level", grant.effort.as_deref()),
+    ];
+    for (category, chosen) in wanted {
+        let chosen = chosen.filter(|value| !value.is_empty());
+        let find = |options: &[serde_json::Value]| {
+            options
+                .iter()
+                .find(|option| option["category"] == category)
+                .cloned()
+        };
+        let Some(option) = find(&agent.config_options) else {
+            if chosen.is_some() {
+                return Err(io::Error::other(
+                    "Agent declares no option for this selection",
+                ));
+            }
+            continue;
+        };
+        let target = match chosen {
+            Some(value) => value.to_owned(),
+            None => {
+                let initial = find(&agent.initial_options)
+                    .and_then(|initial| initial["currentValue"].as_str().map(str::to_owned));
+                match initial.filter(|value| offers(&option, value)) {
+                    Some(value) => value,
+                    None => continue,
+                }
+            }
+        };
+        if option["currentValue"].as_str() == Some(target.as_str()) {
+            continue;
+        }
+        let id = option["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| io::Error::other("Agent option has no ID"))?
+            .to_owned();
+        agent.set_option(&id, &target).await?;
+    }
+    Ok(())
+}
+
+/// Whether a select option lists a value, directly or inside a group.
+fn offers(option: &serde_json::Value, value: &str) -> bool {
+    option["options"].as_array().is_some_and(|entries| {
+        entries.iter().any(|entry| {
+            entry["value"] == value
+                || entry["options"]
+                    .as_array()
+                    .is_some_and(|group| group.iter().any(|item| item["value"] == value))
+        })
+    })
+}
+
 fn text_prompt(grant: &TurnGrant, first: bool) -> Option<String> {
     // Do not silently drop unsupported user input or options.
-    if !grant.attachments.is_empty()
-        || grant.model.as_ref().is_some_and(|model| !model.is_empty())
-        || grant.effort.is_some()
-        || grant.max_tokens.is_some()
-    {
+    if !grant.attachments.is_empty() || grant.max_tokens.is_some() {
         return None;
     }
     let mut parts = Vec::new();
@@ -391,6 +465,39 @@ mod tests {
             );
             live.unwrap().unwrap().shutdown().await.unwrap();
             assert_eq!(owner.finishes.lock().unwrap()[2].1, Outcome::Completed);
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn applies_declared_model_restores_it_and_refuses_an_undeclared_one() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("audit");
+            let fixture = Fixture::new("unused").with_audit(&path);
+            let config = AgentCommand { argv: fixture.launch().argv.to_vec(), env: fixture.launch().env.to_vec() };
+            let owner = Arc::new(FakeOwner::default());
+            let grant = |attempt: &str, session: Option<&str>, model: &str| serde_json::from_value(json!({
+                "attempt_id":attempt,"thread_id":"A","run_id":"run","turn_id":"turn","cwd":fixture.cwd,"model":model,
+                "backend_session":session,"input":[{"content":[{"type":"input_text","text":"identity"}]}],"attachments":[]
+            })).unwrap();
+            let models = || audit(&path).iter().filter_map(|row| row["set_model"].as_str().map(str::to_owned)).collect::<Vec<_>>();
+            let (_a, cancel) = oneshot::channel();
+            let first = turn(owner.clone(), &config, grant("large", None, "fake-large"), None, cancel, Arc::new(Notify::new())).await.unwrap().unwrap();
+            let session = first.agent.session_id.clone();
+            assert_eq!(models(), ["fake-large"]);
+            let (_b, cancel) = oneshot::channel();
+            let same = turn(owner.clone(), &config, grant("same", Some(&session), "fake-large"), Some(first), cancel, Arc::new(Notify::new())).await.unwrap().unwrap();
+            assert_eq!(models(), ["fake-large"]);
+            let (_c, cancel) = oneshot::channel();
+            let restored = turn(owner.clone(), &config, grant("default", Some(&session), ""), Some(same), cancel, Arc::new(Notify::new())).await.unwrap().unwrap();
+            assert_eq!(models(), ["fake-large", "fake-small"]);
+            let (_d, cancel) = oneshot::channel();
+            let refused = turn(owner.clone(), &config, grant("unknown", Some(&session), "not-offered"), Some(restored), cancel, Arc::new(Notify::new())).await.unwrap();
+            assert!(refused.is_none());
+            let rows = audit(&path);
+            assert_eq!(rows.iter().filter(|row| row["method"] == "session/prompt").count(), 3);
+            let outcomes: Vec<_> = owner.finishes.lock().unwrap().iter().map(|(_, outcome, _)| *outcome).collect();
+            assert_eq!(outcomes, [Outcome::Completed, Outcome::Completed, Outcome::Completed, Outcome::Failed]);
         }).await.unwrap();
     }
 }

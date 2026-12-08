@@ -191,6 +191,7 @@ class Agent:
                 error(request, -32602, "Session has an active prompt")
             else:
                 self.sessions[session] = model
+                audit({"set_model": model})
                 result(request, configOptions=options(model))
         elif method == "session/prompt":
             if session not in self.sessions or session in self.active:

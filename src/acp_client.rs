@@ -252,6 +252,8 @@ pub struct Agent {
     pub handshake: Handshake,
     pub session_id: String,
     pub config_options: Vec<Value>,
+    /// The options as the session started, so an empty selection restores them.
+    pub initial_options: Vec<Value>,
     policy: PermissionPolicy,
     pending: VecDeque<String>,
     active: Option<Active>,
@@ -301,6 +303,7 @@ impl Agent {
             wire,
             handshake,
             session_id,
+            initial_options: config_options.clone(),
             config_options,
             policy,
             pending: VecDeque::new(),
@@ -311,6 +314,31 @@ impl Agent {
 
     pub async fn shutdown(self) -> io::Result<ChildExit> {
         self.wire.shutdown().await
+    }
+
+    /// Sets one declared session option between prompts. The agent validates the
+    /// value; a refusal is an error, never a silent substitution.
+    pub async fn set_option(&mut self, config_id: &str, value: &str) -> io::Result<()> {
+        if self.active.is_some() {
+            return Err(invalid("Agent session already has a prompt"));
+        }
+        let id = self.wire.request(
+            "session/set_config_option",
+            json!({"sessionId":self.session_id, "configId":config_id, "value":value}),
+        )?;
+        loop {
+            let frame = self.wire.receive().await?;
+            if let Some(reply) = response(&frame, id) {
+                match reply?.get("configOptions") {
+                    Some(Value::Array(options)) => self.config_options = options.clone(),
+                    None | Some(Value::Null) => {}
+                    _ => return Err(invalid("Invalid agent config options")),
+                }
+                return Ok(());
+            }
+            // Option-change notifications carry no prompt output.
+            self.wire.refuse_request(&frame)?;
+        }
     }
 
     pub fn hold_prompt(&mut self, text: String) -> io::Result<()> {
