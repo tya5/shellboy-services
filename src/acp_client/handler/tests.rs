@@ -271,7 +271,7 @@ async fn cancels_the_peer_while_an_append_receipt_is_held() {
 }
 
 #[tokio::test]
-async fn check_reports_handshake_without_session_or_prompt() {
+async fn check_reports_handshake_and_models_without_prompt() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("audit");
@@ -302,11 +302,14 @@ async fn check_reports_handshake_without_session_or_prompt() {
         assert_eq!(*auth, AuthState::Unknown);
         let records = audit(&path);
         assert!(records.iter().any(|event| event["method"] == "initialize"));
-        assert!(!records.iter().any(|event| {
-            event["method"]
-                .as_str()
-                .is_some_and(|method| method.starts_with("session/"))
-        }));
+        assert!(capabilities.model_options);
+        assert_eq!(capabilities.models, ["fake-small", "fake-large"]);
+        let sessions: Vec<_> = records
+            .iter()
+            .filter_map(|event| event["method"].as_str())
+            .filter(|method| method.starts_with("session/"))
+            .collect();
+        assert_eq!(sessions, ["session/new"]);
     })
     .await
     .unwrap();

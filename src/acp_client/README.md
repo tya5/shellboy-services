@@ -21,8 +21,15 @@ ask mode the caller answers the exact approval ID through `answer_permission`.
 Allow mode selects an offered allow option; the transport never executes the
 requested tool or implements client terminal or file-system callbacks.
 
-Use `check` for the launch and handshake only. It does not create a session,
-send a prompt, or infer sign-in from advertised auth methods. To cancel `check`
+Use `check` for the launch and handshake. After a supported handshake it opens
+one throwaway session in a fixed scratch folder to read the agent's model
+option, then deletes it (or closes it) where the agent advertises that. It never
+sends a prompt or infers sign-in from advertised auth methods. A failed probe
+only leaves the model list empty. The handler declares those model IDs, and
+`model_options` when there are any; each Turn applies the Thread's model and
+effort through the agent's model and thought-level options before its prompt.
+An empty value restores the session's starting value; an undeclared or refused
+value fails that Turn. To cancel `check`
 or `Agent::open`, resolve its cancellation future and await the result to observe
 cleanup. Dropping the wait also requests cleanup from the child supervisor, but
 does not report its result to the caller. On transport or protocol failure, shut
@@ -49,8 +56,8 @@ The prompt driver suppresses further output on cancellation. An append that
 already started retains its own receipt while ACP settles; a lost receipt is
 not permission to retry or claim Core finished. Tool calls get one declaration
 and one terminal result per ACP id. Permission requests without owner authority
-are refused. Stage-one checks negotiate only; they never start a session or
-send a prompt.
+are refused. Stage-one checks never send a prompt; their only session is the
+model probe above.
 
 `shellboy-acp-client [--shellboy PATH] -- PROGRAM [ARG ...]` is launched by
 Core, not run standalone. It uses two children of the matching Core executable,

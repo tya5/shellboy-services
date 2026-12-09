@@ -84,10 +84,15 @@ pub struct Check {
     pub exit: Option<ChildExit>,
     pub cancelled: bool,
     pub message: &'static str,
+    /// Model IDs the agent offered in a throwaway session, in its order.
+    pub models: Vec<String>,
 }
 
-/// Stage 1 only. The process is diagnostic-scoped; never create a session or prompt.
+/// Stage 1 only. The process is diagnostic-scoped. It never prompts; after a
+/// supported handshake it opens one throwaway session to read the offered
+/// models and deletes or closes it where the agent supports that.
 pub async fn check(launch: Launch<'_>, cancel: impl Future<Output = ()>) -> Check {
+    let mut cancel = std::pin::pin!(cancel);
     let mut check = Check {
         launchable: false,
         version_ok: false,
@@ -98,6 +103,7 @@ pub async fn check(launch: Launch<'_>, cancel: impl Future<Output = ()>) -> Chec
         exit: None,
         cancelled: false,
         message: "Could not launch agent",
+        models: Vec::new(),
     };
     let mut wire = match Wire::spawn(launch, None) {
         Ok(wire) => wire,
@@ -111,7 +117,7 @@ pub async fn check(launch: Launch<'_>, cancel: impl Future<Output = ()>) -> Chec
         check.message = "Agent handshake failed";
         let handshake = tokio::select! {
             biased;
-            () = cancel => {
+            () = &mut cancel => {
                 check.cancelled = true;
                 check.message = "Agent diagnostic cancelled";
                 None
@@ -120,12 +126,25 @@ pub async fn check(launch: Launch<'_>, cancel: impl Future<Output = ()>) -> Chec
         };
         if let Some(handshake) = handshake {
             check.version_ok = handshake.version == 1;
-            check.capabilities = Some(handshake.capabilities);
             check.message = if check.version_ok {
                 "Agent handshake complete"
             } else {
                 "Unsupported agent protocol version"
             };
+            if check.version_ok {
+                // A failed probe leaves the list empty; the handshake result stands.
+                tokio::select! {
+                    biased;
+                    () = &mut cancel => {
+                        check.cancelled = true;
+                        check.message = "Agent diagnostic cancelled";
+                    }
+                    models = probe_models(&mut wire, &handshake.capabilities) => {
+                        check.models = models.unwrap_or_default();
+                    }
+                };
+            }
+            check.capabilities = Some(handshake.capabilities);
         }
         check.exit = wire.shutdown().await.ok();
         let cleaned = check.exit.is_some();
@@ -135,6 +154,69 @@ pub async fn check(launch: Launch<'_>, cancel: impl Future<Output = ()>) -> Chec
         }
     }
     check
+}
+
+/// Opens a throwaway session in one fixed scratch folder and reads the model
+/// option's values. The session is never prompted.
+async fn probe_models(wire: &mut Wire, capabilities: &Value) -> io::Result<Vec<String>> {
+    let folder = std::env::temp_dir().join("shellboy-acp-probe");
+    std::fs::create_dir_all(&folder)?;
+    let cwd = folder
+        .to_str()
+        .filter(|_| folder.is_absolute())
+        .ok_or_else(|| invalid("Probe folder must be absolute UTF-8"))?
+        .to_owned();
+    let reply = exchange(wire, "session/new", json!({"cwd":cwd, "mcpServers":[]})).await?;
+    let session = text(&reply, "sessionId")?.to_owned();
+    let models = offered_models(reply.get("configOptions"));
+    let end = &capabilities["sessionCapabilities"];
+    let method = if end["delete"].is_object() {
+        Some("session/delete")
+    } else if end["close"].is_object() {
+        Some("session/close")
+    } else {
+        None
+    };
+    if let Some(method) = method {
+        // The list is already read; a refused cleanup does not change it.
+        let _ = exchange(wire, method, json!({"sessionId":session})).await;
+    }
+    Ok(models)
+}
+
+/// One request and its response, refusing agent-initiated requests meanwhile.
+async fn exchange(wire: &mut Wire, method: &str, params: Value) -> io::Result<Value> {
+    let id = wire.request(method, params)?;
+    loop {
+        let frame = wire.receive().await?;
+        if let Some(reply) = response(&frame, id) {
+            return reply.cloned();
+        }
+        wire.refuse_request(&frame)?;
+    }
+}
+
+/// The values of the model select option, in order, including grouped values.
+fn offered_models(options: Option<&Value>) -> Vec<String> {
+    let mut models = Vec::new();
+    let Some(option) = options
+        .and_then(Value::as_array)
+        .and_then(|options| options.iter().find(|option| option["category"] == "model"))
+    else {
+        return models;
+    };
+    for entry in option["options"].as_array().into_iter().flatten() {
+        let values = match entry["options"].as_array() {
+            Some(group) => group.iter().collect(),
+            None => vec![entry],
+        };
+        for value in values.into_iter().filter_map(|item| item["value"].as_str()) {
+            if !value.is_empty() && !models.iter().any(|known| known == value) {
+                models.push(value.to_owned());
+            }
+        }
+    }
+    models
 }
 
 async fn initialize(wire: &mut Wire) -> io::Result<Handshake> {
