@@ -215,7 +215,7 @@ async fn startup_refusal_waits_for_peer_exit() {
 }
 
 #[tokio::test]
-async fn check_reports_handshake_after_peer_exit_without_session_or_prompt() {
+async fn check_reports_handshake_and_models_after_peer_exit_without_prompt() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("audit.jsonl");
@@ -229,12 +229,14 @@ async fn check_reports_handshake_after_peer_exit_without_session_or_prompt() {
         let observed = audit(&path);
         assert!(observed.contains(&json!({"method":"initialize"})));
         assert_eq!(observed.last(), Some(&json!({"eof":true})));
-        assert!(
-            !observed
-                .iter()
-                .filter_map(|entry| entry["method"].as_str())
-                .any(|method| method.starts_with("session/"))
-        );
+        let methods: Vec<_> = observed
+            .iter()
+            .filter_map(|entry| entry["method"].as_str())
+            .filter(|method| method.starts_with("session/"))
+            .collect();
+        // One throwaway session to read models; the fixture offers no cleanup method.
+        assert_eq!(methods, ["session/new"]);
+        assert_eq!(result.models, ["fake-small", "fake-large"]);
 
         let fixture = Fixture::new("bad-exit").with_script(
             &dir.path().join("exit.json"),

@@ -222,6 +222,9 @@ pub struct Capabilities {
     pub rewind: bool,
     pub branch: bool,
     pub model_options: bool,
+    /// Selectable model IDs, in the agent's order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
     pub mid_turn_input: bool,
 }
 
@@ -310,6 +313,9 @@ pub async fn run_check(
                 .as_ref()
                 .and_then(|caps| caps["loadSession"].as_bool())
                 == Some(true),
+        // Turns apply the Thread's model through the agent's own option.
+        model_options: !check.models.is_empty(),
+        models: check.models,
         ..Capabilities::default()
     };
     let outcome = owner
