@@ -62,7 +62,6 @@ def launch_probe(core, protocol):
     error = reply.get("error") or {}
     assert relay.returncode == 0 and not reply["ok"] and error.get("code") == "invalid_state"
     assert reply["operation_id"].partition(":")[2] == operation
-    assert "request_may_have_been_applied" not in (error.get("details") or {})
 
 
 def smoke(core, handler, root):
@@ -149,8 +148,9 @@ def smoke(core, handler, root):
                 assert report["protocol_supported"] and report["auth"] == "unknown", report
                 assert report["capabilities"] == dict(
                     resume=advertised, cwd_change=False, rewind=False, branch=False,
-                    model_options=False, mid_turn_input=False), report
-            assert "session/" not in audit.read_text(), "Stage one must not open a session"
+                    model_options=True, models=["fake-small", "fake-large"], mid_turn_input=False), report
+            catalog = [row for row in audit_rows() if (row.get("method") or "").startswith("session/")]
+            assert [row["method"] for row in catalog] == ["session/new", "session/delete"] * 2, catalog
 
             call(*edit, refusal="agent_capability_unsupported")
             start = len(audit_rows())
@@ -163,7 +163,7 @@ def smoke(core, handler, root):
             for thread in (first, call("thread", "create")["thread_id"]):
                 completed_prompt(thread)
                 completed_prompt(thread)
-            methods = [row.get("method") for row in audit_rows()]
+            methods = [row.get("method") for row in audit_rows()[start:]]
             assert methods.count("session/new") == 4 and "session/load" not in methods, methods
 
             for cancelled_thread in (thread, call("thread", "create")["thread_id"]):

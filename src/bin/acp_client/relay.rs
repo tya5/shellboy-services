@@ -208,17 +208,7 @@ impl Client {
             && let Some(error) = response.error.as_ref()
             && let Some(code) = error["code"].as_str()
             && let Some(may_have_been_applied) =
-                match error["details"].get("request_may_have_been_applied") {
-                    Some(evidence) => evidence.as_bool(),
-                    // Core's process-issue state checks reject before issuing an origin.
-                    None if issue
-                        && code == "invalid_state"
-                        && qualified_matches(&response.operation_id, &id) =>
-                    {
-                        Some(false)
-                    }
-                    None => None,
-                }
+                error["details"]["request_may_have_been_applied"].as_bool()
         {
             let launch_id = error["details"]["launch_id"].as_str();
             if error["details"]["operation_id"]
@@ -538,9 +528,13 @@ mod tests {
             let client = Client::scripted(directory.path(), r#"
 import json, sys
 request = json.loads(sys.stdin.readline())
-assert request['command'] == 'agent.process.issue'
-with open('seen', 'w') as witness:
-    json.dump([request['operation_id'], request['args']['launch_id']], witness)
+if request['command'] == 'agent.process.issue':
+    with open('seen', 'w') as witness:
+        json.dump([request['operation_id'], request['args']['launch_id']], witness)
+else:
+    assert request['command'] == 'agent.turn.wait'
+    print(json.dumps(dict(ok=True, protocol_version=request['protocol_version'],
+        operation_id='fixture.0:'+request['operation_id'], result=dict(kind='timeout'))), flush=True)
 "#)?;
             let grant = serde_json::from_value(json!({"attempt_id":"fixture","thread_id":"thread",
                 "run_id":"run","turn_id":"turn","cwd":directory.path(),"input":[],"attachments":[]}))?;
@@ -549,7 +543,7 @@ with open('seen', 'w') as witness:
             let seen: [String; 2] = serde_json::from_slice(&std::fs::read(directory.path().join("seen"))?)?;
             assert_eq!([&lost.operation, &lost.launch], [&seen[0], &seen[1]]);
             assert!(!lost.operation.contains(':') && !lost.launch.contains(':'));
-            assert!(matches!(*client.writes.lock().await, Lane::Empty));
+            assert!(matches!(client.wait(None).await?, Work::Timeout));
             Ok(())
         }).await?
     }
