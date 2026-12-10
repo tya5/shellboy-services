@@ -1,6 +1,8 @@
 //! One ACP session per Thread; the relay coordinator will own settlement and routing.
 
-use super::{CoreRefusal, FinishReply, HandlerClient, Outcome, TurnGrant, refuse_turn, run_prompt};
+use super::{
+    CoreRefusal, FinishReply, HandlerClient, Outcome, TurnGrant, drive_prompt, refuse_turn,
+};
 use crate::acp_client::{Agent, Launch, PermissionPolicy};
 use std::{ffi::OsString, io, path::PathBuf, sync::Arc};
 use tokio::sync::{Notify, oneshot};
@@ -156,13 +158,16 @@ pub async fn turn(
                 }
             }
         };
-        let applied = tokio::select! {
+        let start = tokio::select! {
             biased;
             _ = &mut cancel => None,
-            result = session.agent.apply_selections(grant.model.as_deref(), grant.effort.as_deref()) => Some(result),
+            result = async {
+                session.agent.hold_selected_prompt(prompt.clone(), grant.model.clone(), grant.effort.clone())?;
+                session.agent.start_next().await
+            } => Some(result),
         };
-        match applied {
-            Some(Ok(())) => {}
+        match start {
+            Some(Ok(true)) => {}
             // Only a transport closure can justify replacing an unprompted session.
             Some(Err(error))
                 if reusing
@@ -176,21 +181,15 @@ pub async fn turn(
                 session.shutdown().await?;
                 continue;
             }
-            Some(Err(_)) | None => {
+            Some(Ok(false) | Err(_)) | None => {
                 session.shutdown().await?;
                 refuse_turn(&*owner, &grant.attempt_id).await?;
                 return Ok(None);
             }
         }
-        let result = run_prompt(
-            &*owner,
-            &mut session.agent,
-            &grant.attempt_id,
-            prompt.clone(),
-            async {
-                let _ = (&mut cancel).await;
-            },
-        )
+        let result = drive_prompt(&*owner, &mut session.agent, &grant.attempt_id, async {
+            let _ = (&mut cancel).await;
+        })
         .await;
         if reusing
             && result
@@ -425,37 +424,36 @@ mod tests {
             let config = AgentCommand { argv: fixture.launch().argv.to_vec(), env: fixture.launch().env.to_vec() };
             let owner = Arc::new(FakeOwner::default());
             let grant = |attempt: &str, session: Option<&str>, model: &str| serde_json::from_value(json!({
-                "attempt_id":attempt,"thread_id":"A","run_id":"run","turn_id":"turn","cwd":fixture.cwd,"model":model,
-                "backend_session":session,"input":[{"content":[{"type":"input_text","text":"identity"}]}],"attachments":[]
+                "attempt_id":attempt,"thread_id":"A","run_id":"run","turn_id":"turn","cwd":fixture.cwd,"model":model,"effort": (model == "fake-large").then_some("high"),
+                "backend_session":session,"input":[{"content":[{"type":"input_text","text":attempt}]}],"attachments":[]
             })).unwrap();
-            let models = || audit(&path).iter().filter_map(|row| row["set_model"].as_str().map(str::to_owned)).collect::<Vec<_>>();
+            let prompts = |path: &std::path::Path| audit(path).into_iter().filter_map(|row| {
+                Some((row["prompt"].as_str()?.to_owned(), row["model"].as_str()?.to_owned(), row["effort"].as_str()?.to_owned()))
+            }).collect::<Vec<_>>();
+            let expected = |turn: &str, model: &str, effort: &str| (turn.to_owned(), model.to_owned(), effort.to_owned());
             let (_a, cancel) = oneshot::channel();
             let first = turn(owner.clone(), &config, grant("large", None, "fake-large"), None, cancel, Arc::new(Notify::new())).await.unwrap().unwrap();
             let session = first.agent.session_id.clone();
-            assert_eq!(models(), ["fake-large"]);
             let (_b, cancel) = oneshot::channel();
             let same = turn(owner.clone(), &config, grant("same", Some(&session), "fake-large"), Some(first), cancel, Arc::new(Notify::new())).await.unwrap().unwrap();
-            assert_eq!(models(), ["fake-large"]);
             let (_c, cancel) = oneshot::channel();
             let restored = turn(owner.clone(), &config, grant("default", Some(&session), ""), Some(same), cancel, Arc::new(Notify::new())).await.unwrap().unwrap();
-            assert_eq!(models(), ["fake-large", "fake-small"]);
             let (_d, cancel) = oneshot::channel();
             let refused = turn(owner.clone(), &config, grant("unknown", Some(&session), "not-offered"), Some(restored), cancel, Arc::new(Notify::new())).await.unwrap();
             assert!(refused.is_none());
             let rows = audit(&path);
-            assert_eq!(models(), ["fake-large", "fake-small"]);
             assert_eq!(rows.iter().filter(|row| row["method"] == "session/load").count(), 0);
-            assert_eq!(rows.iter().filter(|row| row["method"] == "session/prompt").count(), 3);
+            assert_eq!(prompts(&path), [expected("large", "fake-large", "high"), expected("same", "fake-large", "high"), expected("default", "fake-small", "low")]);
             let outcomes: Vec<_> = owner.finishes.lock().unwrap().iter().map(|(_, outcome, _)| *outcome).collect();
             assert_eq!(outcomes, [Outcome::Completed, Outcome::Completed, Outcome::Completed, Outcome::Failed]);
-            for (mode, next_model, expected_sets, expected_prompts) in [
-                ("changeSelection", "fake-large", 2, 2),
-                ("withdrawDefault", "", 1, 1),
+            for (mode, next_model, succeeds) in [
+                ("changeSelection", "fake-large", true),
+                ("withdrawDefault", "", false),
             ] {
                 let path = root.path().join(format!("{mode}.audit"));
                 let fixture = Fixture::new("unused").with_audit(&path).with_script(
                     &root.path().join(format!("{mode}.json")),
-                    json!({"prompts":{"identity":[{"thread_identity":true}]}, (mode):true}),
+                    json!({"prompts":{}, "selectionWitness":true, (mode):true}),
                 );
                 let config = AgentCommand { argv: fixture.launch().argv.to_vec(), env: fixture.launch().env.to_vec() };
                 let owner = Arc::new(FakeOwner::default());
@@ -464,17 +462,18 @@ mod tests {
                 let session = first.agent.session_id.clone();
                 let (_b, cancel) = oneshot::channel();
                 let result = turn(owner.clone(), &config, grant("next", Some(&session), next_model), Some(first), cancel, Arc::new(Notify::new())).await.unwrap();
-                assert_eq!(result.is_some(), expected_prompts == 2, "{mode}");
+                assert_eq!(result.is_some(), succeeds, "{mode}");
                 let rows = audit(&path);
-                assert_eq!(rows.iter().filter(|row| row["set_model"] == "fake-large").count(), expected_sets, "{mode}");
-                assert_eq!(rows.iter().filter(|row| row["method"] == "session/prompt").count(), expected_prompts, "{mode}");
+                let mut received = vec![expected("first", "fake-large", "high")];
+                if succeeds { received.push(expected("next", "fake-large", "high")); }
+                assert_eq!(prompts(&path), received, "{mode}");
                 assert_eq!(rows.iter().filter(|row| row["method"] == "initialize").count(), 1, "{mode}");
             }
-            for failure in ["refuseSelection", "substituteSelection"] {
+            for failure in ["refuseSelection", "substituteSelection", "invalidateModelOnEffort"] {
                 let path = root.path().join(format!("{failure}.audit"));
                 let fixture = Fixture::new("unused").with_audit(&path).with_script(
                     &root.path().join(format!("{failure}.json")),
-                    json!({"prompts":{"identity":[{"thread_identity":true}]}, (failure):true}),
+                    json!({"prompts":{}, "selectionWitness":true, (failure):true}),
                 );
                 let config = AgentCommand { argv: fixture.launch().argv.to_vec(), env: fixture.launch().env.to_vec() };
                 let owner = Arc::new(FakeOwner::default());
@@ -485,9 +484,8 @@ mod tests {
                 let result = turn(owner.clone(), &config, grant("refused", Some(&session), "fake-large"), Some(first), cancel, Arc::new(Notify::new())).await.unwrap();
                 assert!(result.is_none(), "{failure}");
                 let rows = audit(&path);
-                for method in ["initialize", "session/set_config_option", "session/prompt"] {
-                    assert_eq!(rows.iter().filter(|row| row["method"] == method).count(), 1, "{failure}: {method}");
-                }
+                assert_eq!(rows.iter().filter(|row| row["method"] == "initialize").count(), 1);
+                assert_eq!(prompts(&path), [expected("first", "fake-small", "low")], "{failure}");
                 assert_eq!(owner.finishes.lock().unwrap().last().unwrap().1, Outcome::Failed);
             }
 

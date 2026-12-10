@@ -51,7 +51,9 @@ Recipes are instructions, not installers or a registry. They do not grant permis
 
 To delegate a Thread to a local ACP agent, see the development guide for
 [`shellboy-acp-client`](docs/acp-client.md). This is separate from the editor
-bridge and is not listed as an available release asset.
+bridge and is not listed as an available release asset. Stage one probes one
+disposable catalogue session, never a Thread session or a prompt; the child
+supervisor owns best-effort cleanup.
 
 To join a Shellboy team from an existing interactive terminal, see the terminal agent guide bundled with Core (`shellboy docs get --id shellboy/external-agent`); it is not a Services recipe or release asset.
 

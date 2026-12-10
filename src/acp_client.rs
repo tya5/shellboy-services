@@ -354,6 +354,12 @@ struct Active {
     approval: Option<PendingApproval>,
 }
 
+struct HeldPrompt {
+    text: String,
+    model: Option<String>,
+    effort: Option<String>,
+}
+
 /// The caller owns one instance per Thread. It alone drives reads and writes.
 /// Control methods enqueue frames; `next_event` pumps both pipes and may be
 /// raced with control input. After an I/O or protocol error, shut down the agent.
@@ -365,7 +371,7 @@ pub struct Agent {
     /// The options as the session started, so an empty selection restores them.
     initial_options: Vec<Value>,
     policy: PermissionPolicy,
-    pending: VecDeque<String>,
+    pending: VecDeque<HeldPrompt>,
     active: Option<Active>,
     approval_serial: u64,
 }
@@ -443,22 +449,6 @@ impl Agent {
         Ok(true)
     }
 
-    async fn accept_pending_updates(&mut self) -> io::Result<()> {
-        // No wait for an idle peer. Limit immediately readable frames so a
-        // chatty peer cannot defer a prompt indefinitely.
-        for _ in 0..256 {
-            let frame = tokio::select! {
-                biased;
-                frame = self.wire.receive() => frame?,
-                () = std::future::ready(()) => return Ok(()),
-            };
-            if !self.apply_config_update(&frame)? {
-                self.wire.refuse_request(&frame)?;
-            }
-        }
-        Err(invalid("Too many pending agent updates"))
-    }
-
     /// Sets one declared session option between prompts. The agent validates the
     /// value; a refusal is an error, never a silent substitution.
     async fn set_option(&mut self, category: &str, config_id: &str, value: &str) -> io::Result<()> {
@@ -475,14 +465,14 @@ impl Agent {
                 let options = reply?["configOptions"]
                     .as_array()
                     .ok_or_else(|| invalid("Agent did not confirm the requested option"))?;
-                if !select_option(options, category).is_some_and(|option| {
+                self.config_options = options.clone();
+                if !select_option(&self.config_options, category).is_some_and(|option| {
                     option.id == config_id
                         && option.current == value
                         && option.values.contains(&value)
                 }) {
                     return Err(invalid("Agent did not confirm the requested option"));
                 }
-                self.config_options = options.clone();
                 return Ok(());
             }
             if !self.apply_config_update(&frame)? {
@@ -491,12 +481,11 @@ impl Agent {
         }
     }
 
-    pub(super) async fn apply_selections(
+    async fn confirm_selections(
         &mut self,
         model: Option<&str>,
         effort: Option<&str>,
     ) -> io::Result<()> {
-        self.accept_pending_updates().await?;
         let mut applied = Vec::new();
         for (category, chosen) in [("model", model), ("thought_level", effort)] {
             let option = select_option(&self.config_options, category);
@@ -511,12 +500,10 @@ impl Agent {
                 .filter(|option| option.values.contains(&target))
                 .ok_or_else(|| invalid("Agent does not declare the requested option"))?;
             let (id, target) = (option.id.to_owned(), target.to_owned());
-            if option.current != target {
-                self.set_option(category, &id, &target).await?;
-            }
+            // A cached match is not confirmation for the pending prompt.
+            self.set_option(category, &id, &target).await?;
             applied.push((category, id, target));
         }
-        self.accept_pending_updates().await?;
         if applied.iter().any(|(category, id, value)| {
             !select_option(&self.config_options, category).is_some_and(|option| {
                 option.id == id
@@ -530,23 +517,43 @@ impl Agent {
     }
 
     pub fn hold_prompt(&mut self, text: String) -> io::Result<()> {
+        self.hold_selected_prompt(text, None, None)
+    }
+
+    fn hold_selected_prompt(
+        &mut self,
+        text: String,
+        model: Option<String>,
+        effort: Option<String>,
+    ) -> io::Result<()> {
         if text.len() > MAX_PROMPT_BYTES || self.pending.len() >= MAX_PENDING {
             return Err(invalid("Agent prompt queue limit exceeded"));
         }
-        self.pending.push_back(text);
+        self.pending.push_back(HeldPrompt {
+            text,
+            model,
+            effort,
+        });
         Ok(())
     }
 
     /// Reserves a held prompt only once the prior prompt has settled. Wire owns
     /// the distinction between a reservation and a write that has started.
     /// The caller decides when it is ready to dispatch (e.g. after settlement).
-    pub fn start_next(&mut self) -> io::Result<bool> {
+    pub async fn start_next(&mut self) -> io::Result<bool> {
         if self.active.is_some() {
             return Ok(false);
         }
-        let Some(text) = self.pending.pop_front() else {
+        let Some(HeldPrompt {
+            text,
+            model,
+            effort,
+        }) = self.pending.pop_front()
+        else {
             return Ok(false);
         };
+        self.confirm_selections(model.as_deref(), effort.as_deref())
+            .await?;
         let id = self.wire.request(
             "session/prompt",
             json!({
