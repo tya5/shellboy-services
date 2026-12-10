@@ -215,6 +215,30 @@ async fn startup_refusal_waits_for_peer_exit() {
 }
 
 #[tokio::test]
+async fn check_keeps_acquired_catalog_when_cleanup_write_cannot_finish() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let fixture = Fixture::new("diagnostic").with_audit(&path).with_script(
+            &dir.path().join("blocked.json"),
+            json!({"prompts":{}, "blockCleanupWrite":true}),
+        );
+        // Nothing cancels the diagnostic; only the supervisor can release it.
+        let result = check(fixture.launch(), pending()).await;
+        assert!(result.launchable && result.version_ok && !result.cancelled);
+        assert_eq!(result.models, ["fake-small", "fake-large"]);
+        assert_eq!(result.cleanup_ok, Some(true));
+        assert!(result.exit.unwrap().termination_requested);
+        assert_eq!(
+            audit(&path).last(),
+            Some(&json!({"catalog_sent_and_stdin_not_read":true}))
+        );
+    })
+    .await
+    .expect("diagnostic shutdown watchdog");
+}
+
+#[tokio::test]
 async fn check_reports_handshake_and_models_after_peer_exit_without_prompt() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let dir = tempfile::tempdir().unwrap();

@@ -116,6 +116,7 @@ pub async fn check(launch: Launch<'_>, cancel: impl Future<Output = ()>) -> Chec
         check.launchable = true;
         check.message = "Agent handshake failed";
         let scratch;
+        let mut cleanup_queued = false;
         let handshake = tokio::select! {
             biased;
             () = &mut cancel => {
@@ -146,18 +147,18 @@ pub async fn check(launch: Launch<'_>, cancel: impl Future<Output = ()>) -> Chec
                     catalog = async { probe_models(&mut wire, scratch.as_ref().map_err(|_| invalid("Cannot open probe folder"))?.path()).await } => {
                         if let Ok((session, models)) = catalog {
                             check.models = models;
-                            tokio::select! {
-                                biased;
-                                () = &mut cancel => {}
-                                () = send_probe_cleanup(&mut wire, &handshake.capabilities, session) => {}
-                            }
+                            cleanup_queued = queue_probe_cleanup(&mut wire, &handshake.capabilities, session);
                         }
                     }
                 };
             }
             check.capabilities = Some(handshake.capabilities);
         }
-        check.exit = wire.shutdown().await.ok();
+        check.exit = if cleanup_queued {
+            wire.shutdown_with_cleanup().await.ok()
+        } else {
+            wire.shutdown().await.ok()
+        };
         let cleaned = check.exit.is_some();
         check.cleanup_ok = Some(cleaned);
         if !cleaned {
@@ -188,7 +189,7 @@ async fn probe_models(wire: &mut Wire, folder: &Path) -> io::Result<(String, Vec
     Ok((session, models))
 }
 
-async fn send_probe_cleanup(wire: &mut Wire, capabilities: &Value, session: String) {
+fn queue_probe_cleanup(wire: &mut Wire, capabilities: &Value, session: String) -> bool {
     let end = &capabilities["sessionCapabilities"];
     let method = if end["delete"].is_object() {
         Some("session/delete")
@@ -197,12 +198,7 @@ async fn send_probe_cleanup(wire: &mut Wire, capabilities: &Value, session: Stri
     } else {
         None
     };
-    if let Some(method) = method
-        && wire.request(method, json!({"sessionId":session})).is_ok()
-    {
-        // Best effort: flush the request, never wait for an optional reply.
-        let _ = wire.flush_requests().await;
-    }
+    method.is_some_and(|method| wire.request(method, json!({"sessionId":session})).is_ok())
 }
 
 /// One request and its response, refusing agent-initiated requests meanwhile.
@@ -365,9 +361,9 @@ pub struct Agent {
     wire: Wire,
     pub handshake: Handshake,
     pub session_id: String,
-    pub config_options: Vec<Value>,
+    config_options: Vec<Value>,
     /// The options as the session started, so an empty selection restores them.
-    pub initial_options: Vec<Value>,
+    initial_options: Vec<Value>,
     policy: PermissionPolicy,
     pending: VecDeque<String>,
     active: Option<Active>,
@@ -430,6 +426,39 @@ impl Agent {
         self.wire.shutdown().await
     }
 
+    fn apply_config_update(&mut self, frame: &Value) -> io::Result<bool> {
+        let params = &frame["params"];
+        let update = &params["update"];
+        if frame.get("id").is_some()
+            || frame["method"] != "session/update"
+            || params["sessionId"] != self.session_id
+            || update["sessionUpdate"] != "config_option_update"
+        {
+            return Ok(false);
+        }
+        self.config_options = update["configOptions"]
+            .as_array()
+            .ok_or_else(|| invalid("Invalid agent option declaration"))?
+            .clone();
+        Ok(true)
+    }
+
+    async fn accept_pending_updates(&mut self) -> io::Result<()> {
+        // No wait for an idle peer. Limit immediately readable frames so a
+        // chatty peer cannot defer a prompt indefinitely.
+        for _ in 0..256 {
+            let frame = tokio::select! {
+                biased;
+                frame = self.wire.receive() => frame?,
+                () = std::future::ready(()) => return Ok(()),
+            };
+            if !self.apply_config_update(&frame)? {
+                self.wire.refuse_request(&frame)?;
+            }
+        }
+        Err(invalid("Too many pending agent updates"))
+    }
+
     /// Sets one declared session option between prompts. The agent validates the
     /// value; a refusal is an error, never a silent substitution.
     async fn set_option(&mut self, category: &str, config_id: &str, value: &str) -> io::Result<()> {
@@ -456,8 +485,9 @@ impl Agent {
                 self.config_options = options.clone();
                 return Ok(());
             }
-            // Option-change notifications carry no prompt output.
-            self.wire.refuse_request(&frame)?;
+            if !self.apply_config_update(&frame)? {
+                self.wire.refuse_request(&frame)?;
+            }
         }
     }
 
@@ -466,19 +496,14 @@ impl Agent {
         model: Option<&str>,
         effort: Option<&str>,
     ) -> io::Result<()> {
+        self.accept_pending_updates().await?;
         let mut applied = Vec::new();
         for (category, chosen) in [("model", model), ("thought_level", effort)] {
             let option = select_option(&self.config_options, category);
             let explicit = chosen.filter(|value| !value.is_empty());
             let starting =
                 select_option(&self.initial_options, category).map(|option| option.current);
-            let target = explicit.or_else(|| {
-                starting.filter(|value| {
-                    option
-                        .as_ref()
-                        .is_some_and(|option| option.values.contains(value))
-                })
-            });
+            let target = explicit.or(starting);
             let Some(target) = target else {
                 continue;
             };
@@ -491,6 +516,7 @@ impl Agent {
             }
             applied.push((category, id, target));
         }
+        self.accept_pending_updates().await?;
         if applied.iter().any(|(category, id, value)| {
             !select_option(&self.config_options, category).is_some_and(|option| {
                 option.id == id
@@ -613,12 +639,13 @@ impl Agent {
                 self.active = None;
                 return Ok(Event::Finished { reason });
             }
+            let running = active.phase == PromptPhase::Running;
+            if self.apply_config_update(&frame)? {
+                continue;
+            }
             let params = &frame["params"];
             match frame["method"].as_str() {
-                Some("session/update")
-                    if params["sessionId"] == self.session_id
-                        && active.phase == PromptPhase::Running =>
-                {
+                Some("session/update") if params["sessionId"] == self.session_id && running => {
                     if let Some(event) = map_update(&params["update"])? {
                         return Ok(event);
                     }

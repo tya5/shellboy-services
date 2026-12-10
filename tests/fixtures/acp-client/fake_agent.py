@@ -105,6 +105,14 @@ class Agent:
                         print(request, file=stream)
                 return
         del self.active[session]
+        if self.script.get("changeSelection") and not getattr(self, "selection_changed", False):
+            self.selection_changed = True
+            self.sessions[session] = "fake-small"
+            update(session, {"sessionUpdate": "config_option_update", "configOptions": options("fake-small")})
+        if self.script.get("withdrawDefault"):
+            declaration = options(self.sessions[session])
+            declaration[0]["options"] = [item for item in declaration[0]["options"] if item["value"] != "fake-small"]
+            update(session, {"sessionUpdate": "config_option_update", "configOptions": declaration})
         result(request, stopReason="end_turn")
 
     def cancel(self, session):
@@ -167,9 +175,13 @@ class Agent:
             error(request, -32600, "Initialize first")
         elif method == "session/new":
             self.serial += 1
-            session = f"fake-session-{self.serial}"
+            session = "s" * (900 * 1024) if self.script.get("blockCleanupWrite") else f"fake-session-{self.serial}"
             self.sessions[session] = "fake-small"
             result(request, sessionId=session, configOptions=options(self.sessions[session]))
+            if self.script.get("blockCleanupWrite"):
+                audit({"catalog_sent_and_stdin_not_read": True})
+                import threading
+                threading.Event().wait()
             if self.script.get("burstAfterNew") is True:
                 burst(session, 128, "user_message_chunk")
         elif method == "session/delete":
