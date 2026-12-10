@@ -234,8 +234,8 @@ async fn check_reports_handshake_and_models_after_peer_exit_without_prompt() {
             .filter_map(|entry| entry["method"].as_str())
             .filter(|method| method.starts_with("session/"))
             .collect();
-        // One throwaway session to read models; the fixture offers no cleanup method.
-        assert_eq!(methods, ["session/new"]);
+        // One unprompted catalog session, deleted via the advertised capability.
+        assert_eq!(methods, ["session/new", "session/delete"]);
         assert_eq!(result.models, ["fake-small", "fake-large"]);
 
         let fixture = Fixture::new("bad-exit").with_script(
