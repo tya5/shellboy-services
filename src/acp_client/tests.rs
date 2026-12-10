@@ -70,7 +70,7 @@ async fn ask_then_finish_before_dispatching_held_input() {
         let mut agent = fixture.open(None, PermissionPolicy::Ask).await;
         assert_eq!(agent.config_options[0]["category"], "model");
         agent.hold_prompt("scripted".into()).unwrap();
-        assert!(agent.start_next().unwrap());
+        assert!(agent.start_next().await.unwrap());
         let mut text = String::new();
         let mut call = None;
         let mut result = None;
@@ -89,7 +89,7 @@ async fn ask_then_finish_before_dispatching_held_input() {
                 } => {
                     assert_eq!(Some(tool.id), call);
                     agent.hold_prompt("identity".into()).unwrap();
-                    assert!(!agent.start_next().unwrap());
+                    assert!(!agent.start_next().await.unwrap());
                     assert!(agent.answer_permission(id + 1, None).is_err());
                     agent.answer_permission(id, Some(&choices[0].id)).unwrap();
                 }
@@ -103,7 +103,7 @@ async fn ask_then_finish_before_dispatching_held_input() {
         assert!(plan && call.is_some());
         assert_eq!(call, result);
         assert_eq!(text, "First last");
-        assert!(agent.start_next().unwrap());
+        assert!(agent.start_next().await.unwrap());
         assert!(
             matches!(agent.next_event().await.unwrap(), Event::TextDelta(s) if s == "thread-one")
         );
@@ -125,21 +125,21 @@ async fn load_cancel_and_allow_on_independent_threads() {
         let mut first = a.open(Some("saved-fixture-session"), PermissionPolicy::Allow).await;
         let mut second = b.open(None, PermissionPolicy::Allow).await;
         first.hold_prompt("quiet".into()).unwrap();
-        first.start_next().unwrap();
+        first.start_next().await.unwrap();
         first.hold_prompt("identity".into()).unwrap();
-        assert!(!first.start_next().unwrap());
+        assert!(!first.start_next().await.unwrap());
         second.hold_prompt("identity".into()).unwrap();
-        second.start_next().unwrap();
+        second.start_next().await.unwrap();
         assert!(matches!(second.next_event().await.unwrap(), Event::TextDelta(s) if s == "second-thread"));
         first.cancel().unwrap();
-        assert!(!first.start_next().unwrap());
+        assert!(!first.start_next().await.unwrap());
         assert!(matches!(first.next_event().await.unwrap(), Event::Finished { reason } if reason == "cancelled"));
-        first.start_next().unwrap();
+        first.start_next().await.unwrap();
         assert!(matches!(first.next_event().await.unwrap(), Event::TextDelta(s) if s == "first-thread"));
         assert!(matches!(first.next_event().await.unwrap(), Event::Finished { .. }));
         assert!(matches!(second.next_event().await.unwrap(), Event::Finished { .. }));
         first.hold_prompt("scripted".into()).unwrap();
-        first.start_next().unwrap();
+        first.start_next().await.unwrap();
         let mut allowed = false;
         loop {
             match first.next_event().await.unwrap() {
@@ -177,14 +177,14 @@ async fn prompt_and_cancel_progress_while_peer_fills_stdout() {
         }));
         let mut agent = fixture.open(None, PermissionPolicy::Ask).await;
         agent.hold_prompt(text).unwrap();
-        assert!(agent.start_next().unwrap());
+        assert!(agent.start_next().await.unwrap());
         // The peer cannot read the prompt (and emit the marker) until its pre-prompt burst drains.
         assert!(matches!(agent.next_event().await.unwrap(), Event::TextDelta(text) if text == "active-marker"));
         agent.hold_prompt("follow-up".into()).unwrap();
         agent.cancel().unwrap();
-        assert!(!agent.start_next().unwrap());
+        assert!(!agent.start_next().await.unwrap());
         assert!(matches!(agent.next_event().await.unwrap(), Event::Finished { reason } if reason == "cancelled"));
-        assert!(agent.start_next().unwrap());
+        assert!(agent.start_next().await.unwrap());
         assert!(matches!(agent.next_event().await.unwrap(), Event::TextDelta(s) if s == "active-marker"));
         assert!(matches!(agent.next_event().await.unwrap(), Event::Finished { reason } if reason == "end_turn"));
         agent.shutdown().await.unwrap();
@@ -298,12 +298,12 @@ async fn cancel_before_send_retires_prompt_without_wire_work() {
         let fixture = Fixture::new("follow-up").with_audit(&path);
         let mut agent = fixture.open(None, PermissionPolicy::Ask).await;
         agent.hold_prompt("scripted".into()).unwrap();
-        assert!(agent.start_next().unwrap());
+        assert!(agent.start_next().await.unwrap());
         agent.hold_prompt("identity".into()).unwrap();
         agent.cancel().unwrap();
-        assert!(!agent.start_next().unwrap());
+        assert!(!agent.start_next().await.unwrap());
         assert!(matches!(agent.next_event().await.unwrap(), Event::Finished { reason } if reason == "cancelled"));
-        assert!(agent.start_next().unwrap());
+        assert!(agent.start_next().await.unwrap());
         assert!(matches!(agent.next_event().await.unwrap(), Event::TextDelta(text) if text == "follow-up"));
         assert!(matches!(agent.next_event().await.unwrap(), Event::Finished { reason } if reason == "end_turn"));
         agent.shutdown().await.unwrap();

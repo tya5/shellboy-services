@@ -68,15 +68,16 @@ the same config workflow.
 
 1. **Check connection** is stage one. With the intended owner running, use
    `shellboy connection test --connection local_agent`. It launches the
-   configured executable and negotiates ACP without opening a Thread session
-   or sending a prompt. Authentication is reported as `unknown` in this
+   configured executable and opens one disposable catalogue session, never a
+   Thread session or a prompt. The child supervisor owns best-effort cleanup.
+   Authentication is reported as `unknown` in this
    implementation. Resume is reported only if the agent advertises
    `loadSession`. A pass is not proof that the agent can answer.
 2. **Try a reply** is an explicit `shellboy connection test --connection
    local_agent --try-reply`. It sends one small owner-provided prompt in a new,
    disposable session outside Thread History. It may consume provider quota.
-   Stage one never starts it automatically. An uncertain disposition is not
-   a failure receipt and is never retried automatically.
+   An uncertain disposition is not a failure receipt and is never retried
+   automatically.
 
 ## Usage and the agent's shell
 

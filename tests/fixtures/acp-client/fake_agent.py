@@ -68,11 +68,23 @@ class Agent:
     def __init__(self, script):
         self.script = script
         self.sessions = {}
+        self.efforts = {}
+        self.withdrawn_default = set()
         self.active = {}
         self.permissions = {}
         self.serial = 0
         self.initialized = False
         self.lifetime = None
+
+    def declarations(self, session):
+        values = options(self.sessions[session])
+        if session in self.withdrawn_default:
+            values[0]["options"] = [item for item in values[0]["options"] if item["value"] != "fake-small"]
+        if self.script.get("selectionWitness"):
+            values.append({"id": "effort", "name": "Effort", "category": "thought_level", "type": "select",
+                           "currentValue": self.efforts.get(session, "low"),
+                           "options": [{"value": key, "name": key} for key in ("low", "high")]})
+        return values
 
     def advance(self, session):
         request, steps = self.active[session]
@@ -108,11 +120,10 @@ class Agent:
         if self.script.get("changeSelection") and not getattr(self, "selection_changed", False):
             self.selection_changed = True
             self.sessions[session] = "fake-small"
-            update(session, {"sessionUpdate": "config_option_update", "configOptions": options("fake-small")})
+            update(session, {"sessionUpdate": "config_option_update", "configOptions": self.declarations(session)})
         if self.script.get("withdrawDefault"):
-            declaration = options(self.sessions[session])
-            declaration[0]["options"] = [item for item in declaration[0]["options"] if item["value"] != "fake-small"]
-            update(session, {"sessionUpdate": "config_option_update", "configOptions": declaration})
+            self.withdrawn_default.add(session)
+            update(session, {"sessionUpdate": "config_option_update", "configOptions": self.declarations(session)})
         result(request, stopReason="end_turn")
 
     def cancel(self, session):
@@ -177,7 +188,7 @@ class Agent:
             self.serial += 1
             session = "s" * (900 * 1024) if self.script.get("blockCleanupWrite") else f"fake-session-{self.serial}"
             self.sessions[session] = "fake-small"
-            result(request, sessionId=session, configOptions=options(self.sessions[session]))
+            result(request, sessionId=session, configOptions=self.declarations(session))
             if self.script.get("blockCleanupWrite"):
                 audit({"catalog_sent_and_stdin_not_read": True})
                 import threading
@@ -203,22 +214,34 @@ class Agent:
                 self.sessions.setdefault(session, "fake-small")
                 for content in self.script.get("replay", []):
                     update(session, content)
-                result(request, configOptions=options(self.sessions[session]))
+                result(request, configOptions=self.declarations(session))
         elif method == "session/set_config_option":
-            model = params.get("value")
-            if session not in self.sessions or params.get("configId") != "model" or model not in MODELS:
-                error(request, -32602, "Unknown session or model option")
+            config = params.get("configId")
+            value = params.get("value")
+            offered = session in self.sessions and any(
+                declaration["id"] == config and any(item["value"] == value for item in declaration["options"])
+                for declaration in self.declarations(session)
+            )
+            if not offered:
+                error(request, -32602, "Unknown session or option")
             elif session in self.active:
                 error(request, -32602, "Session has an active prompt")
+            elif config == "model" and value == "fake-large" and self.script.get("refuseSelection"):
+                error(request, -32602, "Selection refused")
+            elif config == "model" and value == "fake-large" and self.script.get("substituteSelection"):
+                result(request, configOptions=self.declarations(session))
             else:
-                audit({"set_model": model})
-                if self.script.get("refuseSelection"):
-                    error(request, -32602, "Selection refused")
-                elif self.script.get("substituteSelection"):
-                    result(request, configOptions=options(self.sessions[session]))
+                if config == "model":
+                    self.sessions[session] = value
                 else:
-                    self.sessions[session] = model
-                    result(request, configOptions=options(model))
+                    self.efforts[session] = value
+                if config == "effort" and value == "high" and self.script.get("invalidateModelOnEffort"):
+                    self.sessions[session] = "fake-small"
+                if self.script.get("selectionWitness"):
+                    # Exercise a run of ordinary ordered notifications before the reply.
+                    for _ in range(257):
+                        update(session, {"sessionUpdate": "config_option_update", "configOptions": self.declarations(session)})
+                result(request, configOptions=self.declarations(session))
         elif method == "session/prompt":
             if session not in self.sessions or session in self.active:
                 error(request, -32602, "Unknown or busy session")
@@ -241,6 +264,9 @@ class Agent:
                 text = next((part for part in reversed(text.split("\n\n"))
                              if part in self.script["prompts"]), "")
             steps = self.script["prompts"].get(text)
+            if self.script.get("selectionWitness"):
+                audit({"prompt": text, "model": self.sessions[session], "effort": self.efforts.get(session, "low")})
+                steps = [{"thread_identity": True}]
             if steps is None:
 
                 error(request, -32602, "No script for prompt")

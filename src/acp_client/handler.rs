@@ -274,7 +274,8 @@ fn relay_cleanup_unconfirmed(error: &io::Error) -> bool {
         .is_some_and(|cause| cause.is::<RelayCleanupUnconfirmed>())
 }
 
-/// Stage one never opens a session or sends a prompt.
+/// Stage one opens one disposable catalogue session, never a Thread session
+/// or a prompt. The supervisor owns best-effort cleanup.
 pub async fn run_check(
     owner: &impl HandlerClient,
     operation: Option<&str>,
@@ -375,7 +376,7 @@ pub async fn run_reply_check(
     // terminal response is ambiguous, even if shutdown proves the child exited.
     let result = match agent.hold_prompt(prompt) {
         Err(_) => Some(false),
-        Ok(()) => match agent.start_next() {
+        Ok(()) => match agent.start_next().await {
             Ok(true) => drive_reply_check(&mut agent, &mut cancel).await.ok(),
             Ok(false) => Some(false),
             Err(_) => None,
@@ -487,9 +488,18 @@ pub async fn run_prompt(
         return Err(io::Error::other("Agent session already has a prompt"));
     }
     agent.hold_prompt(prompt)?;
-    if !agent.start_next()? {
+    if !agent.start_next().await? {
         return Err(io::Error::other("Agent prompt did not start"));
     }
+    drive_prompt(owner, agent, attempt, cancel).await
+}
+
+async fn drive_prompt(
+    owner: &impl HandlerClient,
+    agent: &mut Agent,
+    attempt: &str,
+    cancel: impl Future<Output = ()>,
+) -> io::Result<(FinishReply, Outcome)> {
     let mut cancel = std::pin::pin!(cancel);
     let mut tools = ToolProjection::default();
     let reason = 'prompt: loop {
