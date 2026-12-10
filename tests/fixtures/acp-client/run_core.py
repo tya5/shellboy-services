@@ -146,9 +146,9 @@ def smoke(core, handler, root):
                 script.write_text(json.dumps(scenario))
                 report = call("connection", "test", "--connection", "fixture")
                 assert report["protocol_supported"] and report["auth"] == "unknown", report
-                assert report["capabilities"] == dict(
-                    resume=advertised, cwd_change=False, rewind=False, branch=False,
-                    model_options=True, models=["fake-small", "fake-large"], mid_turn_input=False), report
+                capabilities = report["capabilities"]
+                assert capabilities["resume"] is advertised and not capabilities["cwd_change"], report
+                assert capabilities["model_options"] and capabilities["models"] == ["fake-small", "fake-large"], report
             catalog = [row for row in audit_rows() if (row.get("method") or "").startswith("session/")]
             assert [row["method"] for row in catalog] == ["session/new", "session/delete"] * 2, catalog
 

@@ -159,12 +159,20 @@ pub async fn turn(
         let applied = tokio::select! {
             biased;
             _ = &mut cancel => None,
-            result = apply_selections(&mut session.agent, &grant) => Some(result),
+            result = session.agent.apply_selections(grant.model.as_deref(), grant.effort.as_deref()) => Some(result),
         };
         match applied {
             Some(Ok(())) => {}
-            // A reused session may have died; a fresh one decides the refusal.
-            Some(Err(_)) if reusing => {
+            // Only a transport closure can justify replacing an unprompted session.
+            Some(Err(error))
+                if reusing
+                    && matches!(
+                        error.kind(),
+                        io::ErrorKind::UnexpectedEof
+                            | io::ErrorKind::BrokenPipe
+                            | io::ErrorKind::WriteZero
+                    ) =>
+            {
                 session.shutdown().await?;
                 continue;
             }
@@ -220,66 +228,6 @@ pub async fn turn(
             }
         };
     }
-}
-
-/// The Thread's model and effort are opaque values for the agent's own model
-/// and thought-level options. An empty value restores what the session started
-/// with. A value the agent does not declare or refuses fails the Turn.
-async fn apply_selections(agent: &mut Agent, grant: &TurnGrant) -> io::Result<()> {
-    let wanted = [
-        ("model", grant.model.as_deref()),
-        ("thought_level", grant.effort.as_deref()),
-    ];
-    for (category, chosen) in wanted {
-        let chosen = chosen.filter(|value| !value.is_empty());
-        let find = |options: &[serde_json::Value]| {
-            options
-                .iter()
-                .find(|option| option["category"] == category)
-                .cloned()
-        };
-        let Some(option) = find(&agent.config_options) else {
-            if chosen.is_some() {
-                return Err(io::Error::other(
-                    "Agent declares no option for this selection",
-                ));
-            }
-            continue;
-        };
-        let target = match chosen {
-            Some(value) => value.to_owned(),
-            None => {
-                let initial = find(&agent.initial_options)
-                    .and_then(|initial| initial["currentValue"].as_str().map(str::to_owned));
-                match initial.filter(|value| offers(&option, value)) {
-                    Some(value) => value,
-                    None => continue,
-                }
-            }
-        };
-        if option["currentValue"].as_str() == Some(target.as_str()) {
-            continue;
-        }
-        let id = option["id"]
-            .as_str()
-            .filter(|id| !id.is_empty())
-            .ok_or_else(|| io::Error::other("Agent option has no ID"))?
-            .to_owned();
-        agent.set_option(&id, &target).await?;
-    }
-    Ok(())
-}
-
-/// Whether a select option lists a value, directly or inside a group.
-fn offers(option: &serde_json::Value, value: &str) -> bool {
-    option["options"].as_array().is_some_and(|entries| {
-        entries.iter().any(|entry| {
-            entry["value"] == value
-                || entry["options"]
-                    .as_array()
-                    .is_some_and(|group| group.iter().any(|item| item["value"] == value))
-        })
-    })
 }
 
 fn text_prompt(grant: &TurnGrant, first: bool) -> Option<String> {
@@ -495,9 +443,32 @@ mod tests {
             let refused = turn(owner.clone(), &config, grant("unknown", Some(&session), "not-offered"), Some(restored), cancel, Arc::new(Notify::new())).await.unwrap();
             assert!(refused.is_none());
             let rows = audit(&path);
+            assert_eq!(models(), ["fake-large", "fake-small"]);
+            assert_eq!(rows.iter().filter(|row| row["method"] == "session/load").count(), 0);
             assert_eq!(rows.iter().filter(|row| row["method"] == "session/prompt").count(), 3);
             let outcomes: Vec<_> = owner.finishes.lock().unwrap().iter().map(|(_, outcome, _)| *outcome).collect();
             assert_eq!(outcomes, [Outcome::Completed, Outcome::Completed, Outcome::Completed, Outcome::Failed]);
+            for failure in ["refuseSelection", "substituteSelection"] {
+                let path = root.path().join(format!("{failure}.audit"));
+                let fixture = Fixture::new("unused").with_audit(&path).with_script(
+                    &root.path().join(format!("{failure}.json")),
+                    json!({"prompts":{"identity":[{"thread_identity":true}]}, (failure):true}),
+                );
+                let config = AgentCommand { argv: fixture.launch().argv.to_vec(), env: fixture.launch().env.to_vec() };
+                let owner = Arc::new(FakeOwner::default());
+                let (_a, cancel) = oneshot::channel();
+                let first = turn(owner.clone(), &config, grant("first", None, "fake-small"), None, cancel, Arc::new(Notify::new())).await.unwrap().unwrap();
+                let session = first.agent.session_id.clone();
+                let (_b, cancel) = oneshot::channel();
+                let result = turn(owner.clone(), &config, grant("refused", Some(&session), "fake-large"), Some(first), cancel, Arc::new(Notify::new())).await.unwrap();
+                assert!(result.is_none(), "{failure}");
+                let rows = audit(&path);
+                for method in ["initialize", "session/set_config_option", "session/prompt"] {
+                    assert_eq!(rows.iter().filter(|row| row["method"] == method).count(), 1, "{failure}: {method}");
+                }
+                assert_eq!(owner.finishes.lock().unwrap().last().unwrap().1, Outcome::Failed);
+            }
+
         }).await.unwrap();
     }
 }

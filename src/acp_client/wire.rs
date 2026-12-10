@@ -185,7 +185,11 @@ impl Wire {
     }
 
     pub(super) async fn receive_prompt(&mut self, id: u64) -> io::Result<Value> {
-        match self.receive_frame(Some(id)).await {
+        match self
+            .receive_frame(Some(id), false)
+            .await
+            .map(|frame| frame.expect("receive returns a frame"))
+        {
             Err(error)
                 if matches!(
                     error.kind(),
@@ -201,11 +205,25 @@ impl Wire {
     }
 
     pub(super) async fn receive(&mut self) -> io::Result<Value> {
-        self.receive_frame(None).await
+        self.receive_frame(None, false)
+            .await
+            .map(|frame| frame.expect("receive returns a frame"))
     }
 
-    async fn receive_frame(&mut self, prompt: Option<u64>) -> io::Result<Value> {
+    pub(super) async fn flush_requests(&mut self) -> io::Result<()> {
+        while self.receive_frame(None, true).await?.is_some() {}
+        Ok(())
+    }
+
+    async fn receive_frame(
+        &mut self,
+        prompt: Option<u64>,
+        flush: bool,
+    ) -> io::Result<Option<Value>> {
         loop {
+            if flush && self.outgoing.is_empty() {
+                return Ok(None);
+            }
             // Both operations are cancellation-safe; commit each completed partial I/O
             // before yielding. A full stdin pipe must not stop us draining stdout.
             let bytes = self
@@ -256,7 +274,7 @@ impl Wire {
                 if value["jsonrpc"] != "2.0" {
                     return Err(invalid("Unexpected JSON-RPC version"));
                 }
-                return Ok(value);
+                return Ok(Some(value));
             }
         }
     }

@@ -22,8 +22,9 @@ Allow mode selects an offered allow option; the transport never executes the
 requested tool or implements client terminal or file-system callbacks.
 
 Use `check` for the launch and handshake. After a supported handshake it opens
-one throwaway session in a fixed scratch folder to read the agent's model
-option, then deletes it (or closes it) where the agent advertises that. It never
+one throwaway session in a private temporary folder to read the agent's model
+option, then requests delete (or close) where advertised without waiting for a
+cleanup response. The child supervisor joins before the scratch folder is removed. It never
 sends a prompt or infers sign-in from advertised auth methods. A failed probe
 only leaves the model list empty. The handler declares those model IDs, and
 `model_options` when there are any; each Turn applies the Thread's model and
