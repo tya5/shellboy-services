@@ -159,7 +159,7 @@ class Agent:
                 print("initialize received", file=sys.stderr, flush=True)
                 return
             self.initialized = True
-            result(request, protocolVersion=1, agentCapabilities={"loadSession": self.script.get("loadSession", True)},
+            result(request, protocolVersion=1, agentCapabilities={"loadSession": self.script.get("loadSession", True), "sessionCapabilities": {"delete": {}}},
                    agentInfo={"name": "shellboy-fake-agent", "version": "1"}, authMethods=[])
             if "exitAfterInitialize" in self.script:
                 sys.exit(self.script["exitAfterInitialize"])
@@ -172,6 +172,12 @@ class Agent:
             result(request, sessionId=session, configOptions=options(self.sessions[session]))
             if self.script.get("burstAfterNew") is True:
                 burst(session, 128, "user_message_chunk")
+        elif method == "session/delete":
+            if session not in self.sessions or session in self.active:
+                error(request, -32602, "Unknown or busy session")
+            else:
+                del self.sessions[session]
+                result(request)
         elif method == "session/load":
             audit({"load_session": session, "thread": os.environ.get(THREAD_ENV)})
             if not session or (session not in self.sessions and session != self.script.get("savedSessionId")):

@@ -358,6 +358,7 @@ for line in sys.stdin:
         assert record in ('rejected-issue', 'unresolved-issue')
         if record == 'rejected-issue':
             code = 'invalid_state'
+            details['request_may_have_been_applied'] = False
         else:
             code = 'io_failed'
             details['request_may_have_been_applied'] = True
