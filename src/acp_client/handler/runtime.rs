@@ -448,6 +448,28 @@ mod tests {
             assert_eq!(rows.iter().filter(|row| row["method"] == "session/prompt").count(), 3);
             let outcomes: Vec<_> = owner.finishes.lock().unwrap().iter().map(|(_, outcome, _)| *outcome).collect();
             assert_eq!(outcomes, [Outcome::Completed, Outcome::Completed, Outcome::Completed, Outcome::Failed]);
+            for (mode, next_model, expected_sets, expected_prompts) in [
+                ("changeSelection", "fake-large", 2, 2),
+                ("withdrawDefault", "", 1, 1),
+            ] {
+                let path = root.path().join(format!("{mode}.audit"));
+                let fixture = Fixture::new("unused").with_audit(&path).with_script(
+                    &root.path().join(format!("{mode}.json")),
+                    json!({"prompts":{"identity":[{"thread_identity":true}]}, (mode):true}),
+                );
+                let config = AgentCommand { argv: fixture.launch().argv.to_vec(), env: fixture.launch().env.to_vec() };
+                let owner = Arc::new(FakeOwner::default());
+                let (_a, cancel) = oneshot::channel();
+                let first = turn(owner.clone(), &config, grant("first", None, "fake-large"), None, cancel, Arc::new(Notify::new())).await.unwrap().unwrap();
+                let session = first.agent.session_id.clone();
+                let (_b, cancel) = oneshot::channel();
+                let result = turn(owner.clone(), &config, grant("next", Some(&session), next_model), Some(first), cancel, Arc::new(Notify::new())).await.unwrap();
+                assert_eq!(result.is_some(), expected_prompts == 2, "{mode}");
+                let rows = audit(&path);
+                assert_eq!(rows.iter().filter(|row| row["set_model"] == "fake-large").count(), expected_sets, "{mode}");
+                assert_eq!(rows.iter().filter(|row| row["method"] == "session/prompt").count(), expected_prompts, "{mode}");
+                assert_eq!(rows.iter().filter(|row| row["method"] == "initialize").count(), 1, "{mode}");
+            }
             for failure in ["refuseSelection", "substituteSelection"] {
                 let path = root.path().join(format!("{failure}.audit"));
                 let fixture = Fixture::new("unused").with_audit(&path).with_script(

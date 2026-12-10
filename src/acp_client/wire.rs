@@ -16,6 +16,13 @@ pub(super) fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+struct ShutdownIo {
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+    outgoing: VecDeque<Outgoing>,
+    sent: usize,
+}
+
 struct Outgoing {
     request: Option<u64>,
     bytes: Vec<u8>,
@@ -39,7 +46,7 @@ impl std::error::Error for UnsentPrompt {}
 pub(super) struct Wire {
     joined: watch::Receiver<bool>,
     // Dropping the sender and pipes asks the detached supervisor to reap as well.
-    cleanup: oneshot::Sender<BufReader<ChildStdout>>,
+    cleanup: oneshot::Sender<ShutdownIo>,
     reaped: JoinHandle<io::Result<ChildExit>>,
     #[cfg(test)]
     pub(super) observed_exit: Option<oneshot::Receiver<ChildExit>>,
@@ -120,15 +127,32 @@ impl Wire {
     }
 
     pub(super) async fn shutdown(self) -> io::Result<ChildExit> {
+        self.shutdown_inner(false).await
+    }
+
+    pub(super) async fn shutdown_with_cleanup(self) -> io::Result<ChildExit> {
+        self.shutdown_inner(true).await
+    }
+
+    async fn shutdown_inner(self, flush: bool) -> io::Result<ChildExit> {
         let Self {
             cleanup,
             reaped,
             input,
             output,
+            mut outgoing,
+            sent,
             ..
         } = self;
-        drop(input);
-        let _ = cleanup.send(output);
+        if !flush {
+            outgoing.clear();
+        }
+        let _ = cleanup.send(ShutdownIo {
+            input,
+            output,
+            outgoing,
+            sent,
+        });
         reaped.await.map_err(io::Error::other)?
     }
 
@@ -185,11 +209,7 @@ impl Wire {
     }
 
     pub(super) async fn receive_prompt(&mut self, id: u64) -> io::Result<Value> {
-        match self
-            .receive_frame(Some(id), false)
-            .await
-            .map(|frame| frame.expect("receive returns a frame"))
-        {
+        match self.receive_frame(Some(id)).await {
             Err(error)
                 if matches!(
                     error.kind(),
@@ -205,25 +225,11 @@ impl Wire {
     }
 
     pub(super) async fn receive(&mut self) -> io::Result<Value> {
-        self.receive_frame(None, false)
-            .await
-            .map(|frame| frame.expect("receive returns a frame"))
+        self.receive_frame(None).await
     }
 
-    pub(super) async fn flush_requests(&mut self) -> io::Result<()> {
-        while self.receive_frame(None, true).await?.is_some() {}
-        Ok(())
-    }
-
-    async fn receive_frame(
-        &mut self,
-        prompt: Option<u64>,
-        flush: bool,
-    ) -> io::Result<Option<Value>> {
+    async fn receive_frame(&mut self, prompt: Option<u64>) -> io::Result<Value> {
         loop {
-            if flush && self.outgoing.is_empty() {
-                return Ok(None);
-            }
             // Both operations are cancellation-safe; commit each completed partial I/O
             // before yielding. A full stdin pipe must not stop us draining stdout.
             let bytes = self
@@ -274,7 +280,7 @@ impl Wire {
                 if value["jsonrpc"] != "2.0" {
                     return Err(invalid("Unexpected JSON-RPC version"));
                 }
-                return Ok(Some(value));
+                return Ok(value);
             }
         }
     }
@@ -288,17 +294,25 @@ impl Wire {
     }
 }
 
-async fn reap(
-    mut child: Child,
-    mut output: Option<BufReader<ChildStdout>>,
-) -> io::Result<ChildExit> {
+async fn reap(mut child: Child, pipes: Option<ShutdownIo>) -> io::Result<ChildExit> {
     let mut sink = async_io::sink();
     let graceful = tokio::time::timeout(SHUTDOWN_GRACE, async {
         tokio::select! {
             status = child.wait() => status,
             _ = async {
-                if let Some(output) = &mut output {
-                    let _ = async_io::copy(output, &mut sink).await;
+                if let Some(ShutdownIo { mut input, mut output, outgoing, sent }) = pipes {
+                    tokio::join!(
+                        async move {
+                            for (index, frame) in outgoing.into_iter().enumerate() {
+                                let offset = if index == 0 { sent } else { 0 };
+                                if input.write_all(&frame.bytes[offset..]).await.is_err() {
+                                    break;
+                                }
+                            }
+                            drop(input);
+                        },
+                        async { let _ = async_io::copy(&mut output, &mut sink).await; },
+                    );
                 }
             } => child.wait().await,
         }
