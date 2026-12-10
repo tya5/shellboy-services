@@ -309,7 +309,7 @@ async fn check_reports_handshake_and_models_without_prompt() {
             .filter_map(|event| event["method"].as_str())
             .filter(|method| method.starts_with("session/"))
             .collect();
-        assert_eq!(sessions, ["session/new"]);
+        assert_eq!(sessions, ["session/new", "session/delete"]);
     })
     .await
     .unwrap();
