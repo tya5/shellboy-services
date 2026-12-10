@@ -115,6 +115,7 @@ pub async fn check(launch: Launch<'_>, cancel: impl Future<Output = ()>) -> Chec
     {
         check.launchable = true;
         check.message = "Agent handshake failed";
+        let scratch;
         let handshake = tokio::select! {
             biased;
             () = &mut cancel => {
@@ -132,6 +133,9 @@ pub async fn check(launch: Launch<'_>, cancel: impl Future<Output = ()>) -> Chec
                 "Unsupported agent protocol version"
             };
             if check.version_ok {
+                scratch = tempfile::Builder::new()
+                    .prefix("shellboy-acp-probe")
+                    .tempdir();
                 // A failed probe leaves the list empty; the handshake result stands.
                 tokio::select! {
                     biased;
@@ -139,8 +143,15 @@ pub async fn check(launch: Launch<'_>, cancel: impl Future<Output = ()>) -> Chec
                         check.cancelled = true;
                         check.message = "Agent diagnostic cancelled";
                     }
-                    models = probe_models(&mut wire, &handshake.capabilities) => {
-                        check.models = models.unwrap_or_default();
+                    catalog = async { probe_models(&mut wire, scratch.as_ref().map_err(|_| invalid("Cannot open probe folder"))?.path()).await } => {
+                        if let Ok((session, models)) = catalog {
+                            check.models = models;
+                            tokio::select! {
+                                biased;
+                                () = &mut cancel => {}
+                                () = send_probe_cleanup(&mut wire, &handshake.capabilities, session) => {}
+                            }
+                        }
                     }
                 };
             }
@@ -156,19 +167,28 @@ pub async fn check(launch: Launch<'_>, cancel: impl Future<Output = ()>) -> Chec
     check
 }
 
-/// Opens a throwaway session in one fixed scratch folder and reads the model
-/// option's values. The session is never prompted.
-async fn probe_models(wire: &mut Wire, capabilities: &Value) -> io::Result<Vec<String>> {
-    let folder = std::env::temp_dir().join("shellboy-acp-probe");
-    std::fs::create_dir_all(&folder)?;
+/// Opens an unprompted throwaway session and captures its declared model list.
+async fn probe_models(wire: &mut Wire, folder: &Path) -> io::Result<(String, Vec<String>)> {
     let cwd = folder
         .to_str()
         .filter(|_| folder.is_absolute())
-        .ok_or_else(|| invalid("Probe folder must be absolute UTF-8"))?
-        .to_owned();
+        .ok_or_else(|| invalid("Probe folder must be absolute UTF-8"))?;
     let reply = exchange(wire, "session/new", json!({"cwd":cwd, "mcpServers":[]})).await?;
     let session = text(&reply, "sessionId")?.to_owned();
-    let models = offered_models(reply.get("configOptions"));
+    let models = select_option(
+        reply
+            .get("configOptions")
+            .and_then(Value::as_array)
+            .map_or(&[], Vec::as_slice),
+        "model",
+    )
+    .map_or_else(Vec::new, |option| {
+        option.values.into_iter().map(str::to_owned).collect()
+    });
+    Ok((session, models))
+}
+
+async fn send_probe_cleanup(wire: &mut Wire, capabilities: &Value, session: String) {
     let end = &capabilities["sessionCapabilities"];
     let method = if end["delete"].is_object() {
         Some("session/delete")
@@ -177,11 +197,12 @@ async fn probe_models(wire: &mut Wire, capabilities: &Value) -> io::Result<Vec<S
     } else {
         None
     };
-    if let Some(method) = method {
-        // The list is already read; a refused cleanup does not change it.
-        let _ = exchange(wire, method, json!({"sessionId":session})).await;
+    if let Some(method) = method
+        && wire.request(method, json!({"sessionId":session})).is_ok()
+    {
+        // Best effort: flush the request, never wait for an optional reply.
+        let _ = wire.flush_requests().await;
     }
-    Ok(models)
 }
 
 /// One request and its response, refusing agent-initiated requests meanwhile.
@@ -196,27 +217,38 @@ async fn exchange(wire: &mut Wire, method: &str, params: Value) -> io::Result<Va
     }
 }
 
-/// The values of the model select option, in order, including grouped values.
-fn offered_models(options: Option<&Value>) -> Vec<String> {
-    let mut models = Vec::new();
-    let Some(option) = options
-        .and_then(Value::as_array)
-        .and_then(|options| options.iter().find(|option| option["category"] == "model"))
-    else {
-        return models;
-    };
-    for entry in option["options"].as_array().into_iter().flatten() {
-        let values = match entry["options"].as_array() {
-            Some(group) => group.iter().collect(),
-            None => vec![entry],
-        };
-        for value in values.into_iter().filter_map(|item| item["value"].as_str()) {
-            if !value.is_empty() && !models.iter().any(|known| known == value) {
-                models.push(value.to_owned());
+struct SelectOption<'a> {
+    id: &'a str,
+    current: &'a str,
+    values: Vec<&'a str>,
+}
+
+fn select_option<'a>(options: &'a [Value], category: &str) -> Option<SelectOption<'a>> {
+    let mut matches = options
+        .iter()
+        .filter(|option| option["category"] == category);
+    let option = matches.next()?;
+    if matches.next().is_some() || option["type"] != "select" {
+        return None;
+    }
+    let id = option["id"].as_str().filter(|id| !id.is_empty())?;
+    let current = option["currentValue"].as_str()?;
+    let mut values = Vec::new();
+    for entry in option["options"].as_array()? {
+        let entries = entry["options"]
+            .as_array()
+            .map_or(std::slice::from_ref(entry), Vec::as_slice);
+        for value in entries.iter().filter_map(|item| item["value"].as_str()) {
+            if !value.is_empty() && !values.contains(&value) {
+                values.push(value);
             }
         }
     }
-    models
+    Some(SelectOption {
+        id,
+        current,
+        values,
+    })
 }
 
 async fn initialize(wire: &mut Wire) -> io::Result<Handshake> {
@@ -400,7 +432,7 @@ impl Agent {
 
     /// Sets one declared session option between prompts. The agent validates the
     /// value; a refusal is an error, never a silent substitution.
-    pub async fn set_option(&mut self, config_id: &str, value: &str) -> io::Result<()> {
+    async fn set_option(&mut self, category: &str, config_id: &str, value: &str) -> io::Result<()> {
         if self.active.is_some() {
             return Err(invalid("Agent session already has a prompt"));
         }
@@ -411,16 +443,64 @@ impl Agent {
         loop {
             let frame = self.wire.receive().await?;
             if let Some(reply) = response(&frame, id) {
-                match reply?.get("configOptions") {
-                    Some(Value::Array(options)) => self.config_options = options.clone(),
-                    None | Some(Value::Null) => {}
-                    _ => return Err(invalid("Invalid agent config options")),
+                let options = reply?["configOptions"]
+                    .as_array()
+                    .ok_or_else(|| invalid("Agent did not confirm the requested option"))?;
+                if !select_option(options, category).is_some_and(|option| {
+                    option.id == config_id
+                        && option.current == value
+                        && option.values.contains(&value)
+                }) {
+                    return Err(invalid("Agent did not confirm the requested option"));
                 }
+                self.config_options = options.clone();
                 return Ok(());
             }
             // Option-change notifications carry no prompt output.
             self.wire.refuse_request(&frame)?;
         }
+    }
+
+    pub(super) async fn apply_selections(
+        &mut self,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> io::Result<()> {
+        let mut applied = Vec::new();
+        for (category, chosen) in [("model", model), ("thought_level", effort)] {
+            let option = select_option(&self.config_options, category);
+            let explicit = chosen.filter(|value| !value.is_empty());
+            let starting =
+                select_option(&self.initial_options, category).map(|option| option.current);
+            let target = explicit.or_else(|| {
+                starting.filter(|value| {
+                    option
+                        .as_ref()
+                        .is_some_and(|option| option.values.contains(value))
+                })
+            });
+            let Some(target) = target else {
+                continue;
+            };
+            let option = option
+                .filter(|option| option.values.contains(&target))
+                .ok_or_else(|| invalid("Agent does not declare the requested option"))?;
+            let (id, target) = (option.id.to_owned(), target.to_owned());
+            if option.current != target {
+                self.set_option(category, &id, &target).await?;
+            }
+            applied.push((category, id, target));
+        }
+        if applied.iter().any(|(category, id, value)| {
+            !select_option(&self.config_options, category).is_some_and(|option| {
+                option.id == id
+                    && option.current == value
+                    && option.values.contains(&value.as_str())
+            })
+        }) {
+            return Err(invalid("An agent selection changed before prompting"));
+        }
+        Ok(())
     }
 
     pub fn hold_prompt(&mut self, text: String) -> io::Result<()> {

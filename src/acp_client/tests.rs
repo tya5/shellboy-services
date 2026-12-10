@@ -219,7 +219,10 @@ async fn check_reports_handshake_and_models_after_peer_exit_without_prompt() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("audit.jsonl");
-        let fixture = Fixture::new("diagnostic").with_audit(&path);
+        let fixture = Fixture::new("diagnostic").with_audit(&path).with_script(
+            &dir.path().join("stall.json"),
+            json!({"prompts":{}, "stallCleanup":true}),
+        );
         let result = check(fixture.launch(), pending()).await;
         assert!(result.launchable && result.version_ok);
         assert_eq!(result.capabilities.unwrap()["loadSession"], true);
@@ -228,6 +231,7 @@ async fn check_reports_handshake_and_models_after_peer_exit_without_prompt() {
         // The peer records every inbound frame, and marks EOF only after consuming them all.
         let observed = audit(&path);
         assert!(observed.contains(&json!({"method":"initialize"})));
+        assert!(observed.contains(&json!({"cleanup_reply_withheld":true})));
         assert_eq!(observed.last(), Some(&json!({"eof":true})));
         let methods: Vec<_> = observed
             .iter()

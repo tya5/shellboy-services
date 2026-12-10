@@ -177,7 +177,10 @@ class Agent:
                 error(request, -32602, "Unknown or busy session")
             else:
                 del self.sessions[session]
-                result(request)
+                if self.script.get("stallCleanup"):
+                    audit({"cleanup_reply_withheld": True})
+                else:
+                    result(request)
         elif method == "session/load":
             audit({"load_session": session, "thread": os.environ.get(THREAD_ENV)})
             if not session or (session not in self.sessions and session != self.script.get("savedSessionId")):
@@ -196,9 +199,14 @@ class Agent:
             elif session in self.active:
                 error(request, -32602, "Session has an active prompt")
             else:
-                self.sessions[session] = model
                 audit({"set_model": model})
-                result(request, configOptions=options(model))
+                if self.script.get("refuseSelection"):
+                    error(request, -32602, "Selection refused")
+                elif self.script.get("substituteSelection"):
+                    result(request, configOptions=options(self.sessions[session]))
+                else:
+                    self.sessions[session] = model
+                    result(request, configOptions=options(model))
         elif method == "session/prompt":
             if session not in self.sessions or session in self.active:
                 error(request, -32602, "Unknown or busy session")
