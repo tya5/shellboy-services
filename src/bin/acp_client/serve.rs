@@ -240,15 +240,15 @@ fn dispatch(
         tokio::pin!(observation);
         let (session, observed) = tokio::select! {
             biased;
-            session = &mut turn => {
-                let _ = end_observation.send(());
-                (session, observation.await.map(|_| ()))
-            }
             _ = stopping.wait_for(|stopping| *stopping) => {
                 let _ = stop.send(());
                 let _ = end_observation.send(());
                 let (session, observed) = tokio::join!(turn, observation);
                 (session, observed.map(|_| ()))
+            }
+            session = &mut turn => {
+                let _ = end_observation.send(());
+                (session, observation.await.map(|_| ()))
             }
             observed = &mut observation => {
                 match observed {
