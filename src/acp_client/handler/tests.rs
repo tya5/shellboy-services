@@ -142,7 +142,7 @@ async fn projects_one_declaration_and_one_terminal_result_per_tool() {
             ]}
         }));
         let owner = FakeOwner::default();
-        let mut agent = Agent::open(fixture.launch(), &fixture.cwd, None, crate::acp_client::PermissionPolicy::Ask, pending()).await.unwrap();
+        let mut agent = Agent::open(fixture.launch(), &fixture.cwd, None, PermissionPolicy::Ask, pending()).await.unwrap();
         assert_eq!(run_prompt(&owner, &mut agent, "tool-attempt", "tools".into(), pending()).await.unwrap(), (FinishReply::Reported, Outcome::Completed));
         assert!(agent.shutdown().await.unwrap().status.success());
         let updates = owner.updates.into_inner().unwrap();
@@ -238,7 +238,7 @@ async fn cancels_the_peer_while_an_append_receipt_is_held() {
             }));
             let (reader, writer) = io::pipe().unwrap();
             let launch = Launch { test_stderr: Some(writer.into()), ..fixture.launch() };
-            let mut agent = Agent::open(launch, &fixture.cwd, None, crate::acp_client::PermissionPolicy::Ask, pending()).await.unwrap();
+            let mut agent = Agent::open(launch, &fixture.cwd, None, PermissionPolicy::Ask, pending()).await.unwrap();
             let (observed, append_in_flight) = oneshot::channel();
             let (release, receipt) = oneshot::channel();
             let (stop, cancel) = oneshot::channel();
@@ -318,6 +318,36 @@ async fn check_reports_handshake_and_models_without_prompt() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn reply_check_deadline_distinguishes_unsent_and_started_prompt() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        for started in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("audit");
+            let fixture = Fixture::new("reply-deadline").with_audit(&path).with_script(
+                &root.path().join("scenario.json"),
+                json!({"prompts":{"deadline":[reply_text("received"),{"quiet":true}]}}),
+            );
+            let mut agent = Agent::open(fixture.launch(), root.path(), None, PermissionPolicy::Ask, pending()).await.unwrap();
+            agent.hold_prompt("deadline".into()).unwrap();
+            assert!(agent.start_next().await.unwrap());
+            if started {
+                assert!(matches!(agent.next_event().await.unwrap(), Event::TextDelta(text) if text == "received"));
+            }
+            // Before next_event the request is only reserved. A peer delta
+            // proves the other case has passed its first write.
+            let result = drive_reply_check(&mut agent, std::future::ready(())).await;
+            agent.shutdown().await.unwrap();
+            if started {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            } else {
+                assert!(!result.unwrap());
+            }
+            assert_eq!(audit(&path).iter().filter(|row| row["method"] == "session/prompt").count(), usize::from(started));
+        }
+    }).await.unwrap();
 }
 
 #[tokio::test]
