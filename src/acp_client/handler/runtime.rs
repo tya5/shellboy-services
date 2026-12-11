@@ -485,9 +485,9 @@ mod tests {
                 assert_eq!(rows.iter().filter(|row| row["method"] == "initialize").count(), 1, "{mode}");
             }
             for mode in ["refuseSelection", "substituteSelection", "invalidateModelOnEffort", "changeSelection"] {
-                let path = root.path().join(format!("{mode}.audit"));
+                let path = root.path().join(format!("settlement-{mode}.audit"));
                 let fixture = Fixture::new("unused").with_audit(&path).with_script(
-                    &root.path().join(format!("{mode}.json")),
+                    &root.path().join(format!("settlement-{mode}.json")),
                     json!({"prompts":{}, "selectionWitness":true, (mode):true}),
                 );
                 let config = AgentCommand { argv: fixture.launch().argv.to_vec(), env: fixture.launch().env.to_vec() };
@@ -498,7 +498,7 @@ mod tests {
                 let (_b, cancel) = oneshot::channel();
                 let result = turn(owner.clone(), &config, grant("requested", Some(&session), "fake-large"), Some(first), cancel, Arc::new(Notify::new())).await.unwrap();
                 let rows = audit(&path);
-                assert_eq!(rows.iter().filter(|row| row["method"] == "initialize").count(), 1);
+                assert_eq!(rows.iter().filter(|row| row["method"] == "initialize").count(), 1, "{mode}");
                 let mut received = vec![expected("first", "fake-small", "low")];
                 let (outcome, reasons) = if mode == "refuseSelection" {
                     assert!(result.is_none());
