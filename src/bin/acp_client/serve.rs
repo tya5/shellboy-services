@@ -157,7 +157,7 @@ async fn coordinate(
                             let launch = Launch::new(&config.argv, &env);
                             let deadline = async {
                                 tokio::select! {
-                                    _ = stopping.wait_for(|stopping| *stopping) => {},
+                                    () = stop_requested(&mut stopping) => {},
                                     () = tokio::time::sleep(SETTLEMENT_LIMIT) => {},
                                 }
                             };
@@ -218,6 +218,10 @@ fn after_cleanup(result: io::Result<()>, cleanup: io::Result<()>) -> io::Result<
     }
 }
 
+async fn stop_requested(stopping: &mut watch::Receiver<bool>) {
+    let _ = stopping.wait_for(|stopping| *stopping).await;
+}
+
 fn dispatch(
     jobs: &mut Jobs,
     lane: &mut Lane,
@@ -240,7 +244,7 @@ fn dispatch(
         tokio::pin!(observation);
         let (session, observed) = tokio::select! {
             biased;
-            _ = stopping.wait_for(|stopping| *stopping) => {
+            () = stop_requested(&mut stopping) => {
                 let _ = stop.send(());
                 let _ = end_observation.send(());
                 let (session, observed) = tokio::join!(turn, observation);
@@ -257,7 +261,7 @@ fn dispatch(
                         // still be able to cancel this Turn's remaining work.
                         let session = tokio::select! {
                             session = &mut turn => session,
-                            _ = stopping.wait_for(|stopping| *stopping) => {
+                            () = stop_requested(&mut stopping) => {
                                 let _ = stop.send(());
                                 turn.await
                             }
