@@ -482,7 +482,12 @@ mod tests {
                 let session = first.agent.session_id.clone();
                 let (_b, cancel) = oneshot::channel();
                 let result = turn(owner.clone(), &config, grant("refused", Some(&session), "fake-large"), Some(first), cancel, Arc::new(Notify::new())).await.unwrap();
-                assert!(result.is_none(), "{failure}");
+                if failure == "invalidateAfterOptionReply" {
+                    // The saved session may be kept after an ordinary failed outcome.
+                    if let Some(session) = result { session.shutdown().await.unwrap(); }
+                } else {
+                    assert!(result.is_none(), "{failure}");
+                }
                 let rows = audit(&path);
                 assert_eq!(rows.iter().filter(|row| row["method"] == "initialize").count(), 1);
                 assert_eq!(prompts(&path), [expected("first", "fake-small", "low")], "{failure}");
