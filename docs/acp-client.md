@@ -7,9 +7,8 @@ ACP agent to editors such as Zed.
 
 ## Install and configure
 
-This guide describes the development branch for Services #68. No stable
-Core/Services pairing or released binary is declared here. Use an explicitly
-paired Core build from [the development test pin](../.github/acp-core-pin.txt).
+The ACP client relay on this development branch expects Core IPC protocol 109.
+Use the paired Core build from [the development test pin](../.github/acp-core-pin.txt).
 This pin is for testing, not a released or install-qualified pairing.
 From the Services source checkout:
 
