@@ -505,7 +505,7 @@ mod tests {
             std::fs::write(
                 &scenario,
                 json!({"prompts":{"usage":[{"finish_usage":{
-                    "inputTokens":17,"outputTokens":5,"cachedReadTokens":0,"cachedWriteTokens":3,
+                    "inputTokens": (i64::MAX as u64 + 1), "cachedWriteTokens": i64::MAX,
                     "totalTokens":25,"cost":{"amount":90,"currency":"USD"}
                 }}]}})
                 .to_string(),
@@ -546,8 +546,11 @@ for line in sys.stdin:
     assert req['command'] == 'agent.turn.finish', req
     args = req['args']
     assert args['attempt_id'] == 'attempt-with-usage', args
-    assert args['usage'] == dict(input_tokens=17, output_tokens=5,
-                                cached_tokens=0, cache_creation_tokens=3), args
+    usage = args['usage']
+    assert usage['cache_creation_tokens'] == 2**63 - 1, args
+    assert 'input_tokens' not in usage, args
+    assert 'total_tokens' not in usage and 'total_tokens' not in args, args
+    assert 'cost' not in usage and 'cost' not in args, args
     print(json.dumps(dict(ok=True, protocol_version=req['protocol_version'],
         operation_id='fixture.0:'+req['operation_id'], result=dict(kind='reported'))), flush=True)
 "#,
