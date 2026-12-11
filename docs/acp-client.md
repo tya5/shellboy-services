@@ -81,8 +81,10 @@ inherited API key over its subscription login.
    `shellboy connection test --connection local_agent`. It launches the
    configured executable and opens one disposable catalogue session, never a
    Thread session or a prompt. The child supervisor owns best-effort cleanup.
-   Authentication is reported as `unknown` in this
-   implementation. Resume is reported only if the agent advertises
+   If the agent advertises ACP authentication status, Check reports its
+   sign-in state and may include a display label for the active account. The
+   label describes the check, not a later Turn or its billing. Resume is
+   reported only if the agent advertises
    `loadSession`. If resume is unavailable, Turns start fresh rather than
    continuing the prior agent session. A pass is not proof that the agent can answer.
 2. **Try a reply** is an explicit `shellboy connection test --connection

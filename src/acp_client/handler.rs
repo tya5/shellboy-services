@@ -208,6 +208,8 @@ pub enum CheckReport {
         launchable: bool,
         protocol_supported: bool,
         auth: AuthState,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        auth_label: Option<String>,
         capabilities: Capabilities,
         #[serde(skip_serializing_if = "Option::is_none")]
         launch_failure: Option<LaunchFailure>,
@@ -221,6 +223,8 @@ pub enum CheckReport {
 #[serde(rename_all = "snake_case")]
 pub enum AuthState {
     Unknown,
+    SignedIn,
+    NotSignedIn,
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Serialize)]
@@ -334,7 +338,12 @@ pub async fn run_check(
             CheckReport::Handshake {
                 launchable: check.launchable,
                 protocol_supported: check.version_ok,
-                auth: AuthState::Unknown,
+                auth: match check.auth {
+                    super::Auth::Unknown => AuthState::Unknown,
+                    super::Auth::SignedIn => AuthState::SignedIn,
+                    super::Auth::NotSignedIn => AuthState::NotSignedIn,
+                },
+                auth_label: check.auth_label,
                 capabilities,
                 launch_failure,
             },

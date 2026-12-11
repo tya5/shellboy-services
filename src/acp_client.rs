@@ -41,8 +41,9 @@ pub struct Handshake {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Auth {
-    // ACP v1 initialization advertises methods, not a signed-in assertion.
     Unknown,
+    SignedIn,
+    NotSignedIn,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +80,7 @@ pub struct Check {
     pub version_ok: bool,
     pub capabilities: Option<Value>,
     pub auth: Auth,
+    pub auth_label: Option<String>,
     pub cleanup_ok: Option<bool>,
     pub spawn_error: Option<handler::LaunchFailure>,
     pub exit: Option<ChildExit>,
@@ -98,6 +100,7 @@ pub async fn check(launch: Launch<'_>, cancel: impl Future<Output = ()>) -> Chec
         version_ok: false,
         capabilities: None,
         auth: Auth::Unknown,
+        auth_label: None,
         cleanup_ok: None,
         spawn_error: None,
         exit: None,
@@ -152,6 +155,27 @@ pub async fn check(launch: Launch<'_>, cancel: impl Future<Output = ()>) -> Chec
                     }
                 };
             }
+            if check.version_ok
+                && !check.cancelled
+                && handshake.capabilities["auth"]["status"].is_object()
+            {
+                // The optional exchange must not consume the whole check budget.
+                tokio::select! {
+                    biased;
+                    () = &mut cancel => {
+                        check.cancelled = true;
+                        check.message = "Agent diagnostic cancelled";
+                    }
+                    result = tokio::time::timeout(
+                        std::time::Duration::from_secs(6),
+                        exchange(&mut wire, "auth/status", json!({})),
+                    ) => {
+                        if let Ok(Ok(status)) = result {
+                            (check.auth, check.auth_label) = check_auth_fields(&status);
+                        }
+                    }
+                }
+            }
             check.capabilities = Some(handshake.capabilities);
         }
         check.exit = if cleanup_queued {
@@ -166,6 +190,31 @@ pub async fn check(launch: Launch<'_>, cancel: impl Future<Output = ()>) -> Chec
         }
     }
     check
+}
+
+fn check_auth_fields(status: &Value) -> (Auth, Option<String>) {
+    match status["state"].as_str() {
+        Some("authenticated") => {
+            let label = status["accounts"].as_array().and_then(|accounts| {
+                let mut active = accounts.iter().filter(|account| account["active"] == true);
+                let account = active.next()?;
+                if active.next().is_some() {
+                    return None;
+                }
+                account["label"]
+                    .as_str()
+                    .filter(|label| {
+                        !label.trim().is_empty()
+                            && label.len() <= 256
+                            && !label.chars().any(char::is_control)
+                    })
+                    .map(str::to_owned)
+            });
+            (Auth::SignedIn, label)
+        }
+        Some("unauthenticated") => (Auth::NotSignedIn, None),
+        _ => (Auth::Unknown, None),
+    }
 }
 
 /// Opens an unprompted throwaway session and captures its declared model list.
