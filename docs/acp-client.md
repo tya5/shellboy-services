@@ -44,6 +44,29 @@ on a Thread before sending a prompt. To remove it, settle its active work,
 switch affected Threads to another connection, and remove the entry through
 the same config workflow.
 
+## Agent authentication
+
+The handler does not forward inherited `ANTHROPIC_API_KEY` or
+`ANTHROPIC_AUTH_TOKEN` to the agent, including during connection checks. This
+lets Claude use its own existing login instead of silently choosing a key from
+the owner's environment. The handler does not sign in or verify the login.
+
+To opt one connection into using an API key, make the value available to the
+owner under a separate environment variable, then map that variable in this
+connection's handler arguments. For example:
+
+```toml
+[connections.local_agent]
+kind = "agent"
+handler = { command = ["shellboy-acp-client", "--credential-env", "ANTHROPIC_API_KEY=LOCAL_AGENT_CLAUDE_KEY", "--", "claude-agent-acp"] }
+```
+
+This passes the value as `ANTHROPIC_API_KEY` to the agent for this connection;
+`ANTHROPIC_AUTH_TOKEN` supports the same opt-in. A missing or empty source fails
+the handler launch instead of falling back to an inherited credential. Keep the
+value out of `config.toml`, command arguments, and shared logs. Other
+connections do not map the variable unless configured to do so.
+
 ## What a Turn supports
 
 - Text input and streamed assistant text use ordinary Shellboy History. ACP
