@@ -204,6 +204,20 @@ def smoke(core, handler, root):
 
             check_usage(first)
 
+            scenario["changeSelection"] = True
+            script.write_text(json.dumps(scenario))
+            selected = call("thread", "create", "--model", "fake-large", "--effort", "high")["thread_id"]
+            run, answer = completed_prompt(selected)
+            attempt = answer["provenance"]["attempt_id"]
+            items = call("status", "--run", run, "--all")["page"]["items"]
+            rows = [row for row in items if row["kind"] == "attempt" and row["id"] == attempt]
+            assert len(rows) == 1, items
+            assert rows[0]["attempt_model"] == "fake-large", rows
+            assert rows[0]["reported_selection"] == {"model": "fake-small", "effort": "high"}, rows
+            del scenario["changeSelection"]
+            script.write_text(json.dumps(scenario))
+
+
             for cancelled_thread in (thread, call("thread", "create")["thread_id"]):
                 prefix = len(audit_rows())
                 with (fixture_pipe(witness) as active, fixture_pipe(cancel_seen) as seen,

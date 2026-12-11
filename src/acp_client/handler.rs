@@ -136,7 +136,7 @@ pub struct ReportedSelection {
     pub effort: Option<String>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub struct FinishObservation {
     pub usage: Option<AttemptUsage>,
     pub reported_selection: Option<ReportedSelection>,
@@ -440,7 +440,7 @@ async fn drive_reply_check(
         match event {
             Event::TextDelta(text) => received_text |= !text.trim().is_empty(),
             Event::Finished { reason, .. } => return Ok(reason == "end_turn" && received_text),
-            Event::Refused => return Ok(false),
+            Event::Refused(_) => return Ok(false),
             Event::Approval {
                 id,
                 automated: None,
@@ -560,7 +560,7 @@ async fn drive_prompt(
 ) -> io::Result<(FinishReply, Outcome)> {
     let mut cancel = std::pin::pin!(cancel);
     let mut tools = ToolProjection::default();
-    let (reason, usage) = 'prompt: loop {
+    let (reason, observation) = 'prompt: loop {
         let event = tokio::select! {
             biased;
             () = &mut cancel => {
@@ -569,8 +569,11 @@ async fn drive_prompt(
             event = agent.next_event() => event.map_err(prompt_response_error)?,
         };
         let updates = match event {
-            Event::Finished { reason, usage } => break (reason, usage),
-            Event::Refused => break ("refused".into(), None),
+            Event::Finished {
+                reason,
+                observation,
+            } => break (reason, observation),
+            Event::Refused(observation) => break ("refused".into(), observation),
             Event::TextDelta(delta) => [Some(Update::Text { delta }), None],
             Event::ToolCall(tool) => tools.declare(tool),
             Event::ToolResult(tool) => [tools.complete(tool), None],
@@ -616,7 +619,6 @@ async fn drive_prompt(
         _ => Outcome::Failed,
     };
     let session = Some(agent.session_id.clone());
-    let selection = agent.reported_selection();
     let mut receipt = owner
         .finish(
             None,
@@ -624,10 +626,7 @@ async fn drive_prompt(
             outcome,
             session.clone(),
             None,
-            FinishObservation {
-                usage,
-                reported_selection: selection.clone(),
-            },
+            observation.clone(),
         )
         .await?;
     if matches!(&receipt, FinishReply::Cancelled { attempt_id } if attempt_id == attempt)
@@ -641,10 +640,7 @@ async fn drive_prompt(
                 Outcome::Cancelled,
                 session,
                 None,
-                FinishObservation {
-                    usage,
-                    reported_selection: selection,
-                },
+                observation,
             )
             .await?;
     }
@@ -664,7 +660,7 @@ fn check_append_attempt(reply: AppendReply, attempt: &str) -> io::Result<bool> {
     }
 }
 
-async fn cancel_and_settle(agent: &mut Agent) -> io::Result<Option<AttemptUsage>> {
+async fn cancel_and_settle(agent: &mut Agent) -> io::Result<FinishObservation> {
     agent.cancel()?;
     // Bound the wait for the ACP cancellation reply, not the future that
     // owns the session and must join its child before returning.
@@ -672,8 +668,7 @@ async fn cancel_and_settle(agent: &mut Agent) -> io::Result<Option<AttemptUsage>
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "ACP cancellation did not settle"))?;
     match event.map_err(prompt_response_error)? {
-        Event::Finished { usage, .. } => Ok(usage),
-        Event::Refused => Ok(None),
+        Event::Finished { observation, .. } | Event::Refused(observation) => Ok(observation),
         _ => Err(io::Error::other("Unexpected ACP event after cancellation")),
     }
 }
