@@ -92,7 +92,7 @@ def smoke(core, handler, root):
     handler_log = root / "handler.stderr"
     argv = [sys.executable, "-c",
             "import os,runpy,sys; fd=os.open(sys.argv[1],os.O_WRONLY|os.O_CREAT|os.O_APPEND,0o600); "
-            "os.dup2(fd,2); runpy.run_path(sys.argv[2])['launch_probe'](sys.argv[3],102); "
+            "os.dup2(fd,2); runpy.run_path(sys.argv[2])['launch_probe'](sys.argv[3],104); "
             "os.execv(sys.argv[4],sys.argv[4:])", str(handler_log), __file__, str(core), *argv]
     config = root / "config.toml"
     config.write_text("default_connection='fixture'\n[connections.fixture]\nkind='agent'\n"
