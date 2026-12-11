@@ -159,18 +159,13 @@ pub async fn check(launch: Launch<'_>, cancel: impl Future<Output = ()>) -> Chec
                 && !check.cancelled
                 && handshake.capabilities["auth"]["status"].is_object()
             {
-                // The optional exchange must not consume the whole check budget.
+                // Once the catalogue attempt has settled, the check deadline
+                // ends only this optional exchange, not the acquired report.
                 tokio::select! {
                     biased;
-                    () = &mut cancel => {
-                        check.cancelled = true;
-                        check.message = "Agent diagnostic cancelled";
-                    }
-                    result = tokio::time::timeout(
-                        std::time::Duration::from_secs(6),
-                        exchange(&mut wire, "auth/status", json!({})),
-                    ) => {
-                        if let Ok(Ok(status)) = result {
+                    () = &mut cancel => {},
+                    result = exchange(&mut wire, "auth/status", json!({})) => {
+                        if let Ok(status) = result {
                             (check.auth, check.auth_label) = check_auth_fields(&status);
                         }
                     }
