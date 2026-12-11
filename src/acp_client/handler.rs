@@ -293,9 +293,9 @@ pub async fn run_check(
     operation: Option<&str>,
     check_id: &str,
     launch: Launch<'_>,
-    cancel: impl Future<Output = ()>,
+    cutoff: impl Future<Output = super::CheckCutoff>,
 ) -> io::Result<HandshakeOutcome> {
-    let check = super::check(launch, cancel).await;
+    let check = super::check(launch, cutoff).await;
     if check.cleanup_ok == Some(false) {
         return Err(io::Error::other(check.message));
     }

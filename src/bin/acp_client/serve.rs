@@ -1,6 +1,6 @@
 use super::relay::{Client, LaunchReplyUnresolved};
 use shellboy_cgi::acp_client::{
-    Launch,
+    CheckCutoff, Launch,
     handler::{
         AttemptEnd, CheckStage, CoreRefusal, HandlerClient, TurnGrant, Work, refuse_turn,
         run_check, run_reply_check,
@@ -157,8 +157,9 @@ async fn coordinate(
                             let launch = Launch::new(&config.argv, &env);
                             let deadline = async {
                                 tokio::select! {
-                                    () = stop_requested(&mut stopping) => {},
-                                    () = tokio::time::sleep(SETTLEMENT_LIMIT) => {},
+                                    biased;
+                                    () = stop_requested(&mut stopping) => CheckCutoff::OwnerStopping,
+                                    () = tokio::time::sleep(SETTLEMENT_LIMIT) => CheckCutoff::BudgetExpired,
                                 }
                             };
                             match stage {
@@ -166,7 +167,7 @@ async fn coordinate(
                                 CheckStage::Reply { prompt } => {
                                     let cwd = std::env::current_dir();
                                     let cwd = cwd.as_deref().map_err(|error| io::Error::new(error.kind(), "Cannot resolve diagnostic cwd"));
-                                    run_reply_check(&*owner, &check_id, launch, cwd, prompt, deadline).await?;
+                                    run_reply_check(&*owner, &check_id, launch, cwd, prompt, async { deadline.await; }).await?;
                                 }
                             };
                             Ok(None)

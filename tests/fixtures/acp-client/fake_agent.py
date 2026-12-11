@@ -188,6 +188,9 @@ class Agent:
         elif method == "auth/status":
             if "authStatus" not in self.script:
                 raise AssertionError("auth/status not advertised")
+            if self.script.get("quietAuthStatus"):
+                print("auth/status received", file=sys.stderr, flush=True)
+                return
             result(request, **self.script["authStatus"])
         elif method == "session/new":
             self.serial += 1
