@@ -128,6 +128,20 @@ pub enum FailureReason {
     SelectionRefused,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ReportedSelection {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
+#[derive(Default)]
+pub struct FinishObservation {
+    pub usage: Option<AttemptUsage>,
+    pub reported_selection: Option<ReportedSelection>,
+}
+
 pub trait HandlerClient {
     fn wait(&self, operation: Option<&str>) -> impl Future<Output = io::Result<Work>> + Send;
     fn observe_attempt(
@@ -153,7 +167,7 @@ pub trait HandlerClient {
         outcome: Outcome,
         session: Option<String>,
         failure_reason: Option<FailureReason>,
-        usage: Option<AttemptUsage>,
+        observation: FinishObservation,
     ) -> impl Future<Output = io::Result<FinishReply>> + Send;
     fn finish_check(
         &self,
@@ -462,13 +476,13 @@ async fn refuse_turn_with_reason(
     reason: Option<FailureReason>,
 ) -> io::Result<()> {
     match owner
-        .finish(None, attempt, Outcome::Failed, None, reason, None)
+        .finish(None, attempt, Outcome::Failed, None, reason, FinishObservation::default())
         .await?
     {
         FinishReply::Reported => Ok(()),
         FinishReply::Cancelled { attempt_id } if attempt_id == attempt => {
             match owner
-                .finish(None, attempt, Outcome::Cancelled, None, None, None)
+                .finish(None, attempt, Outcome::Cancelled, None, None, FinishObservation::default())
                 .await?
             {
                 FinishReply::Cancelled { attempt_id } if attempt_id == attempt => Ok(()),
@@ -588,15 +602,22 @@ async fn drive_prompt(
         _ => Outcome::Failed,
     };
     let session = Some(agent.session_id.clone());
+    let selection = agent.reported_selection();
     let mut receipt = owner
-        .finish(None, attempt, outcome, session.clone(), None, usage)
+        .finish(None, attempt, outcome, session.clone(), None, FinishObservation {
+            usage,
+            reported_selection: selection.clone(),
+        })
         .await?;
     if matches!(&receipt, FinishReply::Cancelled { attempt_id } if attempt_id == attempt)
         && outcome != Outcome::Cancelled
     {
         // The prior receipt explicitly fenced completion, not an ambiguous send.
         receipt = owner
-            .finish(None, attempt, Outcome::Cancelled, session, None, usage)
+            .finish(None, attempt, Outcome::Cancelled, session, None, FinishObservation {
+                usage,
+                reported_selection: selection,
+            })
             .await?;
     }
     if matches!(&receipt, FinishReply::Cancelled { attempt_id } if attempt_id != attempt) {

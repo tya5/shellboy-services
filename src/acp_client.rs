@@ -570,6 +570,18 @@ impl Agent {
         self.wire.shutdown().await
     }
 
+    fn reported_selection(&self) -> Option<handler::ReportedSelection> {
+        let reported = |category: &str| {
+            let value = select_option(&self.config_options, category)?.current;
+            (!value.trim().is_empty() && value.len() <= 256 && !value.chars().any(char::is_control))
+                .then(|| value.to_owned())
+        };
+        let model = reported("model");
+        let effort = reported("thought_level");
+        (model.is_some() || effort.is_some())
+            .then_some(handler::ReportedSelection { model, effort })
+    }
+
     fn apply_config_update(&mut self, frame: &Value) -> io::Result<bool> {
         let params = &frame["params"];
         let update = &params["update"];

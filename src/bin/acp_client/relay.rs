@@ -1,10 +1,10 @@
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use shellboy_cgi::acp_client::AttemptUsage;
 use shellboy_cgi::acp_client::handler::RelayCleanupUnconfirmed;
 use shellboy_cgi::acp_client::handler::{
     AppendReply, AttemptEnd, AttemptObservation, CheckReply, CheckReport, CoreRefusal,
-    FailureReason, FinishReply, HandlerClient, Outcome, ProcessOrigin, TurnGrant, Update, Work,
+    FailureReason, FinishObservation, FinishReply, HandlerClient, Outcome, ProcessOrigin,
+    TurnGrant, Update, Work,
 };
 use std::{
     ffi::{OsStr, OsString},
@@ -368,14 +368,17 @@ impl HandlerClient for Client {
         outcome: Outcome,
         session: Option<String>,
         failure_reason: Option<FailureReason>,
-        usage: Option<AttemptUsage>,
+        observation: FinishObservation,
     ) -> io::Result<FinishReply> {
         let mut args = json!({"handler":self.key,"attempt_id":attempt,"outcome":outcome,"backend_session":session});
         if let Some(reason) = failure_reason {
             args["failure_reason"] = json!(reason);
         }
-        if let Some(usage) = usage {
+        if let Some(usage) = observation.usage {
             args["usage"] = json!(usage);
+        }
+        if let Some(selection) = observation.reported_selection {
+            args["reported_selection"] = json!(selection);
         }
         self.request(&self.writes, operation, "agent.turn.finish", args)
             .await
@@ -562,7 +565,7 @@ for line in sys.stdin:
                     Outcome::Completed,
                     None,
                     None,
-                    usage,
+                    FinishObservation { usage, ..Default::default() },
                 )
                 .await;
             client.shutdown().await?;
@@ -673,7 +676,7 @@ for line in sys.stdin:
             let lost = client.finish_check(None, "check", CheckReport::Reply { received_reply: true }).await.unwrap_err();
             assert_eq!(lost.kind(), io::ErrorKind::UnexpectedEof);
             assert_eq!(client.append(None, "later", Update::Text { delta: "answer".into() }).await?, AppendReply::Accepted);
-            assert_eq!(client.finish(None, "later", Outcome::Completed, None, None, None).await?, FinishReply::Reported);
+            assert_eq!(client.finish(None, "later", Outcome::Completed, None, None, FinishObservation::default()).await?, FinishReply::Reported);
             client.writes.into_inner().retire().await?;
             assert_eq!(std::fs::read_to_string(directory.path().join("seen"))?.lines().filter(|cmd| *cmd == "agent.check.finish").count(), 1);
             Ok(())
