@@ -169,12 +169,20 @@ def smoke(core, handler, root):
             call(*edit, refusal="agent_capabilities_unknown")
             for advertised in (False, True):
                 scenario["loadSession"] = advertised
+                if advertised:
+                    scenario["authStatus"] = {"state":"authenticated", "accounts":[{"active":True, "label":"Fixture Route"}]}
                 script.write_text(json.dumps(scenario))
                 report = call("connection", "test", "--connection", "fixture")
-                assert report["protocol_supported"] and report["auth"] == "unknown", report
+                assert report["protocol_supported"], report
+                if advertised:
+                    assert report["auth"] == "signed_in" and report["auth_label"] == "Fixture Route", report
+                else:
+                    assert report["auth"] == "unknown" and "auth_label" not in report, report
                 capabilities = report["capabilities"]
                 assert capabilities["resume"] is advertised and not capabilities["cwd_change"], report
                 assert capabilities["model_options"] and capabilities["models"] == ["fake-small", "fake-large"], report
+            del scenario["authStatus"]
+            script.write_text(json.dumps(scenario))
             catalog = [row for row in audit_rows() if (row.get("method") or "").startswith("session/")]
             assert [row["method"] for row in catalog] == ["session/new", "session/delete"] * 2, catalog
 
