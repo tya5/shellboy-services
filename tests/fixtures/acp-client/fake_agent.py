@@ -79,7 +79,7 @@ class Agent:
 
     def declarations(self, session):
         values = options(self.sessions[session])
-        if self.script.get("selectionWitness"):
+        if self.script.get("selectionWitness") or self.script.get("changeSelection"):
             values.append({"id": "effort", "name": "Effort", "category": "thought_level", "type": "select",
                            "currentValue": self.efforts.get(session, "low"),
                            "options": [{"value": key, "name": key} for key in ("low", "high")]})
