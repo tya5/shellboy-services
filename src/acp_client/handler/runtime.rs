@@ -420,7 +420,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), async {
             let root = tempfile::tempdir().unwrap();
             let path = root.path().join("audit");
-            let fixture = Fixture::new("unused").with_audit(&path);
+            let fixture = Fixture::new("unused").with_audit(&path).with_script(&root.path().join("config.json"), json!({"prompts":{},"selectionWitness":true}));
             let config = AgentCommand { argv: fixture.launch().argv.to_vec(), env: fixture.launch().env.to_vec() };
             let owner = Arc::new(FakeOwner::default());
             let grant = |attempt: &str, session: Option<&str>, model: &str| serde_json::from_value(json!({
