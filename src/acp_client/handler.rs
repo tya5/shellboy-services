@@ -12,7 +12,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{Agent, Event, Launch, Tool};
+use super::{Agent, Event, Launch, PromptCancellation, Tool};
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -406,8 +406,10 @@ async fn drive_reply_check(
         let event = tokio::select! {
             biased;
             () = &mut cancel => {
-                agent.cancel()?;
-                return Err(io::Error::new(io::ErrorKind::TimedOut, "ACP reply check did not settle"));
+                return match agent.cancel_prompt()? {
+                    PromptCancellation::NotSent => Ok(false),
+                    PromptCancellation::MayHaveRun => Err(io::Error::new(io::ErrorKind::TimedOut, "ACP reply check did not settle")),
+                };
             }
             event = agent.next_event() => event?,
         };
@@ -608,7 +610,12 @@ fn check_append_attempt(reply: AppendReply, attempt: &str) -> io::Result<bool> {
 
 async fn cancel_and_settle(agent: &mut Agent) -> io::Result<()> {
     agent.cancel()?;
-    match agent.next_event().await.map_err(prompt_response_error)? {
+    // Bound the wait for the ACP cancellation reply, not the future that
+    // owns the session and must join its child before returning.
+    let event = tokio::time::timeout(std::time::Duration::from_secs(10), agent.next_event())
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "ACP cancellation did not settle"))?;
+    match event.map_err(prompt_response_error)? {
         Event::Finished { .. } | Event::Refused => Ok(()),
         _ => Err(io::Error::other("Unexpected ACP event after cancellation")),
     }
