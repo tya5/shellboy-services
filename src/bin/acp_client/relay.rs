@@ -374,6 +374,9 @@ impl HandlerClient for Client {
         if let Some(reason) = failure_reason {
             args["failure_reason"] = json!(reason);
         }
+        if observation.session_started_fresh {
+            args["session_started_fresh"] = json!(true);
+        }
         if let Some(usage) = observation.usage {
             args["usage"] = json!(usage);
         }
