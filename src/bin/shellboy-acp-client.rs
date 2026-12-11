@@ -137,10 +137,10 @@ mod env_tests {
             ("SHELLBOY_FAKE_ACP_SCRIPT".into(), script.into()),
             ("SHELLBOY_FAKE_ACP_AUDIT".into(), audit.clone().into()),
         ]);
-        let observed = check(
-            Launch::new(&argv, &env),
-            tokio::time::sleep(std::time::Duration::from_secs(10)),
-        )
+        let observed = check(Launch::new(&argv, &env), async {
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            shellboy_cgi::acp_client::CheckCutoff::BudgetExpired
+        })
         .await;
         assert!(observed.version_ok && observed.cleanup_ok == Some(true));
         let record = std::fs::read_to_string(audit)
