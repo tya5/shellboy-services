@@ -17,8 +17,8 @@ use tokio::{
     sync::{Mutex, oneshot},
 };
 
-// Core #612 staged relay contract. Revisit with the landed protocol number.
-const PROTOCOL_VERSION: u32 = 106;
+// Keep this in sync with the Core revision pinned for the ACP client.
+const PROTOCOL_VERSION: u32 = 107;
 const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Serialize)]
