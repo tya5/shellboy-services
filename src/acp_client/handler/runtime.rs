@@ -122,15 +122,22 @@ pub async fn turn(
     let (mut session, startup) = match agent {
         Ok((agent, startup)) => (ThreadSession { agent }, startup),
         Err(error) => {
-            match error
+            let reason = match error
                 .get_ref()
                 .and_then(|cause| cause.downcast_ref::<super::super::StartupFailure>())
             {
                 Some(failure) if failure.disposition.is_err() => return Err(error),
-                Some(_) => {}
-                None => owner.retire_process(&launch_id).await?,
-            }
-            refuse_turn(&*owner, &grant.attempt_id).await?;
+                Some(failure) => failure
+                    .cause
+                    .get_ref()
+                    .is_some_and(|cause| cause.is::<super::super::SavedSessionLoadFailed>())
+                    .then_some(FailureReason::SavedSessionLoadFailed),
+                None => {
+                    owner.retire_process(&launch_id).await?;
+                    None
+                }
+            };
+            refuse_turn_with_reason(&*owner, &grant.attempt_id, reason).await?;
             return Ok(None);
         }
     };
@@ -170,9 +177,16 @@ pub async fn turn(
             return Ok(None);
         }
     }
-    let result = drive_prompt(&*owner, &mut session.agent, &grant.attempt_id, async {
-        let _ = (&mut cancel).await;
-    })
+    let fresh = matches!(startup, super::super::SessionStartup::Fresh);
+    let result = drive_prompt(
+        &*owner,
+        &mut session.agent,
+        &grant.attempt_id,
+        fresh,
+        async {
+            let _ = (&mut cancel).await;
+        },
+    )
     .await;
     match result {
         Ok((receipt, outcome))

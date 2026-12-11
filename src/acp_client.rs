@@ -53,6 +53,17 @@ pub struct ChildExit {
 }
 
 #[derive(Debug)]
+struct SavedSessionLoadFailed(io::Error);
+
+impl std::fmt::Display for SavedSessionLoadFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for SavedSessionLoadFailed {}
+
+#[derive(Debug)]
 struct StartupFailure {
     cause: io::Error,
     disposition: io::Result<ChildExit>,
@@ -782,6 +793,7 @@ impl Agent {
                     return Ok(Event::Refused(handler::FinishObservation {
                         usage: None,
                         reported_selection: self.reported_selection(),
+                        session_started_fresh: false,
                     }));
                 }
                 let reply = reply?;
@@ -793,6 +805,7 @@ impl Agent {
                     observation: handler::FinishObservation {
                         usage,
                         reported_selection: self.reported_selection(),
+                        session_started_fresh: false,
                     },
                 });
             }
@@ -910,28 +923,38 @@ async fn open_session(
     } else {
         "session/new"
     };
-    let id = wire.request(method, params)?;
-    loop {
-        let frame = wire.receive().await?;
-        if let Some(reply) = response(&frame, id) {
-            let reply = reply?;
-            let (session, startup) = match saved {
-                Some(id) => (id, SessionStartup::Loaded),
-                None => (text(reply, "sessionId")?, SessionStartup::Fresh),
-            };
-            if session.is_empty() {
-                return Err(invalid("Empty agent session ID"));
+    let opened = async {
+        let id = wire.request(method, params)?;
+        loop {
+            let frame = wire.receive().await?;
+            if let Some(reply) = response(&frame, id) {
+                let reply = reply?;
+                let (session, startup) = match saved {
+                    Some(id) => (id, SessionStartup::Loaded),
+                    None => (text(reply, "sessionId")?, SessionStartup::Fresh),
+                };
+                if session.is_empty() {
+                    return Err(invalid("Empty agent session ID"));
+                }
+                let options = match reply.get("configOptions") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(Value::Array(options)) => options.clone(),
+                    _ => return Err(invalid("Invalid agent config options")),
+                };
+                return Ok((handshake, session.to_owned(), options, startup));
             }
-            let options = match reply.get("configOptions") {
-                None | Some(Value::Null) => Vec::new(),
-                Some(Value::Array(options)) => options.clone(),
-                _ => return Err(invalid("Invalid agent config options")),
-            };
-            return Ok((handshake, session.to_owned(), options, startup));
+            // Saved transcript replay is not output from a new prompt.
+            wire.refuse_request(&frame)?;
         }
-        // Saved transcript replay is not output from a new prompt.
-        wire.refuse_request(&frame)?;
     }
+    .await;
+    opened.map_err(|cause: io::Error| {
+        if saved.is_some() {
+            io::Error::new(cause.kind(), SavedSessionLoadFailed(cause))
+        } else {
+            cause
+        }
+    })
 }
 
 fn map_update(update: &Value) -> io::Result<Option<Event>> {

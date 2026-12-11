@@ -126,6 +126,7 @@ impl std::error::Error for CoreRefusal {}
 #[serde(rename_all = "snake_case")]
 pub enum FailureReason {
     SelectionRefused,
+    SavedSessionLoadFailed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -139,6 +140,7 @@ pub struct ReportedSelection {
 #[derive(Clone, Debug, Default)]
 pub struct FinishObservation {
     pub usage: Option<AttemptUsage>,
+    pub session_started_fresh: bool,
     pub reported_selection: Option<ReportedSelection>,
 }
 
@@ -549,18 +551,19 @@ pub async fn run_prompt(
     if !agent.start_next().await? {
         return Err(io::Error::other("Agent prompt did not start"));
     }
-    drive_prompt(owner, agent, attempt, cancel).await
+    drive_prompt(owner, agent, attempt, false, cancel).await
 }
 
 async fn drive_prompt(
     owner: &impl HandlerClient,
     agent: &mut Agent,
     attempt: &str,
+    fresh: bool,
     cancel: impl Future<Output = ()>,
 ) -> io::Result<(FinishReply, Outcome)> {
     let mut cancel = std::pin::pin!(cancel);
     let mut tools = ToolProjection::default();
-    let (reason, observation) = 'prompt: loop {
+    let (reason, mut observation) = 'prompt: loop {
         let event = tokio::select! {
             biased;
             () = &mut cancel => {
@@ -618,6 +621,7 @@ async fn drive_prompt(
         "end_turn" => Outcome::Completed,
         _ => Outcome::Failed,
     };
+    observation.session_started_fresh = fresh && outcome == Outcome::Completed;
     let session = Some(agent.session_id.clone());
     let mut receipt = owner
         .finish(
@@ -633,6 +637,7 @@ async fn drive_prompt(
         && outcome != Outcome::Cancelled
     {
         // The prior receipt explicitly fenced completion, not an ambiguous send.
+        observation.session_started_fresh = false;
         receipt = owner
             .finish(
                 None,

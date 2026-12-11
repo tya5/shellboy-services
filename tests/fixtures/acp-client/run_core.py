@@ -243,6 +243,47 @@ def smoke(core, handler, root):
             # Delivery commits with the first Turn. The reminder's issuing
             # attempt must let the replacement child reply to that open duty.
             scenario["loadSession"] = True
+            script.write_text(json.dumps(scenario))
+            continuity = call("thread", "create")["thread_id"]
+            fresh_run, fresh_answer = completed_prompt(continuity)
+            def has_fresh_notice(row):
+                if row["kind"] != "event":
+                    return False
+                node = call("history", "read", "--node", row["node_id"])
+                return "agent_session_started_fresh" in json.dumps(node)
+            rows = history(continuity, fresh_run)
+            assert [i for i, row in enumerate(rows) if has_fresh_notice(row)] == [rows.index(fresh_answer) + 1], rows
+            prefix = len(audit_rows())
+            resumed_run, _ = completed_prompt(continuity)
+            resumed = audit_rows()[prefix:]
+            assert {"load_session": "fake-session-1", "thread": continuity} in resumed, resumed
+            assert not any(row.get("method") == "session/new" for row in resumed), resumed
+            assert not any(map(has_fresh_notice, history(continuity, resumed_run)))
+
+            # Remove the external file analogue after a successful, saved Turn.
+            scenario["savedSessionId"] = "unavailable-to-the-next-child"
+            script.write_text(json.dumps(scenario))
+            prefix = len(audit_rows())
+            cursor = call("events", "wait", "--thread", continuity, "--timeout-ms", "0")["change_cursor"]
+            failed_run = send(continuity, "identity")
+            for _ in range(12):
+                page = call("events", "wait", "--thread", continuity, "--change-cursor", cursor, "--timeout-ms", "5000")
+                cursor = page["change_cursor"]
+                if any(end.get("agent_failure_reason") == "saved_session_load_failed"
+                       for end in page.get("attempt_ends", [])):
+                    break
+            else:
+                raise AssertionError("No committed saved-session load failure")
+            failed = call("run", "get", "--run", failed_run)["context"]["recovery_reason"]
+            assert failed["details"]["agent_failure_reason"] == "saved_session_load_failed", failed
+            assert "No new session was started" in failed["message"], failed
+            assert not any(row["kind"] == "assistant_response" or has_fresh_notice(row)
+                           for row in history(continuity, failed_run))
+            rows = audit_rows()[prefix:]
+            assert {"load_session": "fake-session-1", "thread": continuity} in rows, rows
+            assert not any(row.get("method") in ("session/new", "session/prompt") for row in rows), rows
+            scenario["savedSessionId"] = "fake-session-1"
+
             reminder_path = root / "reply-reminder-gate"
             scenario["replyReminderGate"] = str(reminder_path)
             script.write_text(json.dumps(scenario))
