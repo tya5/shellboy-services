@@ -312,6 +312,7 @@ mod tests {
             attempt: &str,
             outcome: Outcome,
             session: Option<String>,
+            _failure_reason: Option<shellboy_cgi::acp_client::handler::FailureReason>,
         ) -> io::Result<FinishReply> {
             self.events
                 .send(Event::TurnFinished(attempt.into(), outcome, session))

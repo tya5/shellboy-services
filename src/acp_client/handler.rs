@@ -122,6 +122,12 @@ impl std::fmt::Display for CoreRefusal {
 }
 impl std::error::Error for CoreRefusal {}
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureReason {
+    SelectionRefused,
+}
+
 pub trait HandlerClient {
     fn wait(&self, operation: Option<&str>) -> impl Future<Output = io::Result<Work>> + Send;
     fn observe_attempt(
@@ -146,6 +152,7 @@ pub trait HandlerClient {
         attempt: &str,
         outcome: Outcome,
         session: Option<String>,
+        failure_reason: Option<FailureReason>,
     ) -> impl Future<Output = io::Result<FinishReply>> + Send;
     fn finish_check(
         &self,
@@ -434,11 +441,22 @@ async fn report_reply_check(
 }
 
 pub async fn refuse_turn(owner: &impl HandlerClient, attempt: &str) -> io::Result<()> {
-    match owner.finish(None, attempt, Outcome::Failed, None).await? {
+    refuse_turn_with_reason(owner, attempt, None).await
+}
+
+async fn refuse_turn_with_reason(
+    owner: &impl HandlerClient,
+    attempt: &str,
+    reason: Option<FailureReason>,
+) -> io::Result<()> {
+    match owner
+        .finish(None, attempt, Outcome::Failed, None, reason)
+        .await?
+    {
         FinishReply::Reported => Ok(()),
         FinishReply::Cancelled { attempt_id } if attempt_id == attempt => {
             match owner
-                .finish(None, attempt, Outcome::Cancelled, None)
+                .finish(None, attempt, Outcome::Cancelled, None, None)
                 .await?
             {
                 FinishReply::Cancelled { attempt_id } if attempt_id == attempt => Ok(()),
@@ -562,14 +580,14 @@ async fn drive_prompt(
     };
     let session = Some(agent.session_id.clone());
     let mut receipt = owner
-        .finish(None, attempt, outcome, session.clone())
+        .finish(None, attempt, outcome, session.clone(), None)
         .await?;
     if matches!(&receipt, FinishReply::Cancelled { attempt_id } if attempt_id == attempt)
         && outcome != Outcome::Cancelled
     {
         // The prior receipt explicitly fenced completion, not an ambiguous send.
         receipt = owner
-            .finish(None, attempt, Outcome::Cancelled, session)
+            .finish(None, attempt, Outcome::Cancelled, session, None)
             .await?;
     }
     if matches!(&receipt, FinishReply::Cancelled { attempt_id } if attempt_id != attempt) {

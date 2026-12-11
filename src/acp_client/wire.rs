@@ -208,19 +208,8 @@ impl Wire {
         *self.joined.borrow()
     }
 
-    pub(super) fn is_unsent(&self, id: u64) -> bool {
-        self.outgoing
-            .iter()
-            .enumerate()
-            .any(|(index, frame)| frame.request == Some(id) && (index != 0 || self.sent == 0))
-    }
-
-    pub(super) async fn receive_prompt(
-        &mut self,
-        id: u64,
-        check_selection: bool,
-    ) -> io::Result<Value> {
-        match self.receive_frame(Some(id), check_selection).await {
+    pub(super) async fn receive_prompt(&mut self, id: u64) -> io::Result<Value> {
+        match self.receive_frame(Some(id)).await {
             Err(error)
                 if matches!(
                     error.kind(),
@@ -236,14 +225,10 @@ impl Wire {
     }
 
     pub(super) async fn receive(&mut self) -> io::Result<Value> {
-        self.receive_frame(None, false).await
+        self.receive_frame(None).await
     }
 
-    async fn receive_frame(
-        &mut self,
-        prompt: Option<u64>,
-        check_selection: bool,
-    ) -> io::Result<Value> {
+    async fn receive_frame(&mut self, prompt: Option<u64>) -> io::Result<Value> {
         loop {
             // Both operations are cancellation-safe; commit each completed partial I/O
             // before yielding. A full stdin pipe must not stop us draining stdout.
@@ -251,55 +236,29 @@ impl Wire {
                 .outgoing
                 .front()
                 .map_or(&[][..], |frame| &frame.bytes[self.sent..]);
-            let unsent = prompt.is_some_and(|id| self.is_unsent(id));
-            enum Progress<'a> {
-                Read(&'a [u8]),
-                Written(usize),
-            }
-            let progress = tokio::select! {
+            let unsent = prompt.is_some_and(|id| {
+                self.outgoing.iter().enumerate().any(|(index, frame)| {
+                    frame.request == Some(id) && (index != 0 || self.sent == 0)
+                })
+            });
+            let chunk = tokio::select! {
                 biased;
                 _ = self.joined.wait_for(|joined| *joined), if unsent => {
                     return Err(io::Error::from(io::ErrorKind::BrokenPipe));
                 }
-                result = async {
-                    if unsent && check_selection {
-                        // Give the session readable frames before the first write.
-                        // Once a frame has started, let it reach the reducer intact.
-                        tokio::select! {
-                            biased;
-                            chunk = self.output.fill_buf() => chunk.map(Progress::Read),
-                            written = self.input.write(bytes), if !bytes.is_empty() && self.partial.is_empty() => written.map(Progress::Written),
-                        }
-                    } else {
-                        tokio::select! {
-                            biased;
-                            written = self.input.write(bytes), if !bytes.is_empty() => written.map(Progress::Written),
-                            chunk = self.output.fill_buf() => chunk.map(Progress::Read),
-                        }
-                    }
-                } => result?,
-            };
-            let chunk = match progress {
-                Progress::Read(chunk) => chunk,
-                Progress::Written(written) => {
+                written = self.input.write(bytes), if !bytes.is_empty() => {
+                    let written = written?;
                     if written == 0 {
-                        return Err(io::Error::new(
-                            io::ErrorKind::WriteZero,
-                            "Agent closed stdin",
-                        ));
+                        return Err(io::Error::new(io::ErrorKind::WriteZero, "Agent closed stdin"));
                     }
                     self.sent += written;
                     if written == bytes.len() {
-                        self.queued_bytes -= self
-                            .outgoing
-                            .pop_front()
-                            .expect("written frame")
-                            .bytes
-                            .len();
+                        self.queued_bytes -= self.outgoing.pop_front().expect("written frame").bytes.len();
                         self.sent = 0;
                     }
                     continue;
                 }
+                chunk = self.output.fill_buf() => chunk?,
             };
             if chunk.is_empty() {
                 return Err(io::Error::new(

@@ -335,6 +335,21 @@ fn text<'a>(value: &'a Value, key: &str) -> io::Result<&'a str> {
         .ok_or_else(|| invalid("Missing agent text field"))
 }
 
+#[derive(Debug)]
+struct SelectionRefused;
+
+impl std::fmt::Display for SelectionRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Agent selection refused")
+    }
+}
+
+impl std::error::Error for SelectionRefused {}
+
+fn selection_refused() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, SelectionRefused)
+}
+
 struct PendingApproval {
     key: u64,
     id: Value,
@@ -348,13 +363,10 @@ enum PromptPhase {
     CancelledBeforeSend,
 }
 
-type ConfirmedSelection = (&'static str, String, String);
-
 struct Active {
     id: u64,
     phase: PromptPhase,
     approval: Option<PendingApproval>,
-    selections: Vec<ConfirmedSelection>,
 }
 
 struct HeldPrompt {
@@ -452,30 +464,25 @@ impl Agent {
         Ok(true)
     }
 
-    /// Sets one declared session option between prompts. The agent validates the
-    /// value; a refusal is an error, never a silent substitution.
-    async fn set_option(&mut self, category: &str, config_id: &str, value: &str) -> io::Result<()> {
-        if self.active.is_some() {
-            return Err(invalid("Agent session already has a prompt"));
-        }
+    async fn set_option(&mut self, config_id: &str, value: &str) -> io::Result<()> {
         let id = self.wire.request(
             "session/set_config_option",
-            json!({"sessionId":self.session_id, "configId":config_id, "value":value}),
+            json!({"sessionId":self.session_id,"configId":config_id,"value":value}),
         )?;
         loop {
             let frame = self.wire.receive().await?;
             if let Some(reply) = response(&frame, id) {
-                let options = reply?["configOptions"]
-                    .as_array()
-                    .ok_or_else(|| invalid("Agent did not confirm the requested option"))?;
-                self.config_options = options.clone();
-                if !select_option(&self.config_options, category).is_some_and(|option| {
-                    option.id == config_id
-                        && option.current == value
-                        && option.values.contains(&value)
-                }) {
-                    return Err(invalid("Agent did not confirm the requested option"));
+                if frame["jsonrpc"] == "2.0"
+                    && frame.get("result").is_none()
+                    && frame["error"]["code"].as_i64().is_some()
+                    && frame["error"]["message"].is_string()
+                {
+                    return Err(selection_refused());
                 }
+                self.config_options = reply?["configOptions"]
+                    .as_array()
+                    .ok_or_else(|| invalid("Invalid agent option declaration"))?
+                    .clone();
                 return Ok(());
             }
             if !self.apply_config_update(&frame)? {
@@ -484,43 +491,25 @@ impl Agent {
         }
     }
 
-    async fn confirm_selections(
+    async fn request_selections(
         &mut self,
         model: Option<&str>,
         effort: Option<&str>,
-    ) -> io::Result<Vec<ConfirmedSelection>> {
-        let mut applied = Vec::new();
+    ) -> io::Result<()> {
         for (category, chosen) in [("model", model), ("thought_level", effort)] {
-            let option = select_option(&self.config_options, category);
-            let explicit = chosen.filter(|value| !value.is_empty());
-            let starting =
-                select_option(&self.initial_options, category).map(|option| option.current);
-            let target = explicit.or(starting);
-            let Some(target) = target else {
-                continue;
-            };
-            let option = option
+            let target = chosen.filter(|value| !value.is_empty()).or_else(|| {
+                select_option(&self.initial_options, category).map(|option| option.current)
+            });
+            let Some(target) = target else { continue };
+            let option = select_option(&self.config_options, category)
                 .filter(|option| option.values.contains(&target))
-                .ok_or_else(|| invalid("Agent does not declare the requested option"))?;
-            let (id, target) = (option.id.to_owned(), target.to_owned());
-            // A cached match is not confirmation for the pending prompt.
-            self.set_option(category, &id, &target).await?;
-            applied.push((category, id, target));
+                .ok_or_else(selection_refused)?;
+            if option.current != target {
+                let (id, target) = (option.id.to_owned(), target.to_owned());
+                self.set_option(&id, &target).await?;
+            }
         }
-        if !self.selections_match(&applied) {
-            return Err(invalid("An agent selection changed before prompting"));
-        }
-        Ok(applied)
-    }
-
-    fn selections_match(&self, selections: &[ConfirmedSelection]) -> bool {
-        selections.iter().all(|(category, id, value)| {
-            select_option(&self.config_options, category).is_some_and(|option| {
-                option.id == id
-                    && option.current == value
-                    && option.values.contains(&value.as_str())
-            })
-        })
+        Ok(())
     }
 
     pub fn hold_prompt(&mut self, text: String) -> io::Result<()> {
@@ -559,8 +548,7 @@ impl Agent {
         else {
             return Ok(false);
         };
-        let selections = self
-            .confirm_selections(model.as_deref(), effort.as_deref())
+        self.request_selections(model.as_deref(), effort.as_deref())
             .await?;
         let id = self.wire.request(
             "session/prompt",
@@ -572,7 +560,6 @@ impl Agent {
             id,
             phase: PromptPhase::Running,
             approval: None,
-            selections,
         });
         Ok(true)
     }
@@ -642,10 +629,7 @@ impl Agent {
                 });
             }
             let id = active.id;
-            let frame = self
-                .wire
-                .receive_prompt(id, !active.selections.is_empty())
-                .await?;
+            let frame = self.wire.receive_prompt(id).await?;
             if let Some(reply) = response(&frame, active.id) {
                 if frame["jsonrpc"] == "2.0"
                     && frame.get("result").is_none()
@@ -660,21 +644,7 @@ impl Agent {
                 return Ok(Event::Finished { reason });
             }
             let running = active.phase == PromptPhase::Running;
-            if !self.wire.is_unsent(id) {
-                self.active
-                    .as_mut()
-                    .expect("active prompt")
-                    .selections
-                    .clear();
-            }
             if self.apply_config_update(&frame)? {
-                let active = self.active.as_ref().expect("active prompt");
-                if !self.selections_match(&active.selections)
-                    && matches!(self.wire.retire_unsent(id), SendDisposition::UnsentRetired)
-                {
-                    self.active = None;
-                    return Ok(Event::Refused);
-                }
                 continue;
             }
             let params = &frame["params"];

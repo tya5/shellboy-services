@@ -16,6 +16,7 @@ type HeldAppend = (
 pub(super) struct FakeOwner {
     updates: Mutex<Vec<(String, String, Update)>>,
     pub(super) finishes: Mutex<Vec<(String, Outcome, Option<String>)>>,
+    pub(super) failure_reasons: Mutex<Vec<Option<FailureReason>>>,
     checks: Mutex<Vec<(String, CheckReport)>>,
     pub(super) origins: Mutex<Vec<(bool, String)>>,
     pub(super) held_append: Mutex<Option<HeldAppend>>,
@@ -82,7 +83,11 @@ impl HandlerClient for FakeOwner {
         attempt: &str,
         outcome: Outcome,
         session: Option<String>,
+        reason: Option<FailureReason>,
     ) -> io::Result<FinishReply> {
+        if reason.is_some() {
+            self.failure_reasons.lock().unwrap().push(reason);
+        }
         self.finishes
             .lock()
             .unwrap()

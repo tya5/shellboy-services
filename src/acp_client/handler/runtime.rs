@@ -1,9 +1,10 @@
 //! One ACP session per Thread; the relay coordinator will own settlement and routing.
 
 use super::{
-    CoreRefusal, FinishReply, HandlerClient, Outcome, TurnGrant, drive_prompt, refuse_turn,
+    CoreRefusal, FailureReason, FinishReply, HandlerClient, Outcome, TurnGrant, drive_prompt,
+    refuse_turn, refuse_turn_with_reason,
 };
-use crate::acp_client::{Agent, Launch, PermissionPolicy};
+use crate::acp_client::{Agent, Launch, PermissionPolicy, SelectionRefused};
 use std::{ffi::OsString, io, path::PathBuf, sync::Arc};
 use tokio::sync::{Notify, oneshot};
 
@@ -180,6 +181,20 @@ pub async fn turn(
             {
                 session.shutdown().await?;
                 continue;
+            }
+            Some(Err(error))
+                if error
+                    .get_ref()
+                    .is_some_and(|cause| cause.is::<SelectionRefused>()) =>
+            {
+                session.shutdown().await?;
+                refuse_turn_with_reason(
+                    &*owner,
+                    &grant.attempt_id,
+                    Some(FailureReason::SelectionRefused),
+                )
+                .await?;
+                return Ok(None);
             }
             Some(Ok(false) | Err(_)) | None => {
                 session.shutdown().await?;
@@ -469,11 +484,11 @@ mod tests {
                 assert_eq!(prompts(&path), received, "{mode}");
                 assert_eq!(rows.iter().filter(|row| row["method"] == "initialize").count(), 1, "{mode}");
             }
-            for failure in ["refuseSelection", "substituteSelection", "invalidateModelOnEffort", "invalidateAfterOptionReply"] {
-                let path = root.path().join(format!("{failure}.audit"));
+            for mode in ["refuseSelection", "substituteSelection", "invalidateModelOnEffort", "changeSelection"] {
+                let path = root.path().join(format!("{mode}.audit"));
                 let fixture = Fixture::new("unused").with_audit(&path).with_script(
-                    &root.path().join(format!("{failure}.json")),
-                    json!({"prompts":{}, "selectionWitness":true, (failure):true}),
+                    &root.path().join(format!("{mode}.json")),
+                    json!({"prompts":{}, "selectionWitness":true, (mode):true}),
                 );
                 let config = AgentCommand { argv: fixture.launch().argv.to_vec(), env: fixture.launch().env.to_vec() };
                 let owner = Arc::new(FakeOwner::default());
@@ -481,19 +496,26 @@ mod tests {
                 let first = turn(owner.clone(), &config, grant("first", None, "fake-small"), None, cancel, Arc::new(Notify::new())).await.unwrap().unwrap();
                 let session = first.agent.session_id.clone();
                 let (_b, cancel) = oneshot::channel();
-                let result = turn(owner.clone(), &config, grant("refused", Some(&session), "fake-large"), Some(first), cancel, Arc::new(Notify::new())).await.unwrap();
-                if failure == "invalidateAfterOptionReply" {
-                    // The saved session may be kept after an ordinary failed outcome.
-                    if let Some(session) = result { session.shutdown().await.unwrap(); }
-                } else {
-                    assert!(result.is_none(), "{failure}");
-                }
+                let result = turn(owner.clone(), &config, grant("requested", Some(&session), "fake-large"), Some(first), cancel, Arc::new(Notify::new())).await.unwrap();
                 let rows = audit(&path);
                 assert_eq!(rows.iter().filter(|row| row["method"] == "initialize").count(), 1);
-                assert_eq!(prompts(&path), [expected("first", "fake-small", "low")], "{failure}");
+                let mut received = vec![expected("first", "fake-small", "low")];
+                let (outcome, reasons) = if mode == "refuseSelection" {
+                    assert!(result.is_none());
+                    (Outcome::Failed, vec![Some(FailureReason::SelectionRefused)])
+                } else {
+                    let result = result.unwrap();
+                    let model = if mode == "changeSelection" { "fake-large" } else { "fake-small" };
+                    received.push(expected("requested", model, "high"));
+                    assert_eq!(crate::acp_client::select_option(&result.agent.config_options, "model").unwrap().current, "fake-small");
+                    result.shutdown().await.unwrap();
+                    (Outcome::Completed, vec![])
+                };
+                assert_eq!(prompts(&path), received, "{mode}");
                 let finishes = owner.finishes.lock().unwrap();
-                assert_eq!(finishes.len(), 2, "{failure}");
-                assert_eq!((&*finishes[1].0, finishes[1].1), ("refused", Outcome::Failed));
+                assert_eq!(finishes.len(), 2, "{mode}");
+                assert_eq!((&*finishes[1].0, finishes[1].1), ("requested", outcome));
+                assert_eq!(*owner.failure_reasons.lock().unwrap(), reasons);
             }
 
         }).await.unwrap();
