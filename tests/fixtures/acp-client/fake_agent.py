@@ -287,13 +287,11 @@ def audit(entry):
 
 if __name__ == "__main__":
     script = read_script(os.environ[SCRIPT_ENV])
-    if script.get("credentialWitness"):
-        api_key = next((value for key, value in os.environ.items()
-                        if key.upper() == "ANTHROPIC_API_KEY"), None)
-        audit({"credentialWitness": {
-            "apiKeyPresent": api_key is not None,
-            "explicitValue": api_key == "fixture-explicit",
-            "authTokenPresent": any(key.upper() == "ANTHROPIC_AUTH_TOKEN" for key in os.environ),
+    if script.get("environmentWitness"):
+        audit({"environmentWitness": {
+            "firstPresent": "TEST_REMOVE_FIRST" in os.environ,
+            "secondPresent": "TEST_REMOVE_SECOND" in os.environ,
+            "otherIntact": os.environ.get("TEST_KEEP") == "fixture",
         }})
     agent = Agent(script)
     for line in sys.stdin.buffer:
