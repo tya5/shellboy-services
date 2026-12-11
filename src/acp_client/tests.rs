@@ -384,7 +384,7 @@ async fn supervisor_observes_idle_exit_before_shutdown() {
         let idle_exit = wire.observed_exit.take().unwrap().await.unwrap();
         assert_eq!(idle_exit.status.code(), Some(37));
         assert!(!idle_exit.termination_requested);
-        let error = wire.receive_prompt(prompt).await.unwrap_err();
+        let error = wire.receive_prompt(prompt, false).await.unwrap_err();
         assert!(error.get_ref().unwrap().is::<wire::UnsentPrompt>());
         assert_eq!(wire.shutdown().await.unwrap(), idle_exit);
     })

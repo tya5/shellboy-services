@@ -348,10 +348,13 @@ enum PromptPhase {
     CancelledBeforeSend,
 }
 
+type ConfirmedSelection = (&'static str, String, String);
+
 struct Active {
     id: u64,
     phase: PromptPhase,
     approval: Option<PendingApproval>,
+    selections: Vec<ConfirmedSelection>,
 }
 
 struct HeldPrompt {
@@ -485,7 +488,7 @@ impl Agent {
         &mut self,
         model: Option<&str>,
         effort: Option<&str>,
-    ) -> io::Result<()> {
+    ) -> io::Result<Vec<ConfirmedSelection>> {
         let mut applied = Vec::new();
         for (category, chosen) in [("model", model), ("thought_level", effort)] {
             let option = select_option(&self.config_options, category);
@@ -504,16 +507,20 @@ impl Agent {
             self.set_option(category, &id, &target).await?;
             applied.push((category, id, target));
         }
-        if applied.iter().any(|(category, id, value)| {
-            !select_option(&self.config_options, category).is_some_and(|option| {
+        if !self.selections_match(&applied) {
+            return Err(invalid("An agent selection changed before prompting"));
+        }
+        Ok(applied)
+    }
+
+    fn selections_match(&self, selections: &[ConfirmedSelection]) -> bool {
+        selections.iter().all(|(category, id, value)| {
+            select_option(&self.config_options, category).is_some_and(|option| {
                 option.id == id
                     && option.current == value
                     && option.values.contains(&value.as_str())
             })
-        }) {
-            return Err(invalid("An agent selection changed before prompting"));
-        }
-        Ok(())
+        })
     }
 
     pub fn hold_prompt(&mut self, text: String) -> io::Result<()> {
@@ -552,7 +559,8 @@ impl Agent {
         else {
             return Ok(false);
         };
-        self.confirm_selections(model.as_deref(), effort.as_deref())
+        let selections = self
+            .confirm_selections(model.as_deref(), effort.as_deref())
             .await?;
         let id = self.wire.request(
             "session/prompt",
@@ -564,6 +572,7 @@ impl Agent {
             id,
             phase: PromptPhase::Running,
             approval: None,
+            selections,
         });
         Ok(true)
     }
@@ -632,7 +641,11 @@ impl Agent {
                     reason: "cancelled".into(),
                 });
             }
-            let frame = self.wire.receive_prompt(active.id).await?;
+            let id = active.id;
+            let frame = self
+                .wire
+                .receive_prompt(id, !active.selections.is_empty())
+                .await?;
             if let Some(reply) = response(&frame, active.id) {
                 if frame["jsonrpc"] == "2.0"
                     && frame.get("result").is_none()
@@ -647,7 +660,21 @@ impl Agent {
                 return Ok(Event::Finished { reason });
             }
             let running = active.phase == PromptPhase::Running;
+            if !self.wire.is_unsent(id) {
+                self.active
+                    .as_mut()
+                    .expect("active prompt")
+                    .selections
+                    .clear();
+            }
             if self.apply_config_update(&frame)? {
+                let active = self.active.as_ref().expect("active prompt");
+                if !self.selections_match(&active.selections)
+                    && matches!(self.wire.retire_unsent(id), SendDisposition::UnsentRetired)
+                {
+                    self.active = None;
+                    return Ok(Event::Refused);
+                }
                 continue;
             }
             let params = &frame["params"];
