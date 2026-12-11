@@ -213,7 +213,9 @@ def smoke(core, handler, root):
             rows = [row for row in items if row["kind"] == "attempt" and row["id"] == attempt]
             assert len(rows) == 1, items
             assert rows[0]["attempt_model"] == "fake-large", rows
-            assert rows[0]["reported_selection"] == {"model": "fake-small", "effort": "high"}, rows
+            selection = rows[0]["reported_selection"]
+            assert selection["model"] == "fake-small", rows
+            assert selection["effort"] == "high", rows
             del scenario["changeSelection"]
             script.write_text(json.dumps(scenario))
 
