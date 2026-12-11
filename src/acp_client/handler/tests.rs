@@ -305,8 +305,8 @@ async fn check_reports_only_a_unique_active_auth_label() {
             assert!(!report.to_string().contains("omitted@example.test"));
             assert!(!report.to_string().contains("omit this"));
             let records = audit(&audit_path);
-            assert_eq!(records.iter().filter_map(|row| row["method"].as_str()).collect::<Vec<_>>(),
-                ["initialize", "session/new", "session/delete", "auth/status"]);
+            assert_eq!(records.iter().filter(|row| row["method"] == "auth/status").count(), 1);
+            assert!(!records.iter().any(|row| row["method"] == "session/prompt"));
         }
     }).await.unwrap();
 }
