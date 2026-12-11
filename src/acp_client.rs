@@ -1,4 +1,4 @@
-//! Internal Services transport for one native ACP v1 process per Thread.
+//! Native ACP stdio client for diagnostics and delegated Turns.
 //! This module does not issue Core calls or execute a tool on behalf of an agent.
 
 pub mod handler;
@@ -397,6 +397,12 @@ pub struct Agent {
     approval_serial: u64,
 }
 
+#[derive(Clone, Copy)]
+enum SessionStartup {
+    Fresh,
+    Loaded,
+}
+
 impl Agent {
     pub async fn open(
         launch: Launch<'_>,
@@ -405,7 +411,9 @@ impl Agent {
         policy: PermissionPolicy,
         cancel: impl Future<Output = ()>,
     ) -> io::Result<Self> {
-        Self::open_with_exit(launch, cwd, saved, policy, cancel, async { Ok(()) }, false).await
+        Self::open_with_exit(launch, cwd, saved, policy, cancel, async { Ok(()) }, false)
+            .await
+            .map(|(agent, _)| agent)
     }
 
     async fn open_with_exit(
@@ -416,7 +424,7 @@ impl Agent {
         cancel: impl Future<Output = ()>,
         report_exit: impl Future<Output = io::Result<()>> + Send + 'static,
         fresh_without_resume: bool,
-    ) -> io::Result<Self> {
+    ) -> io::Result<(Self, SessionStartup)> {
         let session_cwd = cwd
             .to_str()
             .filter(|_| cwd.is_absolute())
@@ -427,7 +435,7 @@ impl Agent {
             () = cancel => Err(io::Error::new(io::ErrorKind::Interrupted, "Agent startup cancelled")),
             result = open_session(&mut wire, session_cwd, saved, fresh_without_resume) => result,
         };
-        let (handshake, session_id, config_options) = match startup {
+        let (handshake, session_id, config_options, startup) = match startup {
             Ok(session) => session,
             Err(cause) => {
                 let disposition = wire.shutdown().await;
@@ -437,17 +445,20 @@ impl Agent {
                 ));
             }
         };
-        Ok(Self {
-            wire,
-            handshake,
-            session_id,
-            initial_options: config_options.clone(),
-            config_options,
-            policy,
-            pending: VecDeque::new(),
-            active: None,
-            approval_serial: 0,
-        })
+        Ok((
+            Self {
+                wire,
+                handshake,
+                session_id,
+                initial_options: config_options.clone(),
+                config_options,
+                policy,
+                pending: VecDeque::new(),
+                active: None,
+                approval_serial: 0,
+            },
+            startup,
+        ))
     }
 
     pub async fn shutdown(self) -> io::Result<ChildExit> {
@@ -745,7 +756,7 @@ async fn open_session(
     session_cwd: &str,
     saved: Option<&str>,
     fresh_without_resume: bool,
-) -> io::Result<(Handshake, String, Vec<Value>)> {
+) -> io::Result<(Handshake, String, Vec<Value>, SessionStartup)> {
     let handshake = initialize(wire).await?;
     if handshake.version != 1 {
         return Err(invalid("Unsupported agent protocol version"));
@@ -775,9 +786,9 @@ async fn open_session(
         let frame = wire.receive().await?;
         if let Some(reply) = response(&frame, id) {
             let reply = reply?;
-            let session = match saved {
-                Some(id) => id,
-                None => text(reply, "sessionId")?,
+            let (session, startup) = match saved {
+                Some(id) => (id, SessionStartup::Loaded),
+                None => (text(reply, "sessionId")?, SessionStartup::Fresh),
             };
             if session.is_empty() {
                 return Err(invalid("Empty agent session ID"));
@@ -787,7 +798,7 @@ async fn open_session(
                 Some(Value::Array(options)) => options.clone(),
                 _ => return Err(invalid("Invalid agent config options")),
             };
-            return Ok((handshake, session.to_owned(), options));
+            return Ok((handshake, session.to_owned(), options, startup));
         }
         // Saved transcript replay is not output from a new prompt.
         wire.refuse_request(&frame)?;
