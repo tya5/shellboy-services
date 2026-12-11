@@ -18,7 +18,7 @@ use tokio::{
 };
 
 // Keep this in sync with the Core revision pinned for the ACP client.
-const PROTOCOL_VERSION: u32 = 109;
+const PROTOCOL_VERSION: u32 = 110;
 const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Serialize)]
