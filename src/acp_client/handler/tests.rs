@@ -297,6 +297,7 @@ async fn check_reports_handshake_and_models_without_prompt() {
             launchable,
             protocol_supported,
             auth,
+            auth_label: None,
             capabilities,
             launch_failure: None,
         } = report

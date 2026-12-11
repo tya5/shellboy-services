@@ -176,12 +176,19 @@ class Agent:
                 print("initialize received", file=sys.stderr, flush=True)
                 return
             self.initialized = True
-            result(request, protocolVersion=1, agentCapabilities={"loadSession": self.script.get("loadSession", True), "sessionCapabilities": {"delete": {}}},
+            capabilities = {"loadSession": self.script.get("loadSession", True), "sessionCapabilities": {"delete": {}}}
+            if "authStatus" in self.script:
+                capabilities["auth"] = {"status": {}}
+            result(request, protocolVersion=1, agentCapabilities=capabilities,
                    agentInfo={"name": "shellboy-fake-agent", "version": "1"}, authMethods=[])
             if "exitAfterInitialize" in self.script:
                 sys.exit(self.script["exitAfterInitialize"])
         elif not self.initialized:
             error(request, -32600, "Initialize first")
+        elif method == "auth/status":
+            if "authStatus" not in self.script:
+                raise AssertionError("auth/status not advertised")
+            result(request, **self.script["authStatus"])
         elif method == "session/new":
             self.serial += 1
             session = "s" * (900 * 1024) if self.script.get("blockCleanupWrite") else f"fake-session-{self.serial}"
