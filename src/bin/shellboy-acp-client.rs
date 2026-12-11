@@ -4,15 +4,10 @@ mod relay;
 #[path = "acp_client/serve.rs"]
 mod serve;
 
-use clap::Parser;
+use clap::{Parser, builder::TypedValueParser};
 use shellboy_cgi::acp_client::handler::runtime::AgentCommand;
-use std::{
-    ffi::{OsStr, OsString},
-    io,
-    path::Path,
-};
+use std::{ffi::OsString, io, path::Path, process::Command};
 
-const AGENT_CREDENTIALS: [&str; 2] = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
 type Environment = Vec<(OsString, OsString)>;
 
 #[derive(Parser)]
@@ -21,9 +16,9 @@ struct Args {
     /// Matching Shellboy executable for the owner-launched relay.
     #[arg(long, default_value = "shellboy")]
     shellboy: OsString,
-    /// Explicitly map a connection-specific environment variable to an ACP credential (NAME=SOURCE).
-    #[arg(long, value_name = "NAME=SOURCE")]
-    credential_env: Vec<String>,
+    /// Remove an inherited environment variable from the ACP agent (repeatable).
+    #[arg(long, value_name = "NAME", value_parser = clap::builder::OsStringValueParser::new().try_map(|name| env_name(&name)))]
+    unset_env: Vec<OsString>,
     /// Exact ACP program and its arguments, without shell processing.
     #[arg(last = true, required = true, num_args = 1..)]
     agent: Vec<OsString>,
@@ -36,64 +31,34 @@ fn required(name: &str) -> io::Result<String> {
         .ok_or_else(|| io::Error::other(format!("Missing {name}; Core must launch this handler")))
 }
 
-// Keep the ordinary CLI environment, but never select a provider credential by inheritance.
-fn agent_environment(inherited: Environment, mappings: &[String]) -> io::Result<Environment> {
-    let invalid = || {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Expected a supported credential NAME and a separate source variable in --credential-env",
-        )
-    };
-    let mut explicit = Vec::new();
-    let mut sources = Vec::new();
-    for mapping in mappings {
-        let (name, source) = mapping.split_once('=').ok_or_else(invalid)?;
-        if !AGENT_CREDENTIALS.contains(&name)
-            || source.is_empty()
-            || !source
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-            || source.to_ascii_uppercase().starts_with("SHELLBOY_")
-            || AGENT_CREDENTIALS
-                .iter()
-                .any(|name| source.eq_ignore_ascii_case(name))
-            || explicit.iter().any(|(key, _)| key == name)
-        {
-            return Err(invalid());
-        }
-        let source = OsStr::new(source);
-        let value = inherited
+fn env_name(name: &std::ffi::OsStr) -> Result<OsString, &'static str> {
+    if name.is_empty()
+        || name
+            .as_encoded_bytes()
             .iter()
-            .find(|(key, _)| key == source || (cfg!(windows) && key.eq_ignore_ascii_case(source)))
-            .map(|(_, value)| value)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "Configured ACP credential source is missing or empty",
-                )
-            })?;
-        explicit.push((OsString::from(name), value.clone()));
-        sources.push(source);
+            .any(|b| matches!(b, 0 | b'='))
+    {
+        return Err("Expected an environment variable name, not a NAME=VALUE assignment");
     }
-    let mut env: Environment = inherited
-        .into_iter()
-        .filter(|(key, _)| {
-            !AGENT_CREDENTIALS
-                .iter()
-                .any(|name| key.eq_ignore_ascii_case(name))
-                && !sources
-                    .iter()
-                    .any(|source| key.eq_ignore_ascii_case(source))
-                && (!key
-                    .to_string_lossy()
-                    .to_ascii_uppercase()
-                    .starts_with("SHELLBOY_")
-                    || key.eq_ignore_ascii_case("SHELLBOY_DATA_DIR"))
-        })
-        .collect();
-    env.extend(explicit);
-    Ok(env)
+    Ok(name.into())
+}
+
+fn agent_environment(inherited: Environment, unset: &[OsString]) -> Environment {
+    // Command applies the platform's environment key semantics, including Windows case folding.
+    let mut env = Command::new("");
+    env.env_clear()
+        .envs(inherited.into_iter().filter(|(key, _)| {
+            !key.to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("SHELLBOY_")
+                || key.eq_ignore_ascii_case("SHELLBOY_DATA_DIR")
+        }));
+    for name in unset {
+        env.env_remove(name);
+    }
+    env.get_envs()
+        .filter_map(|(name, value)| Some((name.into(), value?.into())))
+        .collect()
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -113,7 +78,7 @@ async fn main() -> io::Result<()> {
         required("SHELLBOY_AGENT_CONNECTION")?,
         required("SHELLBOY_AGENT_HANDLER_TOKEN")?,
     )?;
-    let env = agent_environment(std::env::vars_os().collect(), &args.credential_env)?;
+    let env = agent_environment(std::env::vars_os().collect(), &args.unset_env);
     serve::run(
         owner,
         AgentCommand {
@@ -125,66 +90,68 @@ async fn main() -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod credential_tests {
+mod env_tests {
     use super::*;
     use shellboy_cgi::acp_client::{Launch, check};
 
     #[tokio::test]
-    async fn fake_agent_gets_only_the_connection_configured_credential() {
+    async fn fake_agent_lacks_only_the_named_environment_variables() {
         let root = tempfile::tempdir().unwrap();
+        let script = root.path().join("scenario.json");
+        let audit = root.path().join("audit.jsonl");
+        std::fs::write(&script, r#"{"prompts":{},"environmentWitness":true}"#).unwrap();
         let fixture =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/acp-client/fake_agent.py");
         let python = std::env::var_os("SHELLBOY_TEST_PYTHON")
             .unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into());
         let argv = vec![python, fixture.into()];
-        let args = |mapping: Option<&str>| {
-            let mut args = vec!["handler"];
-            if let Some(mapping) = mapping {
-                args.extend(["--credential-env", mapping]);
-            }
-            args.extend(["--", "agent"]);
-            Args::try_parse_from(args).unwrap()
+        let first = if cfg!(windows) {
+            "test_remove_first"
+        } else {
+            "TEST_REMOVE_FIRST"
         };
-        for (label, mapping) in [
-            ("default", None),
-            ("explicit", Some("ANTHROPIC_API_KEY=TEST_CONNECTION_KEY")),
-        ] {
-            let script = root.path().join(format!("{label}.json"));
-            let audit = root.path().join(format!("{label}.jsonl"));
-            std::fs::write(&script, r#"{"prompts":{},"credentialWitness":true}"#).unwrap();
-            let mut inherited: Environment = std::env::vars_os()
-                .filter(|(key, _)| {
-                    ["PATH", "SystemRoot", "WINDIR"]
-                        .iter()
-                        .any(|name| key.eq_ignore_ascii_case(name))
-                })
-                .collect();
-            inherited.extend([
-                ("anthropic_api_key".into(), "fixture-inherited".into()),
-                ("ANTHROPIC_AUTH_TOKEN".into(), "fixture-inherited".into()),
-                ("TEST_CONNECTION_KEY".into(), "fixture-explicit".into()),
-            ]);
-            let mut env = agent_environment(inherited, &args(mapping).credential_env).unwrap();
-            env.extend([
-                ("SHELLBOY_FAKE_ACP_SCRIPT".into(), script.into()),
-                ("SHELLBOY_FAKE_ACP_AUDIT".into(), audit.clone().into()),
-            ]);
-            let observed = check(
-                Launch::new(&argv, &env),
-                tokio::time::sleep(std::time::Duration::from_secs(10)),
-            )
-            .await;
-            assert!(observed.version_ok && observed.cleanup_ok == Some(true));
-            let record = std::fs::read_to_string(audit)
-                .unwrap()
-                .lines()
-                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-                .find(|row| row.get("credentialWitness").is_some())
-                .unwrap();
-            assert_eq!(
-                record["credentialWitness"],
-                serde_json::json!({"apiKeyPresent": mapping.is_some(), "explicitValue": mapping.is_some(), "authTokenPresent": false})
-            );
-        }
+        let parsed = Args::try_parse_from([
+            "handler",
+            "--unset-env",
+            first,
+            "--unset-env",
+            "TEST_REMOVE_SECOND",
+            "--",
+            "agent",
+        ])
+        .unwrap();
+        let mut inherited: Environment = std::env::vars_os()
+            .filter(|(key, _)| {
+                ["PATH", "SystemRoot", "WINDIR"]
+                    .iter()
+                    .any(|name| key.eq_ignore_ascii_case(name))
+            })
+            .collect();
+        inherited.extend([
+            ("TEST_REMOVE_FIRST".into(), "fixture".into()),
+            ("TEST_REMOVE_SECOND".into(), "fixture".into()),
+            ("TEST_KEEP".into(), "fixture".into()),
+        ]);
+        let mut env = agent_environment(inherited, &parsed.unset_env);
+        env.extend([
+            ("SHELLBOY_FAKE_ACP_SCRIPT".into(), script.into()),
+            ("SHELLBOY_FAKE_ACP_AUDIT".into(), audit.clone().into()),
+        ]);
+        let observed = check(
+            Launch::new(&argv, &env),
+            tokio::time::sleep(std::time::Duration::from_secs(10)),
+        )
+        .await;
+        assert!(observed.version_ok && observed.cleanup_ok == Some(true));
+        let record = std::fs::read_to_string(audit)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .find(|row| row.get("environmentWitness").is_some())
+            .unwrap();
+        assert_eq!(
+            record["environmentWitness"],
+            serde_json::json!({"firstPresent": false, "secondPresent": false, "otherIntact": true})
+        );
     }
 }
