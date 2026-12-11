@@ -119,8 +119,8 @@ pub async fn turn(
         true,
     )
     .await;
-    let mut session = match agent {
-        Ok(agent) => ThreadSession { agent },
+    let (mut session, startup) = match agent {
+        Ok((agent, startup)) => (ThreadSession { agent }, startup),
         Err(error) => {
             match error
                 .get_ref()
@@ -134,12 +134,11 @@ pub async fn turn(
             return Ok(None);
         }
     };
-    let already_adopted = grant.backend_session.is_some()
-        && session.agent.handshake.capabilities["loadSession"] == true;
-    let prompt = if already_adopted {
-        prompt
-    } else {
-        with_instructions(grant.instructions.as_ref(), prompt)
+    let prompt = match startup {
+        super::super::SessionStartup::Loaded => prompt,
+        super::super::SessionStartup::Fresh => {
+            with_instructions(grant.instructions.as_ref(), prompt)
+        }
     };
     let start = tokio::select! {
         biased;
@@ -177,8 +176,7 @@ pub async fn turn(
     .await;
     match result {
         Ok((receipt, outcome))
-            if already_adopted
-                || (receipt == FinishReply::Reported && outcome == Outcome::Completed) =>
+            if receipt == FinishReply::Reported && outcome == Outcome::Completed =>
         {
             Ok(Some(session))
         }
@@ -262,10 +260,9 @@ mod tests {
             };
             let (_first_sender, first_cancel) = oneshot::channel();
             let first = turn(owner.clone(), &config, grant("first", "A", None), None, first_cancel, Arc::new(Notify::new())).await.unwrap().unwrap();
-            let session_id = first.agent.session_id.clone();
+            let session_id = owner.finishes.lock().unwrap().iter().find(|(attempt, _, _)| attempt == "first").and_then(|(_, _, session)| session.clone()).expect("first Finish reported a session");
             let (_next_sender, next_cancel) = oneshot::channel();
             let next = turn(owner.clone(), &config, grant("next", "A", Some(session_id.clone())), Some(first), next_cancel, Arc::new(Notify::new())).await.unwrap().unwrap();
-            assert_eq!(next.agent.session_id, session_id);
             assert!(next.shutdown().await.unwrap().status.success());
             let records = audit(&audit_path);
             assert_eq!(records.iter().filter(|row| row["method"] == "session/new").count(), 1);
