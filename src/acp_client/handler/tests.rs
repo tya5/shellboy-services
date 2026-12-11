@@ -143,7 +143,7 @@ async fn finish_reports_late_selection_without_failing_prompt() {
         let fixture = Fixture::new("selection").with_script(
             &root.path().join("scenario.json"),
             json!({
-                "changeSelection":true, "prompts":{"identity":[{"text":"answer"}]}
+                "changeSelection":true, "selectionWitness":true, "prompts":{"identity":[{"thread_identity":true}]}
             }),
         );
         let owner = FakeOwner::default();
