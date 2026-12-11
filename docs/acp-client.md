@@ -96,8 +96,9 @@ inherited API key over its subscription login.
 Usage belongs to the exact Turn attempt. A reported zero means **known zero**;
 missing or unattributable values mean **unknown**, not zero. Cumulative session
 usage or cost and context occupancy must not be converted to per-attempt usage.
-The current client does not map ACP usage into Core, so its delegated attempt
-usage is unknown.
+The client records input, output, cache-read and cache-write counts from the
+exact ACP prompt response when reported. It does not infer missing counts or
+record cost, totals, or usage from session notifications.
 
 An agent with its own shell tool can resolve `shellboy` on `PATH` if its native
 sandbox permits it. This is distinct from the private handler relay and does

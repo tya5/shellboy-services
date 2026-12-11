@@ -84,6 +84,7 @@ impl HandlerClient for FakeOwner {
         outcome: Outcome,
         session: Option<String>,
         reason: Option<FailureReason>,
+        _usage: Option<AttemptUsage>,
     ) -> io::Result<FinishReply> {
         if reason.is_some() {
             self.failure_reasons.lock().unwrap().push(reason);

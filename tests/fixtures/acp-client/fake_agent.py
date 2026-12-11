@@ -9,7 +9,7 @@ SCRIPT_ENV = "SHELLBOY_FAKE_ACP_SCRIPT"
 THREAD_ENV = "SHELLBOY_THREAD_ID"
 AUDIT_ENV = "SHELLBOY_FAKE_ACP_AUDIT"
 MODELS = {"fake-small": "Fake Small", "fake-large": "Fake Large"}
-UPDATE_KINDS = {"agent_message_chunk", "user_message_chunk", "tool_call", "tool_call_update", "plan"}
+UPDATE_KINDS = {"agent_message_chunk", "user_message_chunk", "tool_call", "tool_call_update", "plan", "usage_update"}
 
 
 def emit(**frame):
@@ -58,6 +58,8 @@ def read_script(path):
                 continue
             if step == {"thread_identity": True} or "permission" in step:
                 continue
+            if "finish_usage" in step and index == len(steps) - 1:
+                continue
             if step in ({"quiet": True}, {"exit": True}) and index == len(steps) - 1:
                 continue
             raise ValueError("unknown step or nonfinal terminal step")
@@ -85,8 +87,11 @@ class Agent:
 
     def advance(self, session):
         request, steps = self.active[session]
+        usage = {}
         for step in steps:
-            if "update" in step:
+            if "finish_usage" in step:
+                usage = {"usage": step["finish_usage"]}
+            elif "update" in step:
                 update(session, step["update"])
             elif "thread_identity" in step:
                 update(session, {"sessionUpdate": "agent_message_chunk", "content": {
@@ -117,7 +122,7 @@ class Agent:
         if self.script.get("changeSelection") and self.sessions[session] == "fake-large":
             self.sessions[session] = "fake-small"
             update(session, {"sessionUpdate": "config_option_update", "configOptions": self.declarations(session)})
-        result(request, stopReason="end_turn")
+        result(request, stopReason="end_turn", **usage)
 
     def cancel(self, session):
         active = self.active.pop(session, None)
