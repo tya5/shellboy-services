@@ -16,6 +16,7 @@ type HeldAppend = (
 pub(super) struct FakeOwner {
     updates: Mutex<Vec<(String, String, Update)>>,
     pub(super) finishes: Mutex<Vec<(String, Outcome, Option<String>)>>,
+    selections: Mutex<Vec<(String, ReportedSelection)>>,
     pub(super) failure_reasons: Mutex<Vec<Option<FailureReason>>>,
     checks: Mutex<Vec<(String, CheckReport)>>,
     pub(super) origins: Mutex<Vec<(bool, String)>>,
@@ -84,8 +85,14 @@ impl HandlerClient for FakeOwner {
         outcome: Outcome,
         session: Option<String>,
         reason: Option<FailureReason>,
-        _observation: FinishObservation,
+        observation: FinishObservation,
     ) -> io::Result<FinishReply> {
+        if let Some(selection) = observation.reported_selection {
+            self.selections
+                .lock()
+                .unwrap()
+                .push((attempt.into(), selection));
+        }
         if reason.is_some() {
             self.failure_reasons.lock().unwrap().push(reason);
         }
@@ -127,6 +134,58 @@ fn decodes_published_work_tags() {
     assert!(
         matches!(serde_json::from_value(json!({"kind":"cancelled","attempt_id":"attempt"})).unwrap(), AttemptObservation::Cancelled { attempt_id: id } if id == "attempt")
     );
+}
+
+#[tokio::test]
+async fn finish_reports_late_selection_without_failing_prompt() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let root = tempfile::tempdir().unwrap();
+        let fixture = Fixture::new("selection").with_script(
+            &root.path().join("scenario.json"),
+            json!({
+                "changeSelection":true, "prompts":{"identity":[{"text":"answer"}]}
+            }),
+        );
+        let owner = FakeOwner::default();
+        let mut agent = Agent::open(
+            fixture.launch(),
+            &fixture.cwd,
+            None,
+            PermissionPolicy::Ask,
+            pending(),
+        )
+        .await
+        .unwrap();
+        agent
+            .request_selections(Some("fake-large"), Some("high"))
+            .await
+            .unwrap();
+        assert_eq!(
+            run_prompt(
+                &owner,
+                &mut agent,
+                "reported-attempt",
+                "identity".into(),
+                pending()
+            )
+            .await
+            .unwrap(),
+            (FinishReply::Reported, Outcome::Completed)
+        );
+        assert_eq!(
+            owner.selections.into_inner().unwrap(),
+            [(
+                "reported-attempt".into(),
+                ReportedSelection {
+                    model: Some("fake-small".into()),
+                    effort: Some("high".into())
+                }
+            )]
+        );
+        assert!(agent.shutdown().await.unwrap().status.success());
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
