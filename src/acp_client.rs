@@ -326,7 +326,14 @@ impl AttemptUsage {
     fn from_prompt_reply(reply: &Value) -> Option<Self> {
         // PromptResponse.usage is scoped to the exact request; usage_update
         // can instead describe context occupancy or autonomous work.
-        let count = |key: &str| reply.get("usage")?.get(key)?.as_u64();
+        // Core accepts each counter only within the signed 64-bit range.
+        let count = |key: &str| {
+            reply
+                .get("usage")?
+                .get(key)?
+                .as_u64()
+                .filter(|count| i64::try_from(*count).is_ok())
+        };
         let usage = Self {
             input_tokens: count("inputTokens"),
             output_tokens: count("outputTokens"),

@@ -83,7 +83,7 @@ def smoke(core, handler, root):
             inputTokens=17, outputTokens=5, cachedReadTokens=0, cachedWriteTokens=3,
             totalTokens=25, cost={"amount": 90, "currency": "USD"},
         )}],
-        "usage partial": [{"thread_identity": True}, {"finish_usage": dict(outputTokens=2)}],
+        "usage partial": [{"thread_identity": True}, {"finish_usage": dict(inputTokens=2**63, outputTokens=2, cachedReadTokens=0)}],
         "usage unreported": [{"thread_identity": True}, {"update": dict(
             sessionUpdate="usage_update", used=1000, size=10000,
         )}],
@@ -143,17 +143,19 @@ def smoke(core, handler, root):
         return run, answers[0]
 
     def check_usage(thread):
-        for prompt, expected in (
-            ("usage reported", dict(input_tokens=17, output_tokens=5,
-                                    input_tokens_details={"cached_tokens": 0})),
-            ("usage partial", dict(output_tokens=2)),
-            ("usage unreported", {}),
+        for prompt, input_tokens, output_tokens, cached_tokens in (
+            ("usage reported", 17, 5, 0),
+            ("usage partial", None, 2, 0),
+            ("usage unreported", None, None, None),
         ):
             run, answer = completed_prompt(thread, prompt)
             attempt = answer["provenance"]["attempt_id"]
             saved = call("usage", "get", "--attempt", attempt)
             assert (saved["attempt_id"], saved["thread_id"], saved["run_id"]) == (attempt, thread, run), saved
-            assert saved["usage"] == expected, saved
+            usage = saved["usage"]
+            assert usage.get("input_tokens") == input_tokens, saved
+            assert usage.get("output_tokens") == output_tokens, saved
+            assert (usage.get("input_tokens_details") or {}).get("cached_tokens") == cached_tokens, saved
 
     def audit_rows():
         return [json.loads(line) for line in audit.read_text().splitlines()]
