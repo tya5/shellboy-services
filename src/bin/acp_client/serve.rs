@@ -482,7 +482,7 @@ for line in sys.stdin:
             let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/acp-client/fake_agent.py");
             let scenario = |file: &str, code: i32| {
                 let path = root.path().join(file);
-                std::fs::write(&path, json!({"exitCode":code,"prompts":{"prompt":[{"thread_identity":true}],"check":[{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"OK"}}}]}}).to_string()).unwrap();
+                std::fs::write(&path, json!({"exitCode":code,"savedSessionId":"fake-session-1","prompts":{"prompt":[{"thread_identity":true}],"check":[{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"OK"}}}]}}).to_string()).unwrap();
                 path
             };
             let config = AgentCommand {

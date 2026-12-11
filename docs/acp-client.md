@@ -54,10 +54,12 @@ inherited API key over its subscription login.
   tool calls and results are reported as tool facts, not Shellboy shell
   executions. The handler does not provide ACP filesystem or terminal tools
   or grant permission requests without owner authority.
-- One ACP process/session is held per Thread. Core stores the session reference
-  when a Turn completes. After restart a saved session is loaded only if the
-  peer advertises `loadSession`; the client does not silently open a substitute
-  session or resend a prompt whose outcome is uncertain.
+- Each delegated Turn launches a native ACP process with that Turn's Core
+  origin, after joining the previous child. Continuity requires `loadSession`:
+  the handler loads the exact saved session when supported. If the agent does
+  not advertise `loadSession`, each Turn starts a fresh session, with no
+  History replay. A failed load is not replaced with a new session, and an
+  uncertain prompt is never replayed.
 - Thread model and effort are requests, not guarantees about what runs. If
   the request differs from the last value the session reported, the client
   waits for the setter reply before prompting. An explicit setter refusal
@@ -81,7 +83,8 @@ inherited API key over its subscription login.
    Thread session or a prompt. The child supervisor owns best-effort cleanup.
    Authentication is reported as `unknown` in this
    implementation. Resume is reported only if the agent advertises
-   `loadSession`. A pass is not proof that the agent can answer.
+   `loadSession`. If resume is unavailable, Turns start fresh rather than
+   continuing the prior agent session. A pass is not proof that the agent can answer.
 2. **Try a reply** is an explicit `shellboy connection test --connection
    local_agent --try-reply`. It sends one small owner-provided prompt in a new,
    disposable session outside Thread History. It may consume provider quota.
@@ -100,4 +103,4 @@ An agent with its own shell tool can resolve `shellboy` on `PATH` if its native
 sandbox permits it. This is distinct from the private handler relay and does
 not turn the agent's shell into a Shellboy shell execution. Authenticated CLI
 calls as the delegated Thread against the launching owner require a Core-issued
-execution-scoped origin, not merely a Thread ID or a binary on `PATH`. Core issues that origin when the Thread agent process launches. The scoped origin remains valid across Turns in the same process and is retired when the child exits. Diagnostics receive no origin. This does not establish descendant containment or relax the agent sandbox, and the handler token is never forwarded.
+execution-scoped origin, not merely a Thread ID or a binary on `PATH`. Core issues that origin when the Thread agent process launches. The scoped origin is valid only during the issuing attempt. Core retires it when that attempt settles or is cancelled, even if the same process handles later Turns. Diagnostics receive no origin. This does not establish descendant containment or relax the agent sandbox, and the handler token is never forwarded.
