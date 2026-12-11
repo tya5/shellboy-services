@@ -209,7 +209,7 @@ def smoke(core, handler, root):
             selected = call("thread", "create", "--model", "fake-large", "--effort", "high")["thread_id"]
             run, answer = completed_prompt(selected)
             attempt = answer["provenance"]["attempt_id"]
-            items = call("status", "--run", run, "--all")["page"]["items"]
+            items = call("status", "--run", run, "--all")["items"]
             rows = [row for row in items if row["kind"] == "attempt" and row["id"] == attempt]
             assert len(rows) == 1, items
             assert rows[0]["attempt_model"] == "fake-large", rows
