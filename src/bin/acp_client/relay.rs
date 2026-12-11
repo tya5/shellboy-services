@@ -18,7 +18,7 @@ use tokio::{
 };
 
 // Keep this in sync with the Core revision pinned for the ACP client.
-const PROTOCOL_VERSION: u32 = 107;
+const PROTOCOL_VERSION: u32 = 108;
 const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Serialize)]
@@ -565,7 +565,10 @@ for line in sys.stdin:
                     Outcome::Completed,
                     None,
                     None,
-                    FinishObservation { usage, ..Default::default() },
+                    FinishObservation {
+                        usage,
+                        ..Default::default()
+                    },
                 )
                 .await;
             client.shutdown().await?;
