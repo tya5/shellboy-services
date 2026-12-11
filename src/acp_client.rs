@@ -363,6 +363,12 @@ enum PromptPhase {
     CancelledBeforeSend,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PromptCancellation {
+    NotSent,
+    MayHaveRun,
+}
+
 struct Active {
     id: u64,
     phase: PromptPhase,
@@ -565,25 +571,31 @@ impl Agent {
     }
 
     pub fn cancel(&mut self) -> io::Result<()> {
+        self.cancel_prompt().map(|_| ())
+    }
+
+    fn cancel_prompt(&mut self) -> io::Result<PromptCancellation> {
         let Some(active) = self.active.as_mut() else {
-            return Ok(());
+            return Ok(PromptCancellation::MayHaveRun);
         };
-        if active.phase != PromptPhase::Running {
-            return Ok(());
+        match active.phase {
+            PromptPhase::CancelledBeforeSend => return Ok(PromptCancellation::NotSent),
+            PromptPhase::Cancelling => return Ok(PromptCancellation::MayHaveRun),
+            PromptPhase::Running => {}
         }
         if matches!(
             self.wire.retire_unsent(active.id),
             SendDisposition::UnsentRetired
         ) {
             active.phase = PromptPhase::CancelledBeforeSend;
-            return Ok(());
+            return Ok(PromptCancellation::NotSent);
         }
         active.phase = PromptPhase::Cancelling;
         self.wire.send(json!({"jsonrpc":"2.0", "method":"session/cancel", "params":{"sessionId":self.session_id}}))?;
         if let Some(pending) = active.approval.take() {
             self.permission_response(pending.id, None)?;
         }
-        Ok(())
+        Ok(PromptCancellation::MayHaveRun)
     }
 
     pub fn answer_permission(&mut self, key: u64, option: Option<&str>) -> io::Result<()> {

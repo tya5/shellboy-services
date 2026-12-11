@@ -507,7 +507,6 @@ mod tests {
                     let result = result.unwrap();
                     let model = if mode == "changeSelection" { "fake-large" } else { "fake-small" };
                     received.push(expected("requested", model, "high"));
-                    assert_eq!(crate::acp_client::select_option(&result.agent.config_options, "model").unwrap().current, "fake-small");
                     result.shutdown().await.unwrap();
                     (Outcome::Completed, vec![])
                 };

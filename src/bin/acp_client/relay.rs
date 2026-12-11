@@ -96,6 +96,18 @@ impl Client {
         })
     }
 
+    pub(super) async fn shutdown(&self) -> io::Result<()> {
+        async fn close(lane: &Mutex<Lane>) -> io::Result<()> {
+            let mut lane = lane.lock().await;
+            match *lane {
+                Lane::Empty => Ok(()),
+                _ => lane.retire().await,
+            }
+        }
+        let (pull, writes) = tokio::join!(close(&self.pull), close(&self.writes));
+        pull.and(writes)
+    }
+
     #[cfg(test)]
     pub(super) fn scripted(directory: &std::path::Path, script: &str) -> io::Result<Self> {
         let program = std::env::var_os("SHELLBOY_TEST_PYTHON")
