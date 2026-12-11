@@ -93,7 +93,7 @@ async fn ask_then_finish_before_dispatching_held_input() {
                     assert!(agent.answer_permission(id + 1, None).is_err());
                     agent.answer_permission(id, Some(&choices[0].id)).unwrap();
                 }
-                Event::Finished { reason } => {
+                Event::Finished { reason, .. } => {
                     assert_eq!(reason, "end_turn");
                     break;
                 }
@@ -133,7 +133,7 @@ async fn load_cancel_and_allow_on_independent_threads() {
         assert!(matches!(second.next_event().await.unwrap(), Event::TextDelta(s) if s == "second-thread"));
         first.cancel().unwrap();
         assert!(!first.start_next().await.unwrap());
-        assert!(matches!(first.next_event().await.unwrap(), Event::Finished { reason } if reason == "cancelled"));
+        assert!(matches!(first.next_event().await.unwrap(), Event::Finished { reason, .. } if reason == "cancelled"));
         first.start_next().await.unwrap();
         assert!(matches!(first.next_event().await.unwrap(), Event::TextDelta(s) if s == "first-thread"));
         assert!(matches!(first.next_event().await.unwrap(), Event::Finished { .. }));
@@ -144,7 +144,7 @@ async fn load_cancel_and_allow_on_independent_threads() {
         loop {
             match first.next_event().await.unwrap() {
                 Event::Approval { automated: Some(Some(_)), .. } => allowed = true,
-                Event::Finished { reason } => { assert_eq!(reason, "end_turn"); break; }
+                Event::Finished { reason, .. } => { assert_eq!(reason, "end_turn"); break; }
                 _ => {}
             }
         }
@@ -183,10 +183,10 @@ async fn prompt_and_cancel_progress_while_peer_fills_stdout() {
         agent.hold_prompt("follow-up".into()).unwrap();
         agent.cancel().unwrap();
         assert!(!agent.start_next().await.unwrap());
-        assert!(matches!(agent.next_event().await.unwrap(), Event::Finished { reason } if reason == "cancelled"));
+        assert!(matches!(agent.next_event().await.unwrap(), Event::Finished { reason, .. } if reason == "cancelled"));
         assert!(agent.start_next().await.unwrap());
         assert!(matches!(agent.next_event().await.unwrap(), Event::TextDelta(s) if s == "active-marker"));
-        assert!(matches!(agent.next_event().await.unwrap(), Event::Finished { reason } if reason == "end_turn"));
+        assert!(matches!(agent.next_event().await.unwrap(), Event::Finished { reason, .. } if reason == "end_turn"));
         agent.shutdown().await.unwrap();
     }).await.expect("duplex pipe watchdog");
 }
@@ -302,10 +302,10 @@ async fn cancel_before_send_retires_prompt_without_wire_work() {
         agent.hold_prompt("identity".into()).unwrap();
         agent.cancel().unwrap();
         assert!(!agent.start_next().await.unwrap());
-        assert!(matches!(agent.next_event().await.unwrap(), Event::Finished { reason } if reason == "cancelled"));
+        assert!(matches!(agent.next_event().await.unwrap(), Event::Finished { reason, .. } if reason == "cancelled"));
         assert!(agent.start_next().await.unwrap());
         assert!(matches!(agent.next_event().await.unwrap(), Event::TextDelta(text) if text == "follow-up"));
-        assert!(matches!(agent.next_event().await.unwrap(), Event::Finished { reason } if reason == "end_turn"));
+        assert!(matches!(agent.next_event().await.unwrap(), Event::Finished { reason, .. } if reason == "end_turn"));
         agent.shutdown().await.unwrap();
         let observed = audit(&path);
         assert_eq!(observed.last(), Some(&json!({"eof":true})));

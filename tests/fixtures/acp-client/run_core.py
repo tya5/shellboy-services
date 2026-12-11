@@ -78,6 +78,16 @@ def smoke(core, handler, root):
     scenario["cancelGate"] = dict(seen=str(cancel_seen), release=str(cancel_release))
     scenario["savedSessionId"] = "fake-session-1"
     scenario["loadSession"] = False
+    scenario["prompts"].update({
+        "usage reported": [{"thread_identity": True}, {"finish_usage": dict(
+            inputTokens=17, outputTokens=5, cachedReadTokens=0, cachedWriteTokens=3,
+            totalTokens=25, cost={"amount": 90, "currency": "USD"},
+        )}],
+        "usage partial": [{"thread_identity": True}, {"finish_usage": dict(outputTokens=2)}],
+        "usage unreported": [{"thread_identity": True}, {"update": dict(
+            sessionUpdate="usage_update", used=1000, size=10000,
+        )}],
+    })
     script.write_text(json.dumps(scenario))
     argv = [str(handler), "--shellboy", str(core), "--", sys.executable, "-c",
             "import os,runpy,sys; assert 'SHELLBOY_AGENT_HANDLER_TOKEN' not in os.environ; "
@@ -123,13 +133,27 @@ def smoke(core, handler, root):
     def history(thread, run):
         return call("history", "list", "--thread", thread, "--run", run)["items"]
 
-    def completed_prompt(thread):
-        run = send(thread, "identity")
+    def completed_prompt(thread, prompt="identity"):
+        run = send(thread, prompt)
         wait = wait_for_run(run)
         assert wait["status"] == "satisfied", wait
         rows = history(thread, run)
-        assert any(row["kind"] == "assistant_response" and row["excerpt"] == thread
-                   for row in rows), rows
+        answers = [row for row in rows if row["kind"] == "assistant_response"]
+        assert len(answers) == 1 and answers[0]["excerpt"] == thread, rows
+        return run, answers[0]
+
+    def check_usage(thread):
+        for prompt, expected in (
+            ("usage reported", dict(input_tokens=17, output_tokens=5,
+                                    input_tokens_details={"cached_tokens": 0})),
+            ("usage partial", dict(output_tokens=2)),
+            ("usage unreported", {}),
+        ):
+            run, answer = completed_prompt(thread, prompt)
+            attempt = answer["provenance"]["attempt_id"]
+            saved = call("usage", "get", "--attempt", attempt)
+            assert (saved["attempt_id"], saved["thread_id"], saved["run_id"]) == (attempt, thread, run), saved
+            assert saved["usage"] == expected, saved
 
     def audit_rows():
         return [json.loads(line) for line in audit.read_text().splitlines()]
@@ -167,6 +191,8 @@ def smoke(core, handler, root):
                 completed_prompt(thread)
             methods = [row.get("method") for row in audit_rows()[start:]]
             assert methods.count("session/new") == 6 and "session/load" not in methods, methods
+
+            check_usage(first)
 
             for cancelled_thread in (thread, call("thread", "create")["thread_id"]):
                 prefix = len(audit_rows())

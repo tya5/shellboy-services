@@ -310,6 +310,33 @@ pub struct Choice {
     pub kind: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct AttemptUsage {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cached_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_creation_tokens: Option<u64>,
+}
+
+impl AttemptUsage {
+    fn from_prompt_reply(reply: &Value) -> Option<Self> {
+        // PromptResponse.usage is scoped to the exact request; usage_update
+        // can instead describe context occupancy or autonomous work.
+        let count = |key: &str| reply.get("usage")?.get(key)?.as_u64();
+        let usage = Self {
+            input_tokens: count("inputTokens"),
+            output_tokens: count("outputTokens"),
+            cached_tokens: count("cachedReadTokens"),
+            cache_creation_tokens: count("cachedWriteTokens"),
+        };
+        (usage != Self::default()).then_some(usage)
+    }
+}
+
 #[derive(Debug)]
 pub enum Event {
     TextDelta(String),
@@ -326,6 +353,7 @@ pub enum Event {
     Refused,
     Finished {
         reason: String,
+        usage: Option<AttemptUsage>,
     },
 }
 
@@ -650,6 +678,7 @@ impl Agent {
                 self.active = None;
                 return Ok(Event::Finished {
                     reason: "cancelled".into(),
+                    usage: None,
                 });
             }
             let id = active.id;
@@ -663,9 +692,11 @@ impl Agent {
                     self.active = None;
                     return Ok(Event::Refused);
                 }
-                let reason = text(reply?, "stopReason")?.to_owned();
+                let reply = reply?;
+                let reason = text(reply, "stopReason")?.to_owned();
+                let usage = AttemptUsage::from_prompt_reply(reply);
                 self.active = None;
-                return Ok(Event::Finished { reason });
+                return Ok(Event::Finished { reason, usage });
             }
             let running = active.phase == PromptPhase::Running;
             if self.apply_config_update(&frame)? {

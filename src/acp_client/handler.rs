@@ -12,7 +12,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{Agent, Event, Launch, PromptCancellation, Tool};
+use super::{Agent, AttemptUsage, Event, Launch, PromptCancellation, Tool};
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -153,6 +153,7 @@ pub trait HandlerClient {
         outcome: Outcome,
         session: Option<String>,
         failure_reason: Option<FailureReason>,
+        usage: Option<AttemptUsage>,
     ) -> impl Future<Output = io::Result<FinishReply>> + Send;
     fn finish_check(
         &self,
@@ -415,7 +416,7 @@ async fn drive_reply_check(
         };
         match event {
             Event::TextDelta(text) => received_text |= !text.trim().is_empty(),
-            Event::Finished { reason } => return Ok(reason == "end_turn" && received_text),
+            Event::Finished { reason, .. } => return Ok(reason == "end_turn" && received_text),
             Event::Refused => return Ok(false),
             Event::Approval {
                 id,
@@ -452,13 +453,13 @@ async fn refuse_turn_with_reason(
     reason: Option<FailureReason>,
 ) -> io::Result<()> {
     match owner
-        .finish(None, attempt, Outcome::Failed, None, reason)
+        .finish(None, attempt, Outcome::Failed, None, reason, None)
         .await?
     {
         FinishReply::Reported => Ok(()),
         FinishReply::Cancelled { attempt_id } if attempt_id == attempt => {
             match owner
-                .finish(None, attempt, Outcome::Cancelled, None, None)
+                .finish(None, attempt, Outcome::Cancelled, None, None, None)
                 .await?
             {
                 FinishReply::Cancelled { attempt_id } if attempt_id == attempt => Ok(()),
@@ -522,18 +523,17 @@ async fn drive_prompt(
 ) -> io::Result<(FinishReply, Outcome)> {
     let mut cancel = std::pin::pin!(cancel);
     let mut tools = ToolProjection::default();
-    let reason = 'prompt: loop {
+    let (reason, usage) = 'prompt: loop {
         let event = tokio::select! {
             biased;
             () = &mut cancel => {
-                cancel_and_settle(agent).await?;
-                break "cancelled".into();
+                break ("cancelled".into(), cancel_and_settle(agent).await?);
             }
             event = agent.next_event() => event.map_err(prompt_response_error)?,
         };
         let updates = match event {
-            Event::Finished { reason } => break reason,
-            Event::Refused => break "refused".into(),
+            Event::Finished { reason, usage } => break (reason, usage),
+            Event::Refused => break ("refused".into(), None),
             Event::TextDelta(delta) => [Some(Update::Text { delta }), None],
             Event::ToolCall(tool) => tools.declare(tool),
             Event::ToolResult(tool) => [tools.complete(tool), None],
@@ -556,8 +556,7 @@ async fn drive_prompt(
                     // The owner still owns this append, even while ACP is settling.
                     let (receipt, settlement) = tokio::join!(&mut append, cancel_and_settle(agent));
                     check_append_attempt(receipt?, attempt)?;
-                    settlement?;
-                    break 'prompt "cancelled".into();
+                    break 'prompt ("cancelled".into(), settlement?);
                 }
                 receipt = &mut append => receipt,
             };
@@ -570,8 +569,7 @@ async fn drive_prompt(
                 }
             };
             if rejected {
-                cancel_and_settle(agent).await?;
-                break 'prompt "cancelled".into();
+                break 'prompt ("cancelled".into(), cancel_and_settle(agent).await?);
             }
         }
     };
@@ -582,14 +580,14 @@ async fn drive_prompt(
     };
     let session = Some(agent.session_id.clone());
     let mut receipt = owner
-        .finish(None, attempt, outcome, session.clone(), None)
+        .finish(None, attempt, outcome, session.clone(), None, usage)
         .await?;
     if matches!(&receipt, FinishReply::Cancelled { attempt_id } if attempt_id == attempt)
         && outcome != Outcome::Cancelled
     {
         // The prior receipt explicitly fenced completion, not an ambiguous send.
         receipt = owner
-            .finish(None, attempt, Outcome::Cancelled, session, None)
+            .finish(None, attempt, Outcome::Cancelled, session, None, usage)
             .await?;
     }
     if matches!(&receipt, FinishReply::Cancelled { attempt_id } if attempt_id != attempt) {
@@ -608,7 +606,7 @@ fn check_append_attempt(reply: AppendReply, attempt: &str) -> io::Result<bool> {
     }
 }
 
-async fn cancel_and_settle(agent: &mut Agent) -> io::Result<()> {
+async fn cancel_and_settle(agent: &mut Agent) -> io::Result<Option<AttemptUsage>> {
     agent.cancel()?;
     // Bound the wait for the ACP cancellation reply, not the future that
     // owns the session and must join its child before returning.
@@ -616,7 +614,8 @@ async fn cancel_and_settle(agent: &mut Agent) -> io::Result<()> {
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "ACP cancellation did not settle"))?;
     match event.map_err(prompt_response_error)? {
-        Event::Finished { .. } | Event::Refused => Ok(()),
+        Event::Finished { usage, .. } => Ok(usage),
+        Event::Refused => Ok(None),
         _ => Err(io::Error::other("Unexpected ACP event after cancellation")),
     }
 }

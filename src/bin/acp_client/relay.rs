@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use shellboy_cgi::acp_client::AttemptUsage;
 use shellboy_cgi::acp_client::handler::RelayCleanupUnconfirmed;
 use shellboy_cgi::acp_client::handler::{
     AppendReply, AttemptEnd, AttemptObservation, CheckReply, CheckReport, CoreRefusal,
@@ -367,10 +368,14 @@ impl HandlerClient for Client {
         outcome: Outcome,
         session: Option<String>,
         failure_reason: Option<FailureReason>,
+        usage: Option<AttemptUsage>,
     ) -> io::Result<FinishReply> {
         let mut args = json!({"handler":self.key,"attempt_id":attempt,"outcome":outcome,"backend_session":session});
         if let Some(reason) = failure_reason {
             args["failure_reason"] = json!(reason);
+        }
+        if let Some(usage) = usage {
+            args["usage"] = json!(usage);
         }
         self.request(&self.writes, operation, "agent.turn.finish", args)
             .await
@@ -492,6 +497,79 @@ mod tests {
     use std::{path::Path, time::Duration};
 
     #[tokio::test]
+    async fn finish_wire_includes_reported_cache_writes() -> io::Result<()> {
+        use shellboy_cgi::acp_client::{Agent, Event, Launch, PermissionPolicy};
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let root = tempfile::tempdir()?;
+            let scenario = root.path().join("usage.json");
+            std::fs::write(
+                &scenario,
+                json!({"prompts":{"usage":[{"finish_usage":{
+                    "inputTokens":17,"outputTokens":5,"cachedReadTokens":0,"cachedWriteTokens":3,
+                    "totalTokens":25,"cost":{"amount":90,"currency":"USD"}
+                }}]}})
+                .to_string(),
+            )?;
+            let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/acp-client/fake_agent.py");
+            let python = std::env::var_os("SHELLBOY_TEST_PYTHON")
+                .unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into());
+            let argv = [python, fixture.into()];
+            let mut env: Vec<_> = std::env::vars_os()
+                .filter(|(key, _)| {
+                    ["PATH", "SystemRoot", "WINDIR"]
+                        .iter()
+                        .any(|name| key.eq_ignore_ascii_case(name))
+                })
+                .collect();
+            env.push(("SHELLBOY_FAKE_ACP_SCRIPT".into(), scenario.into()));
+            let mut agent = Agent::open(
+                Launch::new(&argv, &env),
+                root.path(),
+                None,
+                PermissionPolicy::Ask,
+                std::future::pending(),
+            )
+            .await?;
+            agent.hold_prompt("usage".into())?;
+            assert!(agent.start_next().await?);
+            let Event::Finished { usage, .. } = agent.next_event().await? else {
+                panic!("expected prompt response")
+            };
+            agent.shutdown().await?;
+            let client = Client::scripted(
+                root.path(),
+                r#"
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    assert req['command'] == 'agent.turn.finish', req
+    args = req['args']
+    assert args['attempt_id'] == 'attempt-with-usage', args
+    assert args['usage'] == dict(input_tokens=17, output_tokens=5,
+                                cached_tokens=0, cache_creation_tokens=3), args
+    print(json.dumps(dict(ok=True, protocol_version=req['protocol_version'],
+        operation_id='fixture.0:'+req['operation_id'], result=dict(kind='reported'))), flush=True)
+"#,
+            )?;
+            let result = client
+                .finish(
+                    None,
+                    "attempt-with-usage",
+                    Outcome::Completed,
+                    None,
+                    None,
+                    usage,
+                )
+                .await;
+            client.shutdown().await?;
+            assert_eq!(result?, FinishReply::Reported);
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
     async fn relay_preserves_windows_paths_across_crlf_replies() -> io::Result<()> {
         let python = std::env::var_os("SHELLBOY_TEST_PYTHON")
             .unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into());
@@ -592,7 +670,7 @@ for line in sys.stdin:
             let lost = client.finish_check(None, "check", CheckReport::Reply { received_reply: true }).await.unwrap_err();
             assert_eq!(lost.kind(), io::ErrorKind::UnexpectedEof);
             assert_eq!(client.append(None, "later", Update::Text { delta: "answer".into() }).await?, AppendReply::Accepted);
-            assert_eq!(client.finish(None, "later", Outcome::Completed, None, None).await?, FinishReply::Reported);
+            assert_eq!(client.finish(None, "later", Outcome::Completed, None, None, None).await?, FinishReply::Reported);
             client.writes.into_inner().retire().await?;
             assert_eq!(std::fs::read_to_string(directory.path().join("seen"))?.lines().filter(|cmd| *cmd == "agent.check.finish").count(), 1);
             Ok(())
