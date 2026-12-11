@@ -340,10 +340,10 @@ async fn cancel_before_send_retires_prompt_without_wire_work() {
         agent.hold_prompt("identity".into()).unwrap();
         agent.cancel().unwrap();
         assert!(!agent.start_next().await.unwrap());
-        assert!(matches!(agent.next_event().await.unwrap(), Event::Finished { reason, .. } if reason == "cancelled"));
+        assert!(matches!(agent.next_event().await.unwrap(), Event::Finished { reason, observation } if reason == "cancelled" && observation.reported_selection.is_none()));
         assert!(agent.start_next().await.unwrap());
         assert!(matches!(agent.next_event().await.unwrap(), Event::TextDelta(text) if text == "follow-up"));
-        assert!(matches!(agent.next_event().await.unwrap(), Event::Finished { reason, .. } if reason == "end_turn"));
+        assert!(matches!(agent.next_event().await.unwrap(), Event::Finished { reason, observation } if reason == "end_turn" && observation.reported_selection.is_some()));
         agent.shutdown().await.unwrap();
         let observed = audit(&path);
         assert_eq!(observed.last(), Some(&json!({"eof":true})));

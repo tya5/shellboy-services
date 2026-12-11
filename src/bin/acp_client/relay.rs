@@ -536,7 +536,7 @@ mod tests {
             .await?;
             agent.hold_prompt("usage".into())?;
             assert!(agent.start_next().await?);
-            let Event::Finished { usage, .. } = agent.next_event().await? else {
+            let Event::Finished { observation, .. } = agent.next_event().await? else {
                 panic!("expected prompt response")
             };
             agent.shutdown().await?;
@@ -566,7 +566,7 @@ for line in sys.stdin:
                     None,
                     None,
                     FinishObservation {
-                        usage,
+                        usage: observation.usage,
                         ..Default::default()
                     },
                 )

@@ -427,10 +427,10 @@ pub enum Event {
         choices: Vec<Choice>,
         automated: Option<Option<String>>,
     },
-    Refused,
+    Refused(handler::FinishObservation),
     Finished {
         reason: String,
-        usage: Option<AttemptUsage>,
+        observation: handler::FinishObservation,
     },
 }
 
@@ -767,7 +767,7 @@ impl Agent {
                 self.active = None;
                 return Ok(Event::Finished {
                     reason: "cancelled".into(),
-                    usage: None,
+                    observation: handler::FinishObservation::default(),
                 });
             }
             let id = active.id;
@@ -779,13 +779,22 @@ impl Agent {
                     && frame["error"]["message"].is_string()
                 {
                     self.active = None;
-                    return Ok(Event::Refused);
+                    return Ok(Event::Refused(handler::FinishObservation {
+                        usage: None,
+                        reported_selection: self.reported_selection(),
+                    }));
                 }
                 let reply = reply?;
                 let reason = text(reply, "stopReason")?.to_owned();
                 let usage = AttemptUsage::from_prompt_reply(reply);
                 self.active = None;
-                return Ok(Event::Finished { reason, usage });
+                return Ok(Event::Finished {
+                    reason,
+                    observation: handler::FinishObservation {
+                        usage,
+                        reported_selection: self.reported_selection(),
+                    },
+                });
             }
             let running = active.phase == PromptPhase::Running;
             if self.apply_config_update(&frame)? {
