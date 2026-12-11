@@ -503,7 +503,7 @@ impl Agent {
             let Some(target) = target else { continue };
             let option = select_option(&self.config_options, category)
                 .filter(|option| option.values.contains(&target))
-                .ok_or_else(selection_refused)?;
+                .ok_or_else(|| invalid("Agent does not declare the requested option"))?;
             if option.current != target {
                 let (id, target) = (option.id.to_owned(), target.to_owned());
                 self.set_option(&id, &target).await?;
