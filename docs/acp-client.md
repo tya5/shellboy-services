@@ -109,3 +109,8 @@ sandbox permits it. This is distinct from the private handler relay and does
 not turn the agent's shell into a Shellboy shell execution. Authenticated CLI
 calls as the delegated Thread against the launching owner require a Core-issued
 execution-scoped origin, not merely a Thread ID or a binary on `PATH`. Core issues that origin when the Thread agent process launches. The scoped origin is valid only during the issuing attempt. Core retires it when that attempt settles or is cancelled, even if the same process handles later Turns. Diagnostics receive no origin. This does not establish descendant containment or relax the agent sandbox, and the handler token is never forwarded.
+
+A settled delegated attempt can show `reported_selection` in Core status: the
+last model and effort values reported by that ACP session before its terminal
+prompt response. These are observations, not guarantees; a substitution does
+not fail or retry the Turn.
