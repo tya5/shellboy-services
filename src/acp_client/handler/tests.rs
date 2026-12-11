@@ -277,6 +277,41 @@ async fn cancels_the_peer_while_an_append_receipt_is_held() {
 }
 
 #[tokio::test]
+async fn check_reports_only_a_unique_active_auth_label() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let root = tempfile::tempdir().unwrap();
+        for (case, status, auth, label) in [
+            ("active", json!({"state":"authenticated","accounts":[
+                {"active":true,"label":"Fixture Route","email":"omitted@example.test","description":"omit this"},
+                {"active":false,"label":"Other Route"}
+            ]}), "signed_in", Some("Fixture Route")),
+            ("ambiguous", json!({"state":"authenticated","accounts":[
+                {"active":true,"label":"First"}, {"active":true,"label":"Second"}
+            ]}), "signed_in", None),
+            ("signed-out", json!({"state":"unauthenticated"}), "not_signed_in", None),
+            ("unknown", json!({"state":"unknown"}), "unknown", None),
+        ] {
+            let audit_path = root.path().join(format!("{case}.audit"));
+            let fixture = Fixture::new("check").with_audit(&audit_path).with_script(
+                &root.path().join(format!("{case}.json")), json!({"prompts":{}, "authStatus":status}),
+            );
+            let owner = FakeOwner::default();
+            let receipt = run_check(&owner, None, case, fixture.launch(), pending()).await.unwrap();
+            assert_eq!(receipt, HandshakeOutcome::Reported(CheckReply::Reported));
+            let checks = owner.checks.into_inner().unwrap();
+            let report = serde_json::to_value(&checks[0].1).unwrap();
+            assert_eq!(report["auth"], auth);
+            assert_eq!(report.get("auth_label").and_then(serde_json::Value::as_str), label);
+            assert!(!report.to_string().contains("omitted@example.test"));
+            assert!(!report.to_string().contains("omit this"));
+            let records = audit(&audit_path);
+            assert_eq!(records.iter().filter_map(|row| row["method"].as_str()).collect::<Vec<_>>(),
+                ["initialize", "session/new", "session/delete", "auth/status"]);
+        }
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn check_reports_handshake_and_models_without_prompt() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let root = tempfile::tempdir().unwrap();
@@ -309,6 +344,7 @@ async fn check_reports_handshake_and_models_without_prompt() {
         assert_eq!(*auth, AuthState::Unknown);
         let records = audit(&path);
         assert!(records.iter().any(|event| event["method"] == "initialize"));
+        assert!(!records.iter().any(|event| event["method"] == "auth/status"));
         assert!(capabilities.model_options);
         assert_eq!(capabilities.models, ["fake-small", "fake-large"]);
         let sessions: Vec<_> = records
