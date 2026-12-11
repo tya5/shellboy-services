@@ -381,7 +381,11 @@ async fn cancelling_quiet_initialization_waits_for_child_disposition() {
             json!({"quietInitialize":true, "prompts":{}, "exitCode":23}),
         );
         let (launch, ready) = quiet_readiness(&fixture);
-        let result = check(launch, ready).await;
+        let result = check(launch, async {
+            ready.await;
+            CheckCutoff::OwnerStopping
+        })
+        .await;
         assert!(result.cancelled);
         assert!(!result.version_ok);
         let exit = result.exit.unwrap();
