@@ -312,6 +312,78 @@ async fn check_reports_only_a_unique_active_auth_label() {
 }
 
 #[tokio::test]
+async fn auth_cutoff_reports_catalogue_only_on_budget_expiry() {
+    use crate::acp_client::CheckCutoff;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for reason in [CheckCutoff::BudgetExpired, CheckCutoff::OwnerStopping] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("audit");
+            let fixture = Fixture::new("check-cutoff").with_audit(&path).with_script(
+                &root.path().join("scenario.json"),
+                json!({"prompts":{}, "authStatus":{}, "quietAuthStatus":true}),
+            );
+            let (reader, writer) = io::pipe().unwrap();
+            let launch = Launch {
+                test_stderr: Some(writer.into()),
+                ..fixture.launch()
+            };
+            let cutoff = async move {
+                let marker = tokio::task::spawn_blocking(move || {
+                    use std::io::BufRead;
+                    let mut line = String::new();
+                    io::BufReader::new(reader).read_line(&mut line).unwrap();
+                    line
+                })
+                .await
+                .unwrap();
+                assert_eq!(marker.trim_end(), "auth/status received");
+                reason
+            };
+            let owner = FakeOwner::default();
+            let outcome = run_check(&owner, None, "exact-check", launch, cutoff)
+                .await
+                .unwrap();
+            let reports = owner.checks.into_inner().unwrap();
+            if reason == CheckCutoff::BudgetExpired {
+                assert_eq!(outcome, HandshakeOutcome::Reported(CheckReply::Reported));
+                let [
+                    (
+                        _,
+                        CheckReport::Handshake {
+                            capabilities,
+                            auth,
+                            auth_label,
+                            ..
+                        },
+                    ),
+                ] = reports.as_slice()
+                else {
+                    panic!("expected one handshake report");
+                };
+                assert_eq!(capabilities.models, ["fake-small", "fake-large"]);
+                assert_eq!(*auth, AuthState::Unknown);
+                assert!(auth_label.is_none());
+            } else {
+                assert_eq!(outcome, HandshakeOutcome::Cancelled);
+                assert!(reports.is_empty());
+            }
+            let records = audit(&path);
+            assert_eq!(
+                records
+                    .iter()
+                    .filter(|row| row["method"] == "auth/status")
+                    .count(),
+                1
+            );
+            assert!(records.iter().any(|row| row["method"] == "session/delete"));
+            assert_eq!(records.last(), Some(&json!({"eof":true})));
+        }
+    })
+    .await
+    .expect("auth cutoff watchdog");
+}
+
+#[tokio::test]
 async fn check_reports_handshake_and_models_without_prompt() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let root = tempfile::tempdir().unwrap();

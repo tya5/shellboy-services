@@ -215,6 +215,44 @@ async fn startup_refusal_waits_for_peer_exit() {
 }
 
 #[tokio::test]
+async fn auth_cutoff_withdraws_unsent_request_but_flushes_cleanup() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit");
+        let fixture = Fixture::new("auth-cutoff").with_audit(&path).with_script(
+            &dir.path().join("scenario.json"),
+            json!({"prompts":{}, "authStatus":{}}),
+        );
+        let mut wire = Wire::spawn(fixture.launch(), None).unwrap();
+        let handshake = initialize(&mut wire).await.unwrap();
+        let (session, _) = probe_models(&mut wire, dir.path()).await.unwrap();
+        assert!(queue_probe_cleanup(
+            &mut wire,
+            &handshake.capabilities,
+            session
+        ));
+        // A ready cutoff wins before any write of the newly enqueued auth frame.
+        assert_eq!(
+            optional_auth(&mut wire, std::future::ready(CheckCutoff::BudgetExpired)).await,
+            Err(CheckCutoff::BudgetExpired)
+        );
+        assert!(
+            !wire
+                .shutdown_with_cleanup()
+                .await
+                .unwrap()
+                .termination_requested
+        );
+        let records = audit(&path);
+        assert!(records.iter().any(|row| row["method"] == "session/delete"));
+        assert!(!records.iter().any(|row| row["method"] == "auth/status"));
+        assert_eq!(records.last(), Some(&json!({"eof":true})));
+    })
+    .await
+    .expect("unsent auth cutoff watchdog");
+}
+
+#[tokio::test]
 async fn check_keeps_acquired_catalog_when_cleanup_write_cannot_finish() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let dir = tempfile::tempdir().unwrap();

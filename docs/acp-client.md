@@ -83,7 +83,9 @@ inherited API key over its subscription login.
    Thread session or a prompt. The child supervisor owns best-effort cleanup.
    If the agent advertises ACP authentication status, Check reports its
    sign-in state and may include a display label for the active account. The
-   label describes the check, not a later Turn or its billing. Resume is
+   label describes the check, not a later Turn or its billing. If the check
+   runs out of time waiting for auth status, the catalogue is still returned
+   with auth unknown. Owner shutdown cancels the check. Resume is
    reported only if the agent advertises
    `loadSession`. If resume is unavailable, Turns start fresh rather than
    continuing the prior agent session. A pass is not proof that the agent can answer.

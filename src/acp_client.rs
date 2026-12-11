@@ -90,11 +90,18 @@ pub struct Check {
     pub models: Vec<String>,
 }
 
+/// The Check coordinator distinguishes its time budget from owner shutdown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckCutoff {
+    BudgetExpired,
+    OwnerStopping,
+}
+
 /// Stage 1 only. The process is diagnostic-scoped. It never prompts; after a
 /// supported handshake it opens one throwaway session to read the offered
 /// models and deletes or closes it where the agent supports that.
-pub async fn check(launch: Launch<'_>, cancel: impl Future<Output = ()>) -> Check {
-    let mut cancel = std::pin::pin!(cancel);
+pub async fn check(launch: Launch<'_>, cutoff: impl Future<Output = CheckCutoff>) -> Check {
+    let mut cutoff = std::pin::pin!(cutoff);
     let mut check = Check {
         launchable: false,
         version_ok: false,
@@ -122,7 +129,7 @@ pub async fn check(launch: Launch<'_>, cancel: impl Future<Output = ()>) -> Chec
         let mut cleanup_queued = false;
         let handshake = tokio::select! {
             biased;
-            () = &mut cancel => {
+            _ = &mut cutoff => {
                 check.cancelled = true;
                 check.message = "Agent diagnostic cancelled";
                 None
@@ -143,7 +150,7 @@ pub async fn check(launch: Launch<'_>, cancel: impl Future<Output = ()>) -> Chec
                 // A failed probe leaves the list empty; the handshake result stands.
                 tokio::select! {
                     biased;
-                    () = &mut cancel => {
+                    _ = &mut cutoff => {
                         check.cancelled = true;
                         check.message = "Agent diagnostic cancelled";
                     }
@@ -159,15 +166,12 @@ pub async fn check(launch: Launch<'_>, cancel: impl Future<Output = ()>) -> Chec
                 && !check.cancelled
                 && handshake.capabilities["auth"]["status"].is_object()
             {
-                // Once the catalogue attempt has settled, the check deadline
-                // ends only this optional exchange, not the acquired report.
-                tokio::select! {
-                    biased;
-                    () = &mut cancel => {},
-                    result = exchange(&mut wire, "auth/status", json!({})) => {
-                        if let Ok(status) = result {
-                            (check.auth, check.auth_label) = check_auth_fields(&status);
-                        }
+                match optional_auth(&mut wire, &mut cutoff).await {
+                    Ok(Some(status)) => (check.auth, check.auth_label) = check_auth_fields(&status),
+                    Ok(None) | Err(CheckCutoff::BudgetExpired) => {}
+                    Err(CheckCutoff::OwnerStopping) => {
+                        check.cancelled = true;
+                        check.message = "Agent diagnostic cancelled";
                     }
                 }
             }
@@ -185,6 +189,24 @@ pub async fn check(launch: Launch<'_>, cancel: impl Future<Output = ()>) -> Chec
         }
     }
     check
+}
+
+async fn optional_auth(
+    wire: &mut Wire,
+    cutoff: impl Future<Output = CheckCutoff>,
+) -> Result<Option<Value>, CheckCutoff> {
+    let Ok(id) = wire.request("auth/status", json!({})) else {
+        return Ok(None);
+    };
+    let result = tokio::select! {
+        biased;
+        reason = cutoff => Err(reason),
+        status = receive_reply(wire, id) => Ok(status.ok()),
+    };
+    // Cleanup may flush a queued session deletion, not a new auth request.
+    // A partially written frame stays with the wire owner to preserve framing.
+    wire.retire_unsent(id);
+    result
 }
 
 fn check_auth_fields(status: &Value) -> (Auth, Option<String>) {
@@ -248,6 +270,10 @@ fn queue_probe_cleanup(wire: &mut Wire, capabilities: &Value, session: String) -
 /// One request and its response, refusing agent-initiated requests meanwhile.
 async fn exchange(wire: &mut Wire, method: &str, params: Value) -> io::Result<Value> {
     let id = wire.request(method, params)?;
+    receive_reply(wire, id).await
+}
+
+async fn receive_reply(wire: &mut Wire, id: u64) -> io::Result<Value> {
     loop {
         let frame = wire.receive().await?;
         if let Some(reply) = response(&frame, id) {
