@@ -241,7 +241,20 @@ class Agent:
                     # Exercise a run of ordinary ordered notifications before the reply.
                     for _ in range(257):
                         update(session, {"sessionUpdate": "config_option_update", "configOptions": self.declarations(session)})
-                result(request, configOptions=self.declarations(session))
+                if config == "effort" and value == "high" and self.script.get("invalidateAfterOptionReply"):
+                    confirmed = self.declarations(session)
+                    self.sessions[session] = "fake-small"
+                    # Put both ordered frames in one pipe write so the witness
+                    # does not depend on scheduling between reply and update.
+                    reply = {"jsonrpc": "2.0", "id": request, "result": {"configOptions": confirmed}}
+                    changed = {"jsonrpc": "2.0", "method": "session/update", "params": {
+                        "sessionId": session, "update": {"sessionUpdate": "config_option_update",
+                                                         "configOptions": self.declarations(session)},
+                    }}
+                    sys.stdout.write("".join(json.dumps(frame, separators=(",", ":")) + "\n" for frame in (reply, changed)))
+                    sys.stdout.flush()
+                else:
+                    result(request, configOptions=self.declarations(session))
         elif method == "session/prompt":
             if session not in self.sessions or session in self.active:
                 error(request, -32602, "Unknown or busy session")

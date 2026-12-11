@@ -469,7 +469,7 @@ mod tests {
                 assert_eq!(prompts(&path), received, "{mode}");
                 assert_eq!(rows.iter().filter(|row| row["method"] == "initialize").count(), 1, "{mode}");
             }
-            for failure in ["refuseSelection", "substituteSelection", "invalidateModelOnEffort"] {
+            for failure in ["refuseSelection", "substituteSelection", "invalidateModelOnEffort", "invalidateAfterOptionReply"] {
                 let path = root.path().join(format!("{failure}.audit"));
                 let fixture = Fixture::new("unused").with_audit(&path).with_script(
                     &root.path().join(format!("{failure}.json")),
@@ -486,7 +486,9 @@ mod tests {
                 let rows = audit(&path);
                 assert_eq!(rows.iter().filter(|row| row["method"] == "initialize").count(), 1);
                 assert_eq!(prompts(&path), [expected("first", "fake-small", "low")], "{failure}");
-                assert_eq!(owner.finishes.lock().unwrap().last().unwrap().1, Outcome::Failed);
+                let finishes = owner.finishes.lock().unwrap();
+                assert_eq!(finishes.len(), 2, "{failure}");
+                assert_eq!((&*finishes[1].0, finishes[1].1), ("refused", Outcome::Failed));
             }
 
         }).await.unwrap();
