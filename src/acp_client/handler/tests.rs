@@ -142,7 +142,7 @@ async fn projects_one_declaration_and_one_terminal_result_per_tool() {
             ]}
         }));
         let owner = FakeOwner::default();
-        let mut agent = Agent::open(fixture.launch(), &fixture.cwd, None, PermissionPolicy::Ask, pending()).await.unwrap();
+        let mut agent = Agent::open(fixture.launch(), &fixture.cwd, None, crate::acp_client::PermissionPolicy::Ask, pending()).await.unwrap();
         assert_eq!(run_prompt(&owner, &mut agent, "tool-attempt", "tools".into(), pending()).await.unwrap(), (FinishReply::Reported, Outcome::Completed));
         assert!(agent.shutdown().await.unwrap().status.success());
         let updates = owner.updates.into_inner().unwrap();
@@ -238,7 +238,7 @@ async fn cancels_the_peer_while_an_append_receipt_is_held() {
             }));
             let (reader, writer) = io::pipe().unwrap();
             let launch = Launch { test_stderr: Some(writer.into()), ..fixture.launch() };
-            let mut agent = Agent::open(launch, &fixture.cwd, None, PermissionPolicy::Ask, pending()).await.unwrap();
+            let mut agent = Agent::open(launch, &fixture.cwd, None, crate::acp_client::PermissionPolicy::Ask, pending()).await.unwrap();
             let (observed, append_in_flight) = oneshot::channel();
             let (release, receipt) = oneshot::channel();
             let (stop, cancel) = oneshot::channel();

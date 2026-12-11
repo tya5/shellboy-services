@@ -47,120 +47,16 @@ async fn run_with_session_budget(
     let mut jobs = Jobs::new();
     let exit_notice = Arc::new(Notify::new());
     let (stop, stopping) = watch::channel(false);
-    let result = async {
-        // Never abandon an in-flight pull simply because a worker settled.
-        let mut pull = Box::pin(owner.wait(None));
-        let mut refused_pull = None;
-        loop {
-            if jobs.is_empty()
-                && let Some(error) = refused_pull.take()
-            {
-                return Err(error);
-            }
-            tokio::select! {
-                biased;
-                () = exit_notice.notified() => {
-                    let mut exited = Vec::new();
-                    threads.retain(|_, lane| {
-                        if lane.session.as_ref().is_some_and(ThreadSession::exited) {
-                            exited.push(lane.session.take().expect("dead idle session"));
-                        }
-                        lane.active.is_some() || lane.session.is_some() || lane.fenced.is_some()
-                    });
-                    shutdown_sessions(exited).await?;
-                }
-                settled = jobs.join_next(), if !jobs.is_empty() => {
-                    if let Some(settled) = settled.expect("nonempty set").map_err(io::Error::other)?? {
-                        let lane = threads.get_mut(&settled.thread).expect("existing Thread lane");
-                        let mut session = match settled.result {
-                            Err(error) if error.get_ref().is_some_and(|cause|
-                                cause.is::<CoreRefusal>() || cause.is::<LaunchReplyUnresolved>()) => {
-                                // The observer is joined. No child was spawned and the launch
-                                // receipt remains unresolved; never reissue or finish that attempt.
-                                lane.fenced = Some(error);
-                                if let Some(next) = lane.next.take() {
-                                    refuse_turn(&*owner, &next.attempt_id).await?;
-                                }
-                                continue;
-                            }
-                            result => result?,
-                        };
-                        if session.as_ref().is_some_and(ThreadSession::exited) {
-                            session.take().expect("dead settled session").shutdown().await?;
-                        }
-                        lane.active = None;
-                        lane.session = session;
-                        if let Some(next) = lane.next.take() {
-                            dispatch(&mut jobs, lane, *next, owner.clone(), config.clone(), exit_notice.clone(), stopping.clone());
-                        } else if lane.session.is_none() {
-                            threads.remove(&settled.thread);
-                        }
-                    }
-                }
-                work = &mut pull, if refused_pull.is_none() => {
-                    let work = match work {
-                        Err(error) if error.get_ref().is_some_and(|cause| cause.is::<CoreRefusal>()) => {
-                            // Do not replay or claim more work; already admitted Turns can settle.
-                            refused_pull = Some(error);
-                            continue;
-                        }
-                        result => result?,
-                    };
-                    match work {
-                        Work::Timeout => {},
-                        Work::Cancelled => return Err(io::Error::other("Core retired the ACP handler")),
-                        Work::Check { check_id, stage } => {
-                            let owner = owner.clone();
-                            let config = config.clone();
-                            let mut stopping = stopping.clone();
-                            jobs.spawn(async move {
-                                let env: Vec<_> = config.env.iter().filter(|(key, _)| !key.eq_ignore_ascii_case("SHELLBOY_DATA_DIR")).cloned().collect();
-                                let launch = Launch::new(&config.argv, &env);
-                                let deadline = async {
-                                    tokio::select! {
-                                        _ = stopping.wait_for(|stopping| *stopping) => {},
-                                        () = tokio::time::sleep(SETTLEMENT_LIMIT) => {},
-                                    }
-                                };
-                                match stage {
-                                    CheckStage::Handshake => { run_check(&*owner, None, &check_id, launch, deadline).await?; },
-                                    CheckStage::Reply { prompt } => {
-                                        let cwd = std::env::current_dir();
-                                        let cwd = cwd.as_deref().map_err(|error| io::Error::new(error.kind(), "Cannot resolve diagnostic cwd"));
-                                        run_reply_check(&*owner, &check_id, launch, cwd, prompt, deadline).await?;
-                                    }
-                                };
-                                Ok(None)
-                            });
-                        }
-                        Work::Turn(grant) => {
-                            if threads.len() >= session_budget && !threads.contains_key(&grant.thread_id) {
-                                refuse_turn(&*owner, &grant.attempt_id).await?;
-                                pull = Box::pin(owner.wait(None));
-                                continue;
-                            }
-                            let lane = threads.entry(grant.thread_id.clone()).or_default();
-                            if lane.fenced.is_some() {
-                                if lane.active.as_deref() != Some(&grant.attempt_id) {
-                                    refuse_turn(&*owner, &grant.attempt_id).await?;
-                                }
-                            } else if let Some(active) = &lane.active {
-                                // The owner can publish a successor while the prior
-                                // finish reply is still travelling back on the wire.
-                                if *active == grant.attempt_id || lane.next.is_some() {
-                                    return Err(io::Error::other("Overlapping or repeated ACP grants"));
-                                }
-                                lane.next = Some(grant);
-                            } else {
-                                dispatch(&mut jobs, lane, *grant, owner.clone(), config.clone(), exit_notice.clone(), stopping.clone());
-                            }
-                        }
-                    }
-                    pull = Box::pin(owner.wait(None));
-                }
-            }
-        }
-    }.await;
+    let result = coordinate(
+        owner,
+        config,
+        session_budget,
+        &mut threads,
+        &mut jobs,
+        exit_notice,
+        stopping,
+    )
+    .await;
 
     // Admission is closed, including any retained successor. Do not abort jobs:
     // each owns its session until the direct child and observer are joined.
@@ -180,6 +76,129 @@ async fn run_with_session_budget(
         cleanup = after_cleanup(cleanup, joined);
     }
     after_cleanup(result, cleanup)
+}
+
+async fn coordinate(
+    owner: Arc<impl HandlerClient + Send + Sync + 'static>,
+    config: Arc<AgentCommand>,
+    session_budget: usize,
+    threads: &mut HashMap<String, Lane>,
+    jobs: &mut Jobs,
+    exit_notice: Arc<Notify>,
+    stopping: watch::Receiver<bool>,
+) -> io::Result<()> {
+    // Never abandon an in-flight pull simply because a worker settled.
+    let mut pull = Box::pin(owner.wait(None));
+    let mut refused_pull = None;
+    loop {
+        if jobs.is_empty()
+            && let Some(error) = refused_pull.take()
+        {
+            return Err(error);
+        }
+        tokio::select! {
+            biased;
+            () = exit_notice.notified() => {
+                let mut exited = Vec::new();
+                threads.retain(|_, lane| {
+                    if lane.session.as_ref().is_some_and(ThreadSession::exited) {
+                        exited.push(lane.session.take().expect("dead idle session"));
+                    }
+                    lane.active.is_some() || lane.session.is_some() || lane.fenced.is_some()
+                });
+                shutdown_sessions(exited).await?;
+            }
+            settled = jobs.join_next(), if !jobs.is_empty() => {
+                if let Some(settled) = settled.expect("nonempty set").map_err(io::Error::other)?? {
+                    let lane = threads.get_mut(&settled.thread).expect("existing Thread lane");
+                    let mut session = match settled.result {
+                        Err(error) if error.get_ref().is_some_and(|cause|
+                            cause.is::<CoreRefusal>() || cause.is::<LaunchReplyUnresolved>()) => {
+                            // The observer is joined. No child was spawned and the launch
+                            // receipt remains unresolved; never reissue or finish that attempt.
+                            lane.fenced = Some(error);
+                            if let Some(next) = lane.next.take() {
+                                refuse_turn(&*owner, &next.attempt_id).await?;
+                            }
+                            continue;
+                        }
+                        result => result?,
+                    };
+                    if session.as_ref().is_some_and(ThreadSession::exited) {
+                        session.take().expect("dead settled session").shutdown().await?;
+                    }
+                    lane.active = None;
+                    lane.session = session;
+                    if let Some(next) = lane.next.take() {
+                        dispatch(jobs, lane, *next, owner.clone(), config.clone(), exit_notice.clone(), stopping.clone());
+                    } else if lane.session.is_none() {
+                        threads.remove(&settled.thread);
+                    }
+                }
+            }
+            work = &mut pull, if refused_pull.is_none() => {
+                let work = match work {
+                    Err(error) if error.get_ref().is_some_and(|cause| cause.is::<CoreRefusal>()) => {
+                        // Do not replay or claim more work; already admitted Turns can settle.
+                        refused_pull = Some(error);
+                        continue;
+                    }
+                    result => result?,
+                };
+                match work {
+                    Work::Timeout => {},
+                    Work::Cancelled => return Err(io::Error::other("Core retired the ACP handler")),
+                    Work::Check { check_id, stage } => {
+                        let owner = owner.clone();
+                        let config = config.clone();
+                        let mut stopping = stopping.clone();
+                        jobs.spawn(async move {
+                            let env: Vec<_> = config.env.iter().filter(|(key, _)| !key.eq_ignore_ascii_case("SHELLBOY_DATA_DIR")).cloned().collect();
+                            let launch = Launch::new(&config.argv, &env);
+                            let deadline = async {
+                                tokio::select! {
+                                    _ = stopping.wait_for(|stopping| *stopping) => {},
+                                    () = tokio::time::sleep(SETTLEMENT_LIMIT) => {},
+                                }
+                            };
+                            match stage {
+                                CheckStage::Handshake => { run_check(&*owner, None, &check_id, launch, deadline).await?; },
+                                CheckStage::Reply { prompt } => {
+                                    let cwd = std::env::current_dir();
+                                    let cwd = cwd.as_deref().map_err(|error| io::Error::new(error.kind(), "Cannot resolve diagnostic cwd"));
+                                    run_reply_check(&*owner, &check_id, launch, cwd, prompt, deadline).await?;
+                                }
+                            };
+                            Ok(None)
+                        });
+                    }
+                    Work::Turn(grant) => {
+                        if threads.len() >= session_budget && !threads.contains_key(&grant.thread_id) {
+                            refuse_turn(&*owner, &grant.attempt_id).await?;
+                            pull = Box::pin(owner.wait(None));
+                            continue;
+                        }
+                        let lane = threads.entry(grant.thread_id.clone()).or_default();
+                        if lane.fenced.is_some() {
+                            if lane.active.as_deref() != Some(&grant.attempt_id) {
+                                refuse_turn(&*owner, &grant.attempt_id).await?;
+                            }
+                        } else if let Some(active) = &lane.active {
+                            // The owner can publish a successor while the prior
+                            // finish reply is still travelling back on the wire.
+                            if *active == grant.attempt_id || lane.next.is_some() {
+                                return Err(io::Error::other("Overlapping or repeated ACP grants"));
+                            }
+                            lane.next = Some(grant);
+                        } else {
+                            dispatch(jobs, lane, *grant, owner.clone(), config.clone(), exit_notice.clone(), stopping.clone());
+                        }
+                    }
+                }
+                pull = Box::pin(owner.wait(None));
+            }
+        }
+    }
 }
 
 async fn shutdown_sessions(sessions: impl IntoIterator<Item = ThreadSession>) -> io::Result<()> {
@@ -288,6 +307,7 @@ mod tests {
         CheckFinished(String, CheckReport),
         ObserverJoined(String),
         PullRefused,
+        ProcessRetired(String),
     }
 
     struct Owner {
@@ -322,6 +342,9 @@ mod tests {
         }
         async fn issue_process(&self, grant: &TurnGrant) -> io::Result<(String, ProcessOrigin)> {
             let attempt = grant.attempt_id.as_str();
+            if attempt == "fatal-job" {
+                return Err(io::Error::other("fixture fatal job"));
+            }
             if matches!(
                 attempt,
                 "rejected-issue" | "unresolved-issue" | "blocked-successor"
@@ -349,7 +372,12 @@ mod tests {
                 format!("fixture:{attempt}"),
                 ProcessOrigin {
                     instance_id: "fixture".into(),
-                    thread_id: (if attempt == "saved" { "B" } else { "held" }).into(),
+                    thread_id: (if matches!(attempt, "saved" | "drain-idle") {
+                        "B"
+                    } else {
+                        "held"
+                    })
+                    .into(),
                     run_id: "run".into(),
                     turn_id: "turn".into(),
                     execution_id: "execution".into(),
@@ -357,7 +385,12 @@ mod tests {
                 },
             ))
         }
-        async fn retire_process(&self, _: &str) -> io::Result<()> {
+        async fn retire_process(&self, launch: &str) -> io::Result<()> {
+            if let Some(attempt) = launch.strip_prefix("fixture:drain-") {
+                self.events
+                    .send(Event::ProcessRetired(attempt.into()))
+                    .unwrap();
+            }
             Ok(())
         }
         async fn append(
@@ -497,6 +530,54 @@ for line in sys.stdin:
             let requests = std::fs::read_to_string(root.path().join("requests")).unwrap();
             assert!(requests.lines().eq(["rejected-issue", "unresolved-issue", "pull"]),
                 "expected one request per issue and one refused pull, got {requests:?}");
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn owner_stop_and_fatal_job_join_active_and_idle_children() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            for fatal in [false, true] {
+                let (send, work) = mpsc::unbounded_channel();
+                let (events, mut seen) = mpsc::unbounded_channel();
+                let root = tempfile::tempdir().unwrap();
+                let relay = Client::scripted(root.path(), "import sys; sys.stdin.read()").unwrap();
+                let owner = Arc::new(Owner { work: Mutex::new(work), relay, events, release: Mutex::default() });
+                let path = root.path().join("scenario.json");
+                std::fs::write(&path, json!({"prompts":{
+                    "idle":[{"thread_identity":true}],
+                    "held":[{"thread_identity":true},{"quiet":true}]
+                }}).to_string()).unwrap();
+                let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/acp-client/fake_agent.py");
+                let config = AgentCommand {
+                    argv: vec![
+                        std::env::var_os("SHELLBOY_TEST_PYTHON").unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into()),
+                        fixture.into(),
+                    ],
+                    env: std::env::vars_os().filter(|(key, _)| ["PATH", "SystemRoot", "WINDIR"].iter().any(|name| key.eq_ignore_ascii_case(name)))
+                        .chain([("SHELLBOY_FAKE_ACP_SCRIPT".into(), path.into())]).collect(),
+                };
+                let handler = run_with_session_budget(owner.clone(), config, 3);
+                let grant = |thread: &str, attempt: &str, prompt: &str| {
+                    serde_json::from_value::<Work>(json!({"kind":"turn","thread_id":thread,"attempt_id":attempt,"run_id":"run","turn_id":"turn","cwd":root.path(),"input":[{"content":[{"type":"input_text","text":prompt}]}],"attachments":[]})).unwrap()
+                };
+                let drive = async {
+                    send.send(grant("B", "drain-idle", "idle")).unwrap();
+                    assert_eq!(seen.recv().await.unwrap(), Event::LiveAppend("drain-idle".into()));
+                    assert!(matches!(seen.recv().await.unwrap(), Event::TurnFinished(id, Outcome::Completed, Some(_)) if id == "drain-idle"));
+                    assert_eq!(seen.recv().await.unwrap(), Event::ObserverJoined("drain-idle".into()));
+                    send.send(grant("held", "drain-held", "held")).unwrap();
+                    assert_eq!(seen.recv().await.unwrap(), Event::LiveAppend("drain-held".into()));
+                    send.send(if fatal { grant("fatal", "fatal-job", "idle") } else { Work::Cancelled }).unwrap();
+                };
+                let (result, ()) = tokio::join!(handler, drive);
+                assert!(result.unwrap_err().to_string().contains(if fatal { "fixture fatal job" } else { "Core retired the ACP handler" }));
+                let remaining: Vec<_> = std::iter::from_fn(|| seen.try_recv().ok()).collect();
+                assert!(remaining.contains(&Event::ObserverJoined("drain-held".into())), "{remaining:?}");
+                assert!(remaining.contains(&Event::ProcessRetired("idle".into())), "{remaining:?}");
+                assert!(remaining.contains(&Event::ProcessRetired("held".into())), "{remaining:?}");
+                assert!(remaining.iter().any(|event| matches!(event, Event::TurnFinished(id, Outcome::Cancelled, _) if id == "drain-held")), "{remaining:?}");
+                owner.relay.shutdown().await.unwrap();
+            }
         }).await.unwrap();
     }
 }
