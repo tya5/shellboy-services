@@ -156,22 +156,9 @@ async fn finish_reports_late_selection_without_failing_prompt() {
         )
         .await
         .unwrap();
-        agent
-            .request_selections(Some("fake-large"), Some("high"))
-            .await
-            .unwrap();
-        assert_eq!(
-            run_prompt(
-                &owner,
-                &mut agent,
-                "reported-attempt",
-                "identity".into(),
-                pending()
-            )
-            .await
-            .unwrap(),
-            (FinishReply::Reported, Outcome::Completed)
-        );
+        agent.hold_selected_prompt("identity".into(), Some("fake-large".into()), Some("high".into())).unwrap();
+        assert!(agent.start_next().await.unwrap());
+        assert_eq!(drive_prompt(&owner, &mut agent, "reported-attempt", pending()).await.unwrap(), (FinishReply::Reported, Outcome::Completed));
         assert_eq!(
             owner.selections.into_inner().unwrap(),
             [(
