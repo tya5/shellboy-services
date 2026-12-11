@@ -54,6 +54,11 @@ the same config workflow.
   when a Turn completes. After restart a saved session is loaded only if the
   peer advertises `loadSession`; the client does not silently open a substitute
   session or resend a prompt whose outcome is uncertain.
+- Thread model and effort are requests, not guarantees about what runs. If
+  the request differs from the last value the session reported, the client
+  waits for the setter reply before prompting. An explicit setter refusal
+  fails the Turn without prompting; a different reported value does not fail
+  or retry the Turn. Clearing a request restores the known starting value.
 - Choose the working directory when creating the Thread. An ACP session cannot
   change cwd in place (`cwd_change=false`). The client does not reopen a session
   to work around a refused edit.
