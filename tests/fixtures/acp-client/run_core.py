@@ -92,7 +92,7 @@ def smoke(core, handler, root):
     handler_log = root / "handler.stderr"
     argv = [sys.executable, "-c",
             "import os,runpy,sys; fd=os.open(sys.argv[1],os.O_WRONLY|os.O_CREAT|os.O_APPEND,0o600); "
-            "os.dup2(fd,2); runpy.run_path(sys.argv[2])['launch_probe'](sys.argv[3],104); "
+            "os.dup2(fd,2); runpy.run_path(sys.argv[2])['launch_probe'](sys.argv[3],106); "
             "os.execv(sys.argv[4],sys.argv[4:])", str(handler_log), __file__, str(core), *argv]
     config = root / "config.toml"
     config.write_text("default_connection='fixture'\n[connections.fixture]\nkind='agent'\n"
@@ -160,11 +160,13 @@ def smoke(core, handler, root):
             check_methods = [row.get("method") for row in audit_rows()[start:]]
             assert check_methods.count("session/new") == 2 and check_methods.count("session/prompt") == 2, check_methods
             assert "session/load" not in check_methods, check_methods
+            scenario["loadSession"] = False
+            script.write_text(json.dumps(scenario))
             for thread in (first, call("thread", "create")["thread_id"]):
                 completed_prompt(thread)
                 completed_prompt(thread)
             methods = [row.get("method") for row in audit_rows()[start:]]
-            assert methods.count("session/new") == 4 and "session/load" not in methods, methods
+            assert methods.count("session/new") == 6 and "session/load" not in methods, methods
 
             for cancelled_thread in (thread, call("thread", "create")["thread_id"]):
                 prefix = len(audit_rows())
@@ -184,57 +186,41 @@ def smoke(core, handler, root):
                 rows = audit_rows()[prefix:]
                 new_sessions = [i for i, row in enumerate(rows) if row.get("method") == "session/new"]
                 assert not any(row.get("method") == "session/load" for row in rows), rows
-                if cancelled_thread == thread:
-                    assert not new_sessions and not any(row.get("eof") for row in rows), rows
-                else:
-                    assert len(new_sessions) == 2, rows
-                    assert any(row.get("eof") for row in rows[new_sessions[0]:new_sessions[1]]), rows
-            # Start a fresh Thread whose peer can invoke the ordinary Core CLI while idle.
+                assert len(new_sessions) == 2, rows
+                assert any(row.get("eof") for row in rows[new_sessions[0]:new_sessions[1]]), rows
+            # Delivery commits with the first Turn. The reminder's issuing
+            # attempt must let the replacement child reply to that open duty.
             scenario["loadSession"] = True
-            gate_path = root / "reply-reminder-gate"
-            scenario["replyReminderGate"] = str(gate_path)
+            reminder_path = root / "reply-reminder-gate"
+            scenario["replyReminderGate"] = str(reminder_path)
             script.write_text(json.dumps(scenario))
             call("connection", "test", "--connection", "fixture")
             origin_thread = call("thread", "create")["thread_id"]
-            (root / "origin-probe").write_text(origin_thread)
-            with fixture_pipe(gate_path) as reminder_gate, socket.socket(socket.AF_UNIX) as probe:
+            marker = root / "origin-probe"
+            marker.write_text(origin_thread)
+            with fixture_pipe(reminder_path) as reminder_gate, socket.socket(socket.AF_UNIX) as probe:
                 probe.settimeout(10)
                 probe.bind(str(root / "origin.sock"))
-                probe.listen(1)
-                completed_prompt(origin_thread)
-                channel, _ = probe.accept()
-                with channel, channel.makefile("rwb", buffering=0) as peer:
-                    origin = json.loads(await_line(peer))
-                    def ask():
-                        grant = call("message", "ask", "--thread", origin_thread, "--text", "identity")
-                        delivery = call("wait", "--timeout-ms", "8000", "--conditions-json",
-                                        json.dumps([dict(type="message_delivered", message_id=grant["message_id"])]))
-                        assert delivery["status"] == "satisfied", delivery
-                        return grant["message_id"], grant["run_id"]
-                    def state(message):
-                        return call("message", "get", "--message", message)["reply"]["state"]
-                    live, live_run = ask()
-                    assert state(live) == "pending"
-                    peer.write(json.dumps(live).encode() + b"\n")
-                    assert json.loads(await_line(peer))["ok"]
-                    assert state(live) == "replied"
-                    reminder_gate.write(b"settle\n")
-                    settled = wait_for_run(live_run)
-                    assert settled["status"] == "satisfied", settled
-                    peer.write(b"null\n")
-                    assert await_line(peer) == b""
-                # A new process on this Thread cannot issue its own origin until
-                # the dead process's origin has been retired.
-                completed_prompt(origin_thread)
-                stale, _ = ask()
-                assert state(stale) == "pending"
-                refused = subprocess.run([str(core), "message", "reply", "--message", stale,
-                                          "--text", "stale peer must not settle"], env=env | origin,
-                                         capture_output=True, timeout=10)
-                receipt = json.loads(refused.stdout)
-                assert refused.returncode != 0 and receipt["error"]["code"] == "invalid_argument"
-                assert state(stale) == "pending"
-                reminder_gate.write(b"settle\n")
+                probe.listen(2)
+                grant = call("message", "ask", "--thread", origin_thread, "--text", "identity")
+                message, run = grant["message_id"], grant["run_id"]
+                first_child, _ = probe.accept()
+                with first_child, first_child.makefile("rb", buffering=0) as previous:
+                    delivery = call("wait", "--timeout-ms", "8000", "--conditions-json",
+                                    json.dumps([dict(type="message_delivered", message_id=message)]))
+                    assert delivery["status"] == "satisfied", delivery
+                    channel, _ = probe.accept()
+                    with channel, channel.makefile("rwb", buffering=0) as peer:
+                        assert await_line(previous) == b"", "Previous ACP child still alive"
+                        assert call("message", "get", "--message", message)["reply"]["state"] == "pending"
+                        peer.write(json.dumps(message).encode() + b"\n")
+                        receipt = json.loads(await_line(peer))
+                        assert receipt["ok"], receipt
+                        assert call("message", "get", "--message", message)["reply"]["state"] == "replied"
+                        reminder_gate.write(b"settle\n")
+                        settled = wait_for_run(run)
+                        assert settled["status"] == "satisfied", settled
+            marker.unlink()
             del scenario["replyReminderGate"]
             call("shutdown")
             assert owner.wait(timeout=10) == 0
@@ -273,20 +259,16 @@ def smoke(core, handler, root):
             assert not any(row["kind"] == "assistant_response" for row in history(thread, interrupted))
             assert audit_rows() == records_before_restart, "Restart implicitly launched or replayed ACP"
 
-            # A new owner has neither its predecessor's capability report nor
-            # a live session to fall back on. Keep the saved session binding.
+            # A no-load agent starts fresh even when Core has a saved session.
             call(*edit, refusal="agent_capabilities_unknown")
             report = call("connection", "test", "--connection", "fixture")
             assert report["protocol_supported"] and not report["capabilities"]["resume"], report
             prefix = len(audit_rows())
-            refused_run = send(first, "identity")
-            refused = wait_for_run(refused_run)
-            assert refused["status"] == "recovery_wait", refused
-            assert not any(row["kind"] == "assistant_response" for row in history(first, refused_run))
+            completed_prompt(first)
             attempted = audit_rows()[prefix:]
-            assert any(row.get("method") == "initialize" for row in attempted), attempted
-            assert not any((row.get("method") or "").startswith("session/")
-                           for row in attempted), attempted
+            methods = [row.get("method") for row in attempted]
+            assert methods.count("session/new") == 1 and methods.count("session/prompt") == 1, attempted
+            assert "session/load" not in methods, attempted
             call("shutdown")
             assert owner.wait(timeout=10) == 0
     finally:

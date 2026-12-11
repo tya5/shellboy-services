@@ -405,7 +405,7 @@ impl Agent {
         policy: PermissionPolicy,
         cancel: impl Future<Output = ()>,
     ) -> io::Result<Self> {
-        Self::open_with_exit(launch, cwd, saved, policy, cancel, async { Ok(()) }).await
+        Self::open_with_exit(launch, cwd, saved, policy, cancel, async { Ok(()) }, false).await
     }
 
     async fn open_with_exit(
@@ -415,6 +415,7 @@ impl Agent {
         policy: PermissionPolicy,
         cancel: impl Future<Output = ()>,
         report_exit: impl Future<Output = io::Result<()>> + Send + 'static,
+        fresh_without_resume: bool,
     ) -> io::Result<Self> {
         let session_cwd = cwd
             .to_str()
@@ -424,7 +425,7 @@ impl Agent {
         let startup = tokio::select! {
             biased;
             () = cancel => Err(io::Error::new(io::ErrorKind::Interrupted, "Agent startup cancelled")),
-            result = open_session(&mut wire, session_cwd, saved) => result,
+            result = open_session(&mut wire, session_cwd, saved, fresh_without_resume) => result,
         };
         let (handshake, session_id, config_options) = match startup {
             Ok(session) => session,
@@ -743,11 +744,22 @@ async fn open_session(
     wire: &mut Wire,
     session_cwd: &str,
     saved: Option<&str>,
+    fresh_without_resume: bool,
 ) -> io::Result<(Handshake, String, Vec<Value>)> {
     let handshake = initialize(wire).await?;
     if handshake.version != 1 {
         return Err(invalid("Unsupported agent protocol version"));
     }
+    let saved = if fresh_without_resume && handshake.capabilities["loadSession"] != true {
+        if saved.is_some() {
+            eprintln!(
+                "ACP agent does not advertise loadSession; starting a fresh session for this Turn"
+            );
+        }
+        None
+    } else {
+        saved
+    };
     let mut params = json!({"cwd":session_cwd, "mcpServers":[]});
     let method = if let Some(saved) = saved {
         if saved.is_empty() || handshake.capabilities["loadSession"] != true {
