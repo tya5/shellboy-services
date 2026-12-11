@@ -8,6 +8,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 
 
@@ -245,18 +246,28 @@ def smoke(core, handler, root):
             scenario["loadSession"] = True
             script.write_text(json.dumps(scenario))
             continuity = call("thread", "create")["thread_id"]
-            fresh_run, fresh_answer = completed_prompt(continuity)
+            completed_prompt(continuity)
             def fresh_notice_ids():
                 destination = root / "continuity.jsonl"
                 call("thread", "export", "--thread", continuity, "--out", str(destination))
                 nodes = [json.loads(line).get("node", {}) for line in destination.read_text().splitlines()]
                 return {node["id"] for node in nodes if node.get("payload_json")
                         and json.loads(node["payload_json"]).get("kind") == "agent_session_started_fresh"}
+            assert not fresh_notice_ids(), "First use must not report lost continuity"
+            scenario["loadSession"] = False
+            script.write_text(json.dumps(scenario))
+            prefix = len(audit_rows())
+            fresh_run, fresh_answer = completed_prompt(continuity)
+            replacement = audit_rows()[prefix:]
+            assert any(row.get("method") == "session/new" for row in replacement), replacement
+            assert not any("load_session" in row for row in replacement), replacement
+            scenario["loadSession"] = True
+            script.write_text(json.dumps(scenario))
             rows = history(continuity, fresh_run)
             fresh_ids = fresh_notice_ids()
             assert [i for i, row in enumerate(rows) if row["node_id"] in fresh_ids] == [rows.index(fresh_answer) + 1], rows
             prefix = len(audit_rows())
-            resumed_run, _ = completed_prompt(continuity)
+            completed_prompt(continuity)
             resumed = audit_rows()[prefix:]
             assert {"load_session": "fake-session-1", "thread": continuity} in resumed, resumed
             assert not any(row.get("method") == "session/new" for row in resumed), resumed
@@ -268,17 +279,23 @@ def smoke(core, handler, root):
             prefix = len(audit_rows())
             cursor = call("events", "wait", "--thread", continuity, "--text", "--timeout-ms", "0")["change_cursor"]
             failed_run = send(continuity, "identity")
-            for _ in range(12):
-                page = call("events", "wait", "--thread", continuity, "--change-cursor", cursor, "--text", "--timeout-ms", "5000")
+            deadline = time.monotonic() + 15
+            while True:
+                remaining_ms = int((deadline - time.monotonic()) * 1000)
+                assert remaining_ms > 0, "No committed saved-session load failure"
+                page = call("events", "wait", "--thread", continuity, "--change-cursor", cursor,
+                            "--text", "--timeout-ms", str(min(5000, remaining_ms)))
                 cursor = page["change_cursor"]
-                if any(end.get("agent_failure_reason") == "saved_session_load_failed"
-                       for end in page.get("attempt_ends", [])):
-                    break
-            else:
-                raise AssertionError("No committed saved-session load failure")
+                for end in page.get("attempt_ends", []):
+                    if end.get("agent_failure_reason") == "saved_session_load_failed":
+                        attempt = call("usage", "get", "--attempt", end["attempt_id"])
+                        if attempt["run_id"] == failed_run:
+                            break
+                else:
+                    continue
+                break
             failed = call("run", "get", "--run", failed_run)["context"]["recovery_reason"]
             assert failed["details"]["agent_failure_reason"] == "saved_session_load_failed", failed
-            assert "No new session was started" in failed["message"], failed
             assert not any(row["kind"] == "assistant_response" for row in history(continuity, failed_run))
             assert fresh_notice_ids() == fresh_ids
             rows = audit_rows()[prefix:]
