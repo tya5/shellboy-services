@@ -86,10 +86,10 @@ x86-64 GNU/Linux), a separate recipes and documentation archive, and
 before extracting it. Each binary archive and the recipes archive includes
 [`THIRD-PARTY-NOTICES.html`](docs/third-party-notices.md) at its root. Drafts
 are not public until a maintainer publishes them. Before tagging `vX.Y.Z`, put
-its final notes in `docs/release-vX.Y.Z.md` with the Core pairing and exactly
-one `Full Changelog` line. The workflow uses that file verbatim from the
-tagged commit; missing, empty, or held notes stop the draft, and GitHub does
-not generate additional notes.
+its final notes in `docs/release-vX.Y.Z.md` with the Core pairing. Mark notes
+that are not ready with a line beginning `Held:`. The workflow uses the notes
+verbatim from the tagged commit; missing, empty, or held notes stop the draft.
+GitHub does not generate additional notes.
 
 ## CGI limits
 
