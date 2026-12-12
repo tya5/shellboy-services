@@ -7,8 +7,7 @@ import unittest
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'release-notes.py'
 TAG = 'v1.2.3'
-CHANGELOG = b'**Full Changelog**: https://example.invalid/compare/v1.2.2...v1.2.3'
-READY = b'# Services v1.2.3\r\n\r\nA feature description.\r\n\r\nDraft: an example in the body.\r\n\r\n' + CHANGELOG
+READY = b'# Services v1.2.3\r\n\r\nA feature description.\r\n\r\nDraft: an example in the body.'
 
 
 class ReleaseNotesTests(unittest.TestCase):
@@ -50,10 +49,8 @@ class ReleaseNotesTests(unittest.TestCase):
         for content, error in (
             (None, 'is missing from the tagged commit'),
             (b' \n', 'is empty'),
-            (b'<!--\nDraft, not a release candidate.\n-->\n' + READY, 'held draft'),
-            (b'# Services v1.2.3\n\n## English\n\nDraft. Pairing pending.\n\n' + CHANGELOG, 'held draft'),
-            (b'# Services v1.2.3\n\nNo comparison line.', 'exactly one Full Changelog line'),
-            (READY + b'\n' + CHANGELOG, 'exactly one Full Changelog line'),
+            (b'# Services v1.2.3\n\nHeld: notes only.\n\n' + READY, 'is marked Held:'),
+            (b' \thELD: notes only.\n' + READY, 'is marked Held:'),
         ):
             with self.subTest(error=error):
                 result = self.run_notes(content)

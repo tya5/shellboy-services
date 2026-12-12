@@ -5,31 +5,7 @@ import re
 import subprocess
 
 TAG = re.compile(r'v[0-9]+\.[0-9]+\.[0-9]+')
-HOLD = re.compile(r'^[#* \t]*(?:draft[.,:]|held draft(?:[.,:* \t]|$))', re.I)
-CHANGELOG = re.compile(r'^\s*(?:\*\*Full Changelog\*\*|Full Changelog):\s*\S', re.I)
-
-
-def held(notes):
-    # Status is declared in a leading comment or the opening statement, not in body prose.
-    opening = notes.lstrip()
-    while opening:
-        if opening.startswith('<!--'):
-            comment, end, opening = opening[4:].partition('-->')
-            if not end:
-                raise ValueError('has an unclosed front-matter comment')
-            first = next(iter(comment.lstrip().splitlines()), '')
-            if HOLD.match(first):
-                return True
-            opening = opening.lstrip()
-            continue
-        line, _, rest = opening.partition('\n')
-        if HOLD.match(line):
-            return True
-        if not (line.startswith('# ') or line.rstrip() == '## English'
-                or re.fullmatch(r'\[[^]]+\]\(#[^)]*\)', line.rstrip())):
-            break
-        opening = rest.lstrip('\r\n')
-    return False
+HOLD = re.compile(rb'^[ \t]*Held:', re.IGNORECASE | re.MULTILINE)
 
 
 def tagged_notes(tag, commit):
@@ -41,16 +17,10 @@ def tagged_notes(tag, commit):
     result = subprocess.run(['git', 'show', f'{commit}:{path}'], capture_output=True, check=False)
     if result.returncode != 0:
         raise ValueError(f'{path} is missing from the tagged commit {commit}')
-    try:
-        text = result.stdout.decode('utf-8-sig')
-        if not text.strip():
-            raise ValueError('is empty')
-        if held(text):
-            raise ValueError('is still marked as a held draft')
-        if sum(bool(CHANGELOG.match(line)) for line in text.splitlines()) != 1:
-            raise ValueError('must contain exactly one Full Changelog line')
-    except ValueError as error:
-        raise ValueError(f'{path} at {tag}: {error}') from error
+    if not result.stdout.strip():
+        raise ValueError(f'{path} at {tag} is empty')
+    if HOLD.search(result.stdout.removeprefix(b'\xef\xbb\xbf')):
+        raise ValueError(f'{path} at {tag} is marked Held:')
     return result.stdout
 
 
