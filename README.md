@@ -59,6 +59,8 @@ To join a Shellboy team from an existing interactive terminal, see the terminal 
 
 See [the recipe format](docs/recipe-format.md) before adding a recipe.
 
+For a personal ask between two owners without a directory, see the [Agent Guide in the bridge documentation](docs/team-bridge.md#agent-guide-ask-a-thread-on-another-owner).
+
 For live team discovery and receipt-backed ask admission, see the [transactional directory guide](docs/team-directory.md).
 
 ## Build and releases

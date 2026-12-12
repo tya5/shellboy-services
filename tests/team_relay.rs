@@ -5,7 +5,7 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use std::{
     env, fs,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     time::{Duration, Instant},
@@ -24,7 +24,7 @@ fn help_describes_each_route_without_config() {
         for line in [
             "report CONFIG           Sender: transport argv",
             "receive-health CONFIG   Receiver: admin thread",
-            "bridge CONFIG           Sender: bridge-* recipient",
+            "bridge CONFIG           Sender: dedicated recipient",
             "receive-ask CONFIG      Receiver: destination thread",
         ] {
             assert!(text.contains(line), "{text}");
@@ -51,15 +51,19 @@ async fn model(
         .unwrap_or(&Value::Null);
     let incoming = latest.to_string();
     let item = if latest["role"] == "user"
-        && (incoming.contains("ask_fixture_1") || incoming.contains("ask_fixture_2"))
+        && (incoming.contains("ask_fixture_1")
+            || incoming.contains("ask_fixture_2")
+            || incoming.contains("ask_personal_fixture"))
     {
-        let text = if incoming.contains("ask_fixture_1") {
-            "remote_fixture_one"
+        let (recipient, text) = if incoming.contains("ask_personal_fixture") {
+            ("mini", "remote_fixture_personal")
+        } else if incoming.contains("ask_fixture_1") {
+            ("bridge-b", "remote_fixture_one")
         } else {
-            "remote_fixture_two"
+            ("bridge-b", "remote_fixture_two")
         };
         json!({"type":"function_call", "name":"shell", "call_id":text,
-            "arguments":json!({"command":format!("{cli} message ask --to bridge-b --text {text}")}).to_string()})
+            "arguments":json!({"command":format!("{cli} message ask --to {recipient} --text {text}")}).to_string()})
     } else if latest["role"] == "user" && incoming.contains("remote_fixture_") {
         json!({"type":"function_call", "name":"shell", "call_id":if incoming.contains("remote_fixture_one") { "wait_first" } else { "wait_second" },
             "arguments":json!({"command":wait}).to_string()})
@@ -134,18 +138,19 @@ impl<'a> Owner<'a> {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
-            let mut line = String::new();
-            let _ = reader.read_line(&mut line);
-            let _ = tx.send(line);
+            let ready = reader
+                .by_ref()
+                .lines()
+                .map_while(std::result::Result::ok)
+                .find(|line| {
+                    serde_json::from_str::<Value>(line).is_ok_and(|event| event["event"] == "ready")
+                });
+            let _ = tx.send(ready);
             let _ = std::io::copy(&mut reader, &mut std::io::sink());
         });
-        let line = rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("owner readiness");
-        assert_eq!(
-            serde_json::from_str::<Value>(&line).unwrap()["event"],
-            "ready"
-        );
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("owner readiness deadline")
+            .expect("owner stdout closed before ready");
     }
     fn cli(&self, args: &[&str]) -> Value {
         let p = self
@@ -415,6 +420,165 @@ async fn exact_reply_across_two_disposable_owners() {
     assert!(!blocked.status.success());
     assert!(String::from_utf8_lossy(&blocked.stderr).contains("byte bound"));
     assert_eq!(a.message(&key)["reply"]["state"], "pending");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires explicit SHELLBOY_TEST_CORE path to a compatible Core binary"]
+async fn personal_ask_recovers_lost_admission_without_a_reverse_route() {
+    use std::io::Write;
+    let bin = PathBuf::from(env::var_os("SHELLBOY_TEST_CORE").expect("set SHELLBOY_TEST_CORE"));
+    assert!(bin.is_absolute() && bin.is_file());
+    let path = env::join_paths(
+        std::iter::once(bin.parent().unwrap().to_path_buf())
+            .chain(env::split_paths(&env::var_os("PATH").unwrap_or_default())),
+    )
+    .unwrap();
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let backing = root.join("release");
+    let port = start_model(&bin, &backing).await;
+    let a = Owner::new(&bin, &path, root.join("a"), port);
+    let b = Owner::new(&bin, &path, root.join("b"), port);
+    let at = a.thread();
+    let bt = b.thread();
+    let state = b.root.join("route-state");
+    fs::create_dir(&state).unwrap();
+    let shim = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/team-relay-core.sh"
+    );
+    fs::write(
+        root.join("core-program"),
+        bin.as_os_str().as_encoded_bytes(),
+    )
+    .unwrap();
+    fs::write(root.join("mode"), "admitted").unwrap();
+    let receiver = b.config(
+        "receive.json",
+        json!({"shellboy":shim,"thread":bt,
+        "route":"personal-a","state_dir":state,"request_bytes":128,"answer_bytes":64}),
+    );
+    let sender = a.config(
+        "bridge.json",
+        json!({"recipient":"mini",
+        "transport":[TEAM,"receive-ask",receiver],"request_bytes":128,"answer_bytes":64}),
+    );
+    let sent = a.cli(&[
+        "message",
+        "send",
+        "--thread",
+        &at,
+        "--text",
+        "ask_personal_fixture",
+    ]);
+    let wait = |owner: &Owner<'_>, run: &Value| {
+        assert!(run.is_string(), "missing seed Run: {run}");
+        let out = owner.cli(&[
+            "wait",
+            "--conditions-json",
+            &json!([{"type":"run_ended","run_id":run}]).to_string(),
+            "--timeout-ms",
+            "12000",
+        ]);
+        assert_eq!(out["status"], "satisfied", "{out}");
+    };
+    wait(&a, &sent["run_id"]);
+    let asks = a.cli(&[
+        "message",
+        "list",
+        "--awaiting",
+        "--asked-by-thread",
+        &at,
+        "--to",
+        "mini",
+    ]);
+    let ask = asks["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["excerpt"] == "remote_fixture_personal")
+        .expect("saved named ask");
+    let aid = string(&ask["message_id"]);
+
+    let first = a.relay("bridge", &sender);
+    assert!(
+        !first.status.success(),
+        "admission acknowledgement unexpectedly delivered"
+    );
+    assert_eq!(a.message(&aid)["reply"]["state"], "pending");
+    let pending = |owner: &Owner<'_>, thread: &str| {
+        owner.cli(&["message", "list", "--awaiting", "--owed-by-thread", thread])["items"].clone()
+    };
+    let before = pending(&b, &bt);
+    assert_eq!(before.as_array().unwrap().len(), 1, "{before}");
+    assert_eq!(before[0]["excerpt"], "remote_fixture_personal");
+    let bid = string(&before[0]["message_id"]);
+    let mapping = state.join(format!("{aid}.message"));
+    assert!(
+        !mapping.exists(),
+        "receiver saw the withheld admission result"
+    );
+    check(a.relay("bridge", &sender));
+    assert_eq!(fs::read_to_string(&mapping).unwrap(), bid);
+    let after = pending(&b, &bt);
+    assert_eq!(after.as_array().unwrap().len(), 1, "{after}");
+    assert_eq!(after[0]["message_id"], bid);
+    assert_eq!(
+        fs::read_to_string(root.join("attempts"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+
+    // The only installed receiver is fixed on B; a reverse destination is not a wire option.
+    let mut reverse = b
+        .command(TEAM)
+        .args(["receive-ask", &receiver])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    reverse
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            &serde_json::to_vec(&json!({
+                "kind":"ask", "ask":bid, "thread":at, "text":"reverse fixture"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let refused = reverse.wait_with_output().unwrap();
+    assert!(refused.status.success(), "{refused:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&refused.stdout).unwrap(),
+        json!({"blocked":"invalid bridge request"})
+    );
+    assert_eq!(pending(&a, &at), json!([]));
+    assert_eq!(pending(&b, &bt), after);
+
+    until(|| (b.message(&bid)["delivery_status"] == "applied").then_some(()));
+    let answer = "Personal fixture reply";
+    b.cli(&["message", "reply", "--message", &bid, "--text", answer]);
+    fs::write(&backing, "").unwrap();
+    check(a.relay("bridge", &sender));
+    let reply = a.message(&aid)["reply"].clone();
+    assert_eq!(reply["state"], "replied");
+    assert_eq!(
+        a.cli(&[
+            "history",
+            "read",
+            "--node",
+            reply["node_id"].as_str().unwrap(),
+            "--limit-bytes",
+            "64"
+        ])["text"],
+        answer
+    );
+    wait(&b, &b.message(&bid)["run_id"]);
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
