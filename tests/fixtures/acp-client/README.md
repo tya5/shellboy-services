@@ -42,3 +42,9 @@ implement the Services handler or depend on that handler landing.
 `cargo test --locked --bin shellboy-acp-client relay_preserves_windows_paths_across_crlf_replies`
 checks literal drive-letter and UNC working folders through JSONL pipes and
 CRLF replies. Running it on a non-Windows host does not verify Windows IPC.
+
+On POSIX, `python3 -B tests/fixtures/acp-client/stalled_exchange.py CORE ACP_CLIENT`
+uses an exact pinned disposable Core and the Services binary under test. It holds
+a real append reply after Core accepts the write, then fails the next pull. The
+handler must exit and reap the agent and stalled relay while Core is still up;
+the append must not be sent again.

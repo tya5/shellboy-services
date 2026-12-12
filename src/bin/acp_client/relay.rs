@@ -14,7 +14,7 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
-    sync::{Mutex, oneshot},
+    sync::{Mutex, oneshot, watch},
 };
 
 // Keep this in sync with the Core revision pinned for the ACP client.
@@ -82,6 +82,7 @@ pub(super) struct Client {
     cwd: Option<std::path::PathBuf>,
     pull: Mutex<Lane>,
     writes: Mutex<Lane>,
+    terminal: watch::Sender<bool>,
 }
 
 impl Client {
@@ -94,10 +95,16 @@ impl Client {
             cwd: None,
             pull: Mutex::new(Lane::Open(Box::new(Pipe::spawn(program)?))),
             writes: Mutex::new(Lane::Open(Box::new(Pipe::spawn(program)?))),
+            terminal: watch::Sender::new(false),
         })
     }
 
+    pub(super) fn begin_shutdown(&self) {
+        self.terminal.send_replace(true);
+    }
+
     pub(super) async fn shutdown(&self) -> io::Result<()> {
+        self.begin_shutdown();
         async fn close(lane: &Mutex<Lane>) -> io::Result<()> {
             let mut lane = lane.lock().await;
             match *lane {
@@ -131,6 +138,7 @@ impl Client {
             },
             pull,
             writes,
+            terminal: watch::Sender::new(false),
         })
     }
 
@@ -141,9 +149,18 @@ impl Client {
         command: &str,
         args: Value,
     ) -> io::Result<R> {
-        let mut slot = lane.lock().await;
+        let mut terminal = self.terminal.subscribe();
+        let stopped = || io::Error::new(io::ErrorKind::Interrupted, "ACP relay is stopping");
+        let mut slot = tokio::select! {
+            biased;
+            _ = terminal.wait_for(|closed| *closed) => return Err(stopped()),
+            slot = lane.lock() => slot,
+        };
         if matches!(&*slot, Lane::Open(pipe) if pipe.in_flight) {
             slot.retire().await?;
+        }
+        if *terminal.borrow() {
+            return Err(stopped());
         }
         if matches!(*slot, Lane::Empty) {
             *slot = Lane::Open(Box::new(self.open_pipe()?));
@@ -151,7 +168,14 @@ impl Client {
         let Lane::Open(pipe) = &mut *slot else {
             return Err(io::Error::other(RelayCleanupUnconfirmed));
         };
-        let result = Self::exchange(pipe, operation, command, args).await;
+        let result = tokio::select! {
+            biased;
+            _ = terminal.wait_for(|closed| *closed) => {
+                // Leave the possibly submitted exchange on this pipe for shutdown to reap.
+                return Err(stopped());
+            }
+            result = Self::exchange(pipe, operation, command, args) => result,
+        };
         if pipe.in_flight {
             slot.retire().await?;
         }

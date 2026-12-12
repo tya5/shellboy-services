@@ -33,7 +33,10 @@ type Jobs = JoinSet<io::Result<Option<Settled>>>;
 
 pub(super) async fn run(owner: Client, config: AgentCommand) -> io::Result<()> {
     let owner = Arc::new(owner);
-    let result = run_with_session_budget(owner.clone(), config, MAX_SESSION_LANES).await;
+    let result = run_with_session_budget(owner.clone(), config, MAX_SESSION_LANES, || {
+        owner.begin_shutdown()
+    })
+    .await;
     after_cleanup(result, owner.shutdown().await)
 }
 
@@ -41,6 +44,7 @@ async fn run_with_session_budget(
     owner: Arc<impl HandlerClient + Send + Sync + 'static>,
     config: AgentCommand,
     session_budget: usize,
+    close_relay: impl FnOnce(),
 ) -> io::Result<()> {
     let config = Arc::new(config);
     let mut threads = HashMap::<String, Lane>::new();
@@ -60,6 +64,7 @@ async fn run_with_session_budget(
 
     // Admission is closed, including any retained successor. Do not abort jobs:
     // each owns its session until the direct child and observer are joined.
+    close_relay();
     stop.send_replace(true);
     let mut cleanup =
         shutdown_sessions(threads.into_values().filter_map(|lane| lane.session)).await;
@@ -496,7 +501,7 @@ for line in sys.stdin:
                 ],
                 env: std::env::vars_os().filter(|(key, _)| ["PATH", "SystemRoot", "WINDIR"].iter().any(|name| key.eq_ignore_ascii_case(name))).collect(),
             };
-            let handler = run_with_session_budget(Arc::new(owner), config, 2);
+            let handler = run_with_session_budget(Arc::new(owner), config, 2, || {});
             let drive = async {
                 let grant = |thread: &str, attempt: &str, backend_session: Option<String>| {
                     serde_json::from_value::<Work>(json!({"kind":"turn","thread_id":thread,"attempt_id":attempt,"run_id":"run","turn_id":"turn","cwd":root.path(),"backend_session":backend_session,"input":[{"content":[{"type":"input_text","text":"prompt"}]}],"attachments":[]})).unwrap()
@@ -562,7 +567,7 @@ for line in sys.stdin:
                     env: std::env::vars_os().filter(|(key, _)| ["PATH", "SystemRoot", "WINDIR"].iter().any(|name| key.eq_ignore_ascii_case(name)))
                         .chain([("SHELLBOY_FAKE_ACP_SCRIPT".into(), path.into())]).collect(),
                 };
-                let handler = run_with_session_budget(owner.clone(), config, 3);
+                let handler = run_with_session_budget(owner.clone(), config, 3, || {});
                 let grant = |thread: &str, attempt: &str, prompt: &str| {
                     serde_json::from_value::<Work>(json!({"kind":"turn","thread_id":thread,"attempt_id":attempt,"run_id":"run","turn_id":"turn","cwd":root.path(),"input":[{"content":[{"type":"input_text","text":prompt}]}],"attachments":[]})).unwrap()
                 };
