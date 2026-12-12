@@ -1,33 +1,47 @@
-# Shellboy Services v0.7.0
+# Shellboy Services v0.8.0
 
 ## English
 
-Changes since Services v0.6.0.
+Changes since Services v0.7.0.
 
-Core CLI contract: 1. Minimum Core release: v0.25.0. Release pairing: Core v0.25.0 (tag commit `f97f064a3dc1417df0604fc059f4ed1a32d2082b`, native IPC 100).
+- **Choose a model and effort for an ACP Thread.** The ACP client sends your choices to the agent before prompting. These are requests, not guarantees: an explicit refusal stops the Turn before the prompt is sent, but a different value reported by the agent does not fail or retry the Turn.
+- **Start a new ACP process for every Turn.** The client loads the exact saved session if the agent supports it. If resume is unavailable, it starts a fresh session. It does not replay Shellboy History or silently start over after a failed load.
+- **Control which environment variables the agent inherits.** Repeat `--unset-env NAME` before `--` in the handler command to exclude variables from the agent's launch environment. For example, exclude an inherited API key if you want the agent to use its own sign-in instead. This option does not sign you in or verify which credentials the agent uses.
 
-- **Find every shipped command and recipe in one place** ([#66](https://github.com/tya5/shellboy-services/issues/66)). The [README catalogue](https://github.com/tya5/shellboy-services/blob/1af890d29be48408efc3e94f322b54a093b91000/README.md#whats-in-this-repository) lists what each item does, links to its guide and tells you whether to download the platform binary archive or the recipes archive. Recipes are instructions, not installers. The terminal-agent guide remains bundled with Core.
-- **Identify a Services executable before configuring it** ([#67](https://github.com/tya5/shellboy-services/issues/67)). All nine shipped binaries now report their own executable name and the Services build version with `--version`. Their `--help` links to the relevant guide and the Services repository. Neither flag needs a running owner or a configured service. An automated check covers all nine commands and verifies that their linked guide files exist.
-- **Find Services guides from a Thread** ([#67](https://github.com/tya5/shellboy-services/issues/67)). The [install guide](https://github.com/tya5/shellboy-services/blob/1af890d29be48408efc3e94f322b54a093b91000/docs/install.md), ACP setup guide and recipes point to registering the extracted recipe archive root or a local checkout as a Docs source named `shellboy-services`. After explicit registration on the intended owner, Threads on that owner can find ACP, MCP and CGI guides with `shellboy docs search --source shellboy-services --query shellboy-acp` (or substitute another command). This needs no running Services binary, and Core does not bundle or automatically register Services.
+### Agent integration fixes
 
-### Upgrade and verification
+- [#71](https://github.com/tya5/shellboy-services/issues/71): Record the token counts the agent reports for the exact Turn. A reported zero stays zero; missing counts stay unknown.
+- [#72](https://github.com/tya5/shellboy-services/issues/72): Show an optional sign-in label in `shellboy connection test` when the agent advertises authentication status and supplies a label. This is display text from the check, not proof of credentials or billing for a later Turn.
+- [#74](https://github.com/tya5/shellboy-services/issues/74): Report the agent's model and effort at the terminal prompt response for the exact attempt, separately from the requested settings. Values the agent did not report stay unknown.
+- [#75](https://github.com/tya5/shellboy-services/issues/75): Updated the development pairing to Core native IPC 109; this release supersedes that pin with IPC 110.
+- [#76](https://github.com/tya5/shellboy-services/issues/76): Core shows a History notice after a fresh replacement answer when the Thread had prior agent continuity. An ordinary first Turn stays quiet. A rejected saved-session load is a visible Turn failure and never starts a replacement session.
 
-Use the release's confirmed Core pairing for ACP and start the matching owner before connecting. Check the binary and recipe archives against `SHA256SUMS` before extracting. Standalone MCP commands do not require the ACP pairing.
+### Core pairing and verification
 
-Release qualification is pending: verify the exact locked builds on Linux, macOS and Windows, the CLI contract against the paired executable, and the required archive checksums and producer notices. The discovery test checks local command output and guide files, not installed binaries or live Docs registration. No installed-device or editor behavior is claimed here.
+Core CLI contract: 1. Minimum Core release: v0.26.0. Release pairing: Core v0.26.0 (tag commit `69268576064aa9c2630c3e673395a0e26496b9c9`, native IPC 110).
+
+Release verification is pending. The release process generates `THIRD-PARTY-NOTICES.html` from the locked dependency graph and verifies that each binary and recipe archive contains it alongside `LICENSE` before writing `SHA256SUMS`. Check the archive against `SHA256SUMS` before unpacking it.
 
 ## 日本語
 
-Services v0.6.0 以降の変更です。必要な Core CLI 契約は 1 です。最小 Core リリースは v0.25.0 です。リリースの組み合わせは Core v0.25.0（タグのコミット `f97f064a3dc1417df0604fc059f4ed1a32d2082b`、ネイティブ IPC 100）に固定します。
+Services v0.7.0 からの変更点です。
 
-- **同梱のコマンドとレシピを一覧で確認**（[#66](https://github.com/tya5/shellboy-services/issues/66)）。[README の一覧](https://github.com/tya5/shellboy-services/blob/1af890d29be48408efc3e94f322b54a093b91000/README.md#whats-in-this-repository)から、各項目の用途、ガイド、入手先（プラットフォーム別のバイナリアーカイブまたはレシピアーカイブ）を確認できます。レシピは手順書であり、インストーラーではありません。ターミナルエージェントのガイドは引き続き Core に同梱されます。
-- **設定前に Services の実行ファイルを確認**（[#67](https://github.com/tya5/shellboy-services/issues/67)）。同梱する 9 つの実行ファイルすべてで、`--version` に実行ファイル名と Services のビルドバージョンを表示します。`--help` には対応するガイドと Services リポジトリへのリンクを表示します。どちらもオーナーの起動やサービスの設定は不要です。自動テストは 9 つすべてのコマンドを対象とし、リンク先のガイドファイルが存在することも確認します。
-- **Thread から Services のガイドを検索**（[#67](https://github.com/tya5/shellboy-services/issues/67)）。[インストールガイド](https://github.com/tya5/shellboy-services/blob/1af890d29be48408efc3e94f322b54a093b91000/docs/install.md)、ACP の設定ガイド、各レシピに、展開したレシピアーカイブのルートまたはローカルのチェックアウトを `shellboy-services` という名前で Docs ソースに登録する手順への案内を追加しました。対象のオーナーに明示的に登録すると、そのオーナーの Thread から `shellboy docs search --source shellboy-services --query shellboy-acp` などで ACP、MCP、CGI のガイドを検索できます。Services の実行ファイルを起動する必要はなく、Core が Services を同梱したり自動登録したりすることもありません。
+- **ACP の Thread でモデルと推論の強度を指定できます。** ACP クライアントはプロンプトを送る前に、指定した値をエージェントに伝えます。設定値は要求であり、実際に使われる値を保証するものではありません。エージェントが設定を明示的に拒否した場合は、プロンプトを送らずに Turn を終了します。異なる値が報告されただけでは、Turn を失敗扱いにしたり再試行したりしません。
+- **Turn ごとに新しい ACP プロセスを起動します。** エージェントが再開に対応している場合は、保存したセッションをそのまま読み込みます。未対応の場合は新しいセッションを開始します。Shellboy の履歴を再送したり、読み込みに失敗したときに黙って新しいセッションを開始したりしません。
+- **エージェントに引き継がせない環境変数を指定できます。** ハンドラーのコマンドで `--` より前に `--unset-env NAME` を指定します。複数指定できます。たとえば、エージェント自身のログインを使いたい場合に、継承した API キーを除外できます。このオプションはログインを行わず、実際に使われる認証情報も確認しません。
 
-### アップグレードと検証
+### エージェント連携の修正
 
-ACP にはリリースで確認済みの Core の組み合わせを使用し、接続前に対応するオーナーを起動してください。バイナリとレシピのアーカイブは展開前に `SHA256SUMS` で照合してください。単独の MCP コマンドにはこの ACP の組み合わせは不要です。
+- [#71](https://github.com/tya5/shellboy-services/issues/71): エージェントがその Turn について報告したトークン数を記録します。報告されたゼロはゼロのまま、未報告の値は不明のまま扱います。
+- [#72](https://github.com/tya5/shellboy-services/issues/72): エージェントが認証状態の取得に対応し、表示用ラベルを返した場合に、`shellboy connection test` に表示します。このラベルは接続確認時の表示情報であり、後続の Turn の認証情報や課金を証明するものではありません。
+- [#74](https://github.com/tya5/shellboy-services/issues/74): 対象の試行のプロンプトに対する最終応答でエージェントが報告したモデルと推論の強度を、要求した設定とは別に記録します。未報告の値は不明のままです。
+- [#75](https://github.com/tya5/shellboy-services/issues/75): 開発時の組み合わせを Core のネイティブ IPC 109 に更新しました。このリリースでは IPC 110 に切り替えます。
+- [#76](https://github.com/tya5/shellboy-services/issues/76): 以前に外部エージェントを使った Thread で新しいセッションを開始すると、回答の後に Core の履歴へ通知を残します。通常の初回利用では通知しません。保存済みセッションの読み込みに失敗した場合は、Turn の失敗理由を表示し、新しいセッションに切り替えません。
 
-リリース検証は未完了です。Linux、macOS、Windows でロックファイルに従ったビルドを確認し、組み合わせる実行ファイルが CLI 契約に対応していること、アーカイブのチェックサムと配布元の通知文書が揃っていることを確認します。自動テストの対象はローカルのコマンド出力とガイドファイルです。インストール済みの実行ファイル、実際の Docs 登録、実機やエディターでの動作を確認したものではありません。
+### Core の組み合わせと検証
 
-**Full Changelog**: https://github.com/tya5/shellboy-services/compare/v0.6.0...v0.7.0
+Core CLI 契約: 1。必要な Core の最小バージョンは v0.26.0 です。組み合わせる Core v0.26.0 のタグはコミット `69268576064aa9c2630c3e673395a0e26496b9c9`（ネイティブ IPC 110）を指します。
+
+リリース検証は未実施です。リリース時には、ロックファイルで固定した依存関係から `THIRD-PARTY-NOTICES.html` を生成します。各バイナリおよびレシピのアーカイブに `LICENSE` とこの通知文書が含まれることを確認してから `SHA256SUMS` を作成します。展開前にアーカイブを `SHA256SUMS` で照合してください。
+
+**Full Changelog**: https://github.com/tya5/shellboy-services/compare/v0.7.0...v0.8.0

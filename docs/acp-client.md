@@ -7,9 +7,8 @@ ACP agent to editors such as Zed.
 
 ## Install and configure
 
-The ACP client relay on this development branch expects Core IPC protocol 110.
-Use the paired Core build from [the development test pin](../.github/acp-core-pin.txt).
-This pin is for testing, not a released or install-qualified pairing.
+The Services v0.8.0 ACP client relay expects Core native IPC 110.
+Use Core v0.26.0, the [release pairing pin](../.github/acp-core-pin.txt).
 From the Services source checkout:
 
 ```sh
