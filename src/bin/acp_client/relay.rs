@@ -104,7 +104,6 @@ impl Client {
     }
 
     pub(super) async fn shutdown(&self) -> io::Result<()> {
-        self.begin_shutdown();
         async fn close(lane: &Mutex<Lane>) -> io::Result<()> {
             let mut lane = lane.lock().await;
             match *lane {

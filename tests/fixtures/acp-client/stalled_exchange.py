@@ -9,38 +9,6 @@ import tempfile
 from run_core import await_line, fixture_pipe, running_owner
 
 
-def proxy(core, root):
-    pulled = False
-    for line in sys.stdin.buffer:
-        request = json.loads(line)
-        command = request["command"]
-        if command == "agent.turn.wait" and "attempt_id" not in request["args"] and pulled:
-            # The coordinator cannot reach its terminal edge until Core has answered the write.
-            with (root / "append-ready").open("rb", buffering=0) as ready:
-                assert ready.readline() == b"committed\n"
-            print("fixture terminal pull decode failure", flush=True)
-            return
-        if command == "agent.turn.append":
-            with (root / "appends").open("a") as audit:
-                audit.write(request["operation_id"] + "\n")
-        result = subprocess.run([core, "handler", "connect"], input=line,
-                                capture_output=True, timeout=10, check=True)
-        reply = json.loads(result.stdout)
-        if command == "agent.turn.append":
-            assert reply["ok"], reply
-            assert reply["operation_id"].partition(":")[2] == request["operation_id"], reply
-            (root / "relay-pid").write_text(str(os.getpid()))
-            with (root / "append-ready").open("wb", buffering=0) as ready:
-                ready.write(b"committed\n")
-            # Never answer the write. EOF is allowed only when Services closes our pipe.
-            assert sys.stdin.buffer.read() == b""
-            return
-        if command == "agent.turn.wait" and "attempt_id" not in request["args"]:
-            pulled = reply.get("result", {}).get("kind") == "turn"
-        sys.stdout.buffer.write(result.stdout)
-        sys.stdout.buffer.flush()
-
-
 def supervise(root, argv):
     with (root / "handler.stderr").open("wb") as stderr:
         code = subprocess.call(argv, stderr=stderr)
@@ -62,12 +30,7 @@ def assert_gone(pid_path):
 
 def test(core, handler, root):
     fixture = Path(__file__).resolve().parent
-    relay = root / "relay"
-    relay.write_text(f"#!{sys.executable} -B\nimport runpy, sys\nfrom pathlib import Path\n"
-                     f"sys.path.insert(0, {str(fixture)!r})\n"
-                     f"runpy.run_path({str(Path(__file__).resolve())!r})['proxy']"
-                     f"({str(core)!r}, Path({str(root)!r}))\n")
-    relay.chmod(0o700)
+    relay = fixture / "stalled_relay.py"
     scenario = root / "agent.json"
     scenario.write_text(json.dumps({"matchPromptParagraph": True,
                                     "prompts": {"stall": [{"thread_identity": True}, {"quiet": True}]}}))
@@ -81,7 +44,9 @@ def test(core, handler, root):
     config = root / "config.toml"
     config.write_text("default_connection='fixture'\n[connections.fixture]\nkind='agent'\n"
                       f"handler.command={json.dumps(argv)}\n")
-    env = dict(PATH=os.defpath, HOME=str(root), TMPDIR=str(root))
+    env = dict(PATH=os.pathsep.join((str(Path(sys.executable).parent), os.defpath)),
+               HOME=str(root), TMPDIR=str(root), SHELLBOY_FIXTURE_CORE=str(core),
+               SHELLBOY_FIXTURE_ROOT=str(root))
     base = [str(core), "--data-dir", str(root / "data")]
 
     def call(*args):
@@ -96,7 +61,7 @@ def test(core, handler, root):
                 thread = call("thread", "create")["thread_id"]
                 call("message", "send", "--thread", thread, "--text", "stall")
                 assert int(await_line(exited)) != 0
-                assert "Invalid handler relay response" in (root / "handler.stderr").read_text()
+                assert (root / "pull-fault").is_file()
                 assert_gone(root / "agent-pid")
                 assert_gone(root / "relay-pid")
                 assert len((root / "appends").read_text().splitlines()) == 1
