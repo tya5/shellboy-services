@@ -7,8 +7,7 @@ ACP agent to editors such as Zed.
 
 ## Install and configure
 
-Builds from this checkout use the [exact Core pairing pin](../.github/acp-core-pin.txt) (IPC 111).
-Services releases still require a published stable Core tag.
+Services v0.9.0 pairs with [Core v0.27.0](../.github/acp-core-pin.txt) (native IPC 111). Update Core and Services together.
 From the Services source checkout:
 
 ```sh

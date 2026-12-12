@@ -1,7 +1,5 @@
 # Shellboy Services v0.9.0
 
-Held: Waiting for the confirmed Core v0.27.0 release pairing.
-
 ## English
 
 Changes since Services v0.8.0.
@@ -11,7 +9,7 @@ Changes since Services v0.8.0.
 
 ### Core pairing and verification
 
-Core CLI contract: 1. Planned Core pairing: v0.27.0 (native IPC 111). The development pin stays on Core commit `e49032d5de6ada9c2178384eaeb94537963ce997` until the release pairing is confirmed.
+Core CLI contract: 1. Minimum Core release: v0.27.0. Release pairing: Core v0.27.0 (tag commit `c109aba0f3f29c0955b5873ee21f0b65ae7e672f`, native IPC 111).
 
 The release workflow generates `THIRD-PARTY-NOTICES.html` from the locked dependency graph and packages it with `LICENSE` in every binary archive and the recipes archive. Before writing `SHA256SUMS`, the workflow verifies that the notice in each archive matches the generated file. Verify the archives against `SHA256SUMS` before unpacking them. Release artifact verification is pending.
 
@@ -24,7 +22,7 @@ Services v0.8.0 からの変更点です。
 
 ### Core の組み合わせと検証
 
-Core CLI 契約: 1。組み合わせる予定の Core は v0.27.0（ネイティブ IPC 111）です。リリースの組み合わせを確定するまでは、開発用の Core をコミット `e49032d5de6ada9c2178384eaeb94537963ce997` に固定します。
+Core CLI 契約: 1。必要な Core の最小バージョンは v0.27.0 です。組み合わせる Core v0.27.0 のタグはコミット `c109aba0f3f29c0955b5873ee21f0b65ae7e672f`（ネイティブ IPC 111）を指します。
 
 リリース時には、ロックファイルで固定した依存関係から `THIRD-PARTY-NOTICES.html` を生成し、すべてのバイナリアーカイブとレシピアーカイブに `LICENSE` とともに収録します。各アーカイブの通知文書が生成したファイルと一致することを確認してから、`SHA256SUMS` を作成します。展開前にアーカイブを `SHA256SUMS` で照合してください。リリース成果物の検証は未実施です。
 
