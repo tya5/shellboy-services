@@ -628,6 +628,7 @@ for line in sys.stdin:
             },
             pull: Mutex::new(Lane::Open(Box::new(Pipe::start(&mut command)?))),
             writes: Mutex::new(Lane::Empty),
+            terminal: watch::Sender::new(false),
         };
         let deadline = Duration::from_secs(15);
         let paths = [
@@ -731,6 +732,7 @@ async fn failed_relay_join_cannot_admit_a_successor() {
         },
         pull: Mutex::new(Lane::Empty),
         writes: Mutex::new(Lane::Open(Box::new(pipe))),
+        terminal: watch::Sender::new(false),
     };
     let error = client
         .writes
