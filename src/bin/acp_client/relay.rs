@@ -703,6 +703,7 @@ for line in sys.stdin:
                 program: python, cwd: Some(directory.path().into()),
                 key: HandlerKey { connection: "fixture".into(), token: "fixture-key".into() },
                 pull: Mutex::new(Lane::Empty), writes: Mutex::new(Lane::Empty),
+                terminal: watch::Sender::new(false),
             };
             let lost = client.finish_check(None, "check", CheckReport::Reply { received_reply: true }).await.unwrap_err();
             assert_eq!(lost.kind(), io::ErrorKind::UnexpectedEof);
