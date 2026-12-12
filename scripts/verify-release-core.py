@@ -10,7 +10,6 @@ CORE_REPO = 'tya5/shellboy'
 CORE_REMOTE = f'https://github.com/{CORE_REPO}'
 ROOT = Path(__file__).resolve().parents[1]
 PIN_FILE = ROOT / '.github/acp-core-pin.txt'
-RELEASE_NOTES = ROOT / 'docs/release-next.md'
 CONTRACT_FILE = ROOT / '.github/acp-core-cli-contract.txt'
 
 
@@ -91,6 +90,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--pairing', action='store_true', help='emit the parsed CI pin and prepare its source if needed')
     parser.add_argument('--binary', type=Path, help='verify the CLI contract of the exact pairing executable')
+    parser.add_argument('--release-notes', type=Path, help='check the prepared notes from the tagged commit')
     args = parser.parse_args()
     contract = int(CONTRACT_FILE.read_text(encoding='utf-8'))
     if args.binary is not None:
@@ -105,8 +105,10 @@ def main():
         with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
             print(f'pin={pin}\nkind={kind}', file=output)
     else:
+        if args.release_notes is None:
+            parser.error('--release-notes is required for release verification')
         pin = require_published_core(raw)
-        require_core_note(RELEASE_NOTES.read_text(encoding='utf-8'), contract, pin)
+        require_core_note(args.release_notes.read_text(encoding='utf-8-sig'), contract, pin)
         print(pin)
 
 
