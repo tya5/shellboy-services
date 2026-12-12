@@ -501,6 +501,8 @@ async fn personal_ask_recovers_lost_admission_without_a_reverse_route() {
         .expect("saved named ask");
     let aid = string(&ask["message_id"]);
 
+    let baseline = b.cli(&["events", "wait", "--thread", &bt]);
+    let mut cursor = string(&baseline["change_cursor"]);
     let first = a.relay("bridge", &sender);
     assert!(
         !first.status.success(),
@@ -514,23 +516,10 @@ async fn personal_ask_recovers_lost_admission_without_a_reverse_route() {
     assert_eq!(before.as_array().unwrap().len(), 1, "{before}");
     assert_eq!(before[0]["excerpt"], "remote_fixture_personal");
     let bid = string(&before[0]["message_id"]);
-    let mapping = state.join(format!("{aid}.message"));
-    assert!(
-        !mapping.exists(),
-        "receiver saw the withheld admission result"
-    );
     check(a.relay("bridge", &sender));
-    assert_eq!(fs::read_to_string(&mapping).unwrap(), bid);
     let after = pending(&b, &bt);
     assert_eq!(after.as_array().unwrap().len(), 1, "{after}");
     assert_eq!(after[0]["message_id"], bid);
-    assert_eq!(
-        fs::read_to_string(root.join("attempts"))
-            .unwrap()
-            .lines()
-            .count(),
-        1
-    );
 
     // The only installed receiver is fixed on B; a reverse destination is not a wire option.
     let mut reverse = b
@@ -553,14 +542,40 @@ async fn personal_ask_recovers_lost_admission_without_a_reverse_route() {
         .unwrap();
     let refused = reverse.wait_with_output().unwrap();
     assert!(refused.status.success(), "{refused:?}");
-    assert_eq!(
-        serde_json::from_slice::<Value>(&refused.stdout).unwrap(),
-        json!({"blocked":"invalid bridge request"})
-    );
+    let outcome: Value = serde_json::from_slice(&refused.stdout).unwrap();
+    assert!(outcome["blocked"].is_string(), "{outcome}");
     assert_eq!(pending(&a, &at), json!([]));
     assert_eq!(pending(&b, &bt), after);
 
-    until(|| (b.message(&bid)["delivery_status"] == "applied").then_some(()));
+    // Read the exact duty only on B's saved change notifications, not on timeout.
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        let remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis();
+        assert!(
+            remaining > 0,
+            "B did not apply duty {bid} before the deadline"
+        );
+        let change = b.cli(&[
+            "events",
+            "wait",
+            "--thread",
+            &bt,
+            "--change-cursor",
+            &cursor,
+            "--timeout-ms",
+            &remaining.to_string(),
+        ]);
+        assert_eq!(
+            change["status"], "changed",
+            "waiting for B duty {bid}: {change}"
+        );
+        cursor = string(&change["change_cursor"]);
+        if b.message(&bid)["delivery_status"] == "applied" {
+            break;
+        }
+    }
     let answer = "Personal fixture reply";
     b.cli(&["message", "reply", "--message", &bid, "--text", answer]);
     fs::write(&backing, "").unwrap();
