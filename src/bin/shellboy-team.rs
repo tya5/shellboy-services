@@ -64,16 +64,23 @@ impl Config {
         n.filter(|n| (1..=8192).contains(n))
             .ok_or("route byte bounds must be integers from 1 to 8192")
     }
-    fn bridge_recipient(&self) -> Result<&str> {
+    fn named_recipient(&self) -> Result<&str> {
         self.recipient
             .as_deref()
             .filter(|s| {
-                s.strip_prefix("bridge-").is_some_and(|s| {
-                    !s.is_empty()
-                        && s.bytes()
-                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-                })
+                !s.is_empty()
+                    && s.len() <= 256
+                    && *s != "human"
+                    && *s != "bridge-"
+                    && s.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
             })
+            .ok_or("configure a dedicated lowercase recipient, never human")
+    }
+    fn bridge_recipient(&self) -> Result<&str> {
+        self.named_recipient()
+            .ok()
+            .filter(|s| s.starts_with("bridge-"))
             .ok_or("use a dedicated bridge-* recipient, never human")
     }
     fn thread(&self) -> Result<&str> {
@@ -709,7 +716,7 @@ async fn relay_ask(c: &Config, ask: &str) -> Result<()> {
 }
 
 async fn bridge(c: &Config) -> Result<()> {
-    let name = c.bridge_recipient()?;
+    let name = c.named_recipient()?;
     let mut cursor = None::<String>;
     let mut blocked = false;
     loop {
@@ -744,7 +751,7 @@ CONFIG is a JSON file. All modes require absolute shellboy and data_dir paths.
 
   report CONFIG           Sender: transport argv and optional service_threads.
   receive-health CONFIG   Receiver: admin thread and sender route label.
-  bridge CONFIG           Sender: bridge-* recipient, transport argv, and byte bounds.
+  bridge CONFIG           Sender: dedicated recipient, transport argv, and byte bounds.
   exec-bridge SOCKET      Admin: run the committed, fixed container binding.
   receive-ask CONFIG      Receiver: destination thread, sender route label,
                           directory_socket with submission_lock_dir (or standalone state_dir),
@@ -909,6 +916,23 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_alias_does_not_extend_directory_sender_names() {
+        let config = |name| -> Config {
+            serde_json::from_value(
+                json!({"shellboy":"/core", "data_dir":"/data", "recipient":name}),
+            )
+            .unwrap()
+        };
+        assert_eq!(config("mini").named_recipient(), Ok("mini"));
+        assert!(config("mini").bridge_recipient().is_err());
+        assert_eq!(config("bridge-b").bridge_recipient(), Ok("bridge-b"));
+        for name in ["human", "", "bridge-", "MINI", "mini@host", "mini/other"] {
+            assert!(config(name).named_recipient().is_err(), "{name}");
+        }
+        assert!(config(&"x".repeat(257)).named_recipient().is_err());
+    }
 
     #[test]
     fn core_version_line_yields_separate_health_facts() {
