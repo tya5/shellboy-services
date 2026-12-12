@@ -18,7 +18,7 @@ core_dir=$(mktemp -d)
   awk -v name="$archive" '$2 == name {print; n++} END {if (n != 1) exit 1}' SHA256SUMS > package.sha256
   sha256sum --strict -c package.sha256 >&2
   case "$ext" in
-    zip) unzip -q "$archive" >&2 ;;
+    zip) python -B -m zipfile -e "$archive" . >&2 ;;
     tar.gz) tar -xzf "$archive" >&2 ;;
   esac
 )
