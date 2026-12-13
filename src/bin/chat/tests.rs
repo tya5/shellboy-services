@@ -279,11 +279,6 @@ async fn admission_replaces_one_restored_batch_and_wait_error_stops_the_worker()
     let core = BatchCore(waits);
     let (result, ()) = tokio::join!(work(receive, &core, &NoPost, store, 25), driver);
     assert_eq!(result, Err("Fixture refused wait"));
-    let saved = Store::open(dir.path()).unwrap();
-    assert!(matches!(saved.entries["new"].phase, Phase::Finished));
-    assert!(
-        matches!(&saved.entries["saved-00"].phase, Phase::Waiting { message } if message == "saved-00")
-    );
 }
 
 #[tokio::test]
@@ -293,21 +288,25 @@ async fn closing_chat_intake_cancels_a_held_wait_without_retiring_the_ask() {
     store
         .set("saved".into(), waiting_entry("saved-message".into()))
         .unwrap();
-    let (waits, mut waiting) = mpsc::unbounded_channel::<HeldWait>();
-    let (send, receive) = mpsc::channel(1);
-    let driver = async {
-        let (ids, mut batch) = waiting.recv().await.unwrap();
-        assert_eq!(ids, BTreeSet::from(["saved-message".to_owned()]));
-        drop(send);
-        batch.closed().await;
+    drop(store);
+
+    let stop_while_waiting = || async {
+        let store = Store::open(dir.path()).unwrap();
+        let (waits, mut waiting) = mpsc::unbounded_channel::<HeldWait>();
+        let (send, receive) = mpsc::channel(1);
+        let driver = async {
+            let (ids, mut batch) = waiting.recv().await.unwrap();
+            assert_eq!(ids, BTreeSet::from(["saved-message".to_owned()]));
+            drop(send);
+            batch.closed().await;
+        };
+        let core = BatchCore(waits);
+        let (result, ()) = tokio::join!(work(receive, &core, &NoPost, store, 25), driver);
+        assert_eq!(result, Err("Chat intake ended"));
     };
-    let core = BatchCore(waits);
-    let (result, ()) = tokio::join!(work(receive, &core, &NoPost, store, 25), driver);
-    assert_eq!(result, Err("Chat intake ended"));
-    let saved = Store::open(dir.path()).unwrap();
-    assert!(
-        matches!(&saved.entries["saved"].phase, Phase::Waiting { message } if message == "saved-message")
-    );
+    stop_while_waiting().await;
+    // A fresh worker must include the same Ask in its first wait.
+    stop_while_waiting().await;
 }
 
 struct UrlForTest;

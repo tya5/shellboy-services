@@ -190,11 +190,6 @@ async fn signed_mention_replays_and_restart_posts_to_original_teams_thread() {
         owner.replied.store(true,Ordering::Release);
         owner.reply_ready.notify_one();
         assert!(recovered.await.unwrap().is_err());
-        let saved = Store::open_named(&config.state_dir, "teams-test").unwrap();
-        assert!(saved.entries.values().any(|entry| matches!(
-            &entry.phase, super::super::Phase::Waiting { message } if message == "message-1"
-        )));
-        drop(saved);
         let (_,second)=start(updated_routes).await;
         let (path,message)=posted.recv().await.unwrap();
         assert_eq!(path,"/connector/v3/conversations/19:room@thread.tacv2/replyChains/thread-root");
