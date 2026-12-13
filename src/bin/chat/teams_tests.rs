@@ -13,6 +13,7 @@ struct FixtureOwner {
     replied: AtomicBool,
     started: tokio::sync::Notify,
     receipt: tokio::sync::Notify,
+    reply_ready: tokio::sync::Notify,
 }
 impl Owner for FixtureOwner {
     async fn call(&self, args: &[&str], input: Option<&str>) -> Result<Value> {
@@ -42,16 +43,18 @@ impl Owner for FixtureOwner {
                 }
                 json!({"message_id":"message-1"})
             }
-            ["wait", "--conditions-json", conditions, "--timeout-ms", _] => {
-                let matches: Value = serde_json::from_str(conditions).unwrap();
+            ["wait", "--conditions-stdin", "--timeout-ms", "30000"] => {
+                let matched: Value = serde_json::from_str(input.unwrap()).unwrap();
                 assert_eq!(
-                    matches,
+                    matched,
                     json!([{"type":"reply_received","message_id":"message-1"}])
                 );
-                json!({"matched":if self.replied.load(Ordering::Acquire) { matches } else { json!([]) }})
-            }
-            ["message", "get", "--message", "message-1"] => {
-                json!({"reply":{"state":"replied","node_id":"node-1"}})
+                while !self.replied.load(Ordering::Acquire) {
+                    self.reply_ready.notified().await;
+                }
+                json!({"status":"satisfied", "matched":matched, "snapshot":{"conditions":[
+                    {"type":"reply", "message_id":"message-1", "state":"replied", "reply_node_id":"node-1"}
+                ]}})
             }
             ["history", "read", "--node", "node-1", "--limit-bytes", _] => {
                 json!({"text":"fixture reply"})
@@ -136,7 +139,7 @@ async fn signed_mention_replays_and_restart_posts_to_original_teams_thread() {
             instance.token_url=base.join("token").unwrap();
             let store=Store::open_named(&config.state_dir,"teams-test").unwrap();
             let owner=owner.clone();
-            let handle=tokio::spawn(async move { bridge(listener,Arc::new(instance),&routes,&*owner,store).await.unwrap(); });
+            let handle=tokio::spawn(async move { bridge(listener,Arc::new(instance),&routes,&*owner,store).await });
             (endpoint,handle)
         };
         let now=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
@@ -182,6 +185,9 @@ async fn signed_mention_replays_and_restart_posts_to_original_teams_thread() {
         recovered.abort();
         assert!(recovered.await.unwrap_err().is_cancelled());
         owner.replied.store(true,Ordering::Release);
+        owner.reply_ready.notify_one();
+        let (_,refused)=start(updated_routes.clone()).await;
+        assert_eq!(refused.await.unwrap(), Err("Microsoft endpoint returned an error"));
         let (_,second)=start(updated_routes).await;
         let (path,message)=posted.recv().await.unwrap();
         assert_eq!(path,"/connector/v3/conversations/19:room@thread.tacv2/replyChains/thread-root");

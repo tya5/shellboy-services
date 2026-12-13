@@ -20,6 +20,8 @@ struct FakeCore {
     started: Notify,
     release: Notify,
     replied: AtomicBool,
+    waiting: Notify,
+    reply_ready: Notify,
 }
 impl Owner for FakeCore {
     async fn call(&self, args: &[&str], input: Option<&str>) -> Result<Value> {
@@ -50,16 +52,19 @@ impl Owner for FakeCore {
                 }
                 json!({"message_id":"message-1"})
             }
-            ["wait", "--conditions-json", conditions, "--timeout-ms", _] => {
-                let ids: Value = serde_json::from_str(conditions).unwrap();
+            ["wait", "--conditions-stdin", "--timeout-ms", "30000"] => {
+                let ids: Value = serde_json::from_str(input.unwrap()).unwrap();
                 assert_eq!(
                     ids,
                     json!([{"type":"reply_received","message_id":"message-1"}])
                 );
-                json!({"matched":if self.replied.load(Ordering::Acquire) { ids } else { json!([]) }})
-            }
-            ["message", "get", "--message", "message-1"] => {
-                json!({"reply":{"state":"replied","node_id":"answer-1"}})
+                self.waiting.notify_one();
+                while !self.replied.load(Ordering::Acquire) {
+                    self.reply_ready.notified().await;
+                }
+                json!({"status":"satisfied", "matched":ids, "snapshot":{"conditions":[
+                    {"type":"reply", "message_id":"message-1", "state":"replied", "reply_node_id":"answer-1"}
+                ]}})
             }
             ["history", "read", "--node", "answer-1", "--limit-bytes", _] => {
                 json!({"text":"fixture answer"})
@@ -140,7 +145,9 @@ async fn socket_redelivery_after_route_removal_recovers_and_posts_saved_reply() 
         ws.send(event("retry", &created)).await.unwrap();
         let Message::Text(ack) = ws.next().await.unwrap().unwrap() else { panic!("missing ACK") };
         assert_eq!(serde_json::from_str::<Value>(&ack).unwrap(),json!({"envelope_id":"retry"}));
+        core.waiting.notified().await;
         core.replied.store(true,Ordering::Release);
+        core.reply_ready.notify_one();
         let post = posted.recv().await.unwrap();
         assert_eq!(post["channel"],"C1");
         assert_eq!(post["thread_ts"],"100.001");
@@ -152,6 +159,150 @@ async fn socket_redelivery_after_route_removal_recovers_and_posts_saved_reply() 
         let _ = second.await;
         api.abort();
     }).await.expect("loopback Slack scenario must finish");
+}
+
+type HeldWait = (Vec<String>, oneshot::Sender<Result<Value>>);
+struct BatchCore(mpsc::UnboundedSender<HeldWait>);
+
+impl Owner for BatchCore {
+    async fn call(&self, args: &[&str], stdin: Option<&str>) -> Result<Value> {
+        match args {
+            ["wait", "--conditions-stdin", "--timeout-ms", "30000"] => {
+                let conditions: Vec<Value> = serde_json::from_str(stdin.unwrap()).unwrap();
+                let ids = conditions
+                    .iter()
+                    .map(|condition| {
+                        assert_eq!(condition["type"], "reply_received");
+                        condition["message_id"].as_str().unwrap().to_owned()
+                    })
+                    .collect();
+                let (send, receive) = oneshot::channel();
+                self.0.send((ids, send)).unwrap();
+                receive.await.unwrap()
+            }
+            ["status"] => Ok(json!({"operation_epoch":"fixture.0"})),
+            [
+                "--operation-id",
+                "fixture.0:slack-new",
+                "message",
+                "ask",
+                "--thread",
+                "thread-1",
+                "--text-stdin",
+            ] => Ok(json!({"message_id":"new-message"})),
+            _ => panic!("Unexpected Core command: {args:?}"),
+        }
+    }
+}
+
+struct NoPost;
+impl ReplyEdge for NoPost {
+    type Prepared = ();
+    async fn prepare_reply(&self, _: &Entry, _: &str) -> Result<()> {
+        panic!("a non-reply settlement must not prepare a post")
+    }
+    async fn post_reply(&self, _: ()) -> Result<()> {
+        panic!("a non-reply settlement must not post")
+    }
+}
+
+fn waiting_entry(message: String) -> Entry {
+    Entry {
+        created: state::now().unwrap(),
+        thread: "thread-1".into(),
+        operation: format!("fixture.0:{message}"),
+        channel: "C1".into(),
+        parent: "100.001".into(),
+        phase: Phase::Waiting { message },
+    }
+}
+
+#[tokio::test]
+async fn admission_replaces_one_restored_batch_and_wait_error_stops_the_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    // Cross the former 64-condition shard boundary using durable checkpoints.
+    let old_ids: Vec<_> = (0..65).map(|i| format!("saved-{i:02}")).collect();
+    for id in &old_ids {
+        store.set(id.clone(), waiting_entry(id.clone())).unwrap();
+    }
+    let (waits, mut waiting) = mpsc::unbounded_channel::<HeldWait>();
+    let (send, receive) = mpsc::channel(1);
+    let driver = async {
+        let (ids, mut held) = waiting.recv().await.unwrap();
+        assert_eq!(ids, old_ids);
+        let (ack, confirmed) = oneshot::channel();
+        send.send(Event {
+            request: Request {
+                platform: "slack",
+                key: "new".into(),
+                created: state::now().unwrap(),
+                channel: "C1".into(),
+                parent: "100.001".into(),
+                text: "fixture".into(),
+                current_route: Some("thread-1".into()),
+            },
+            ack,
+            deadline: None,
+        })
+        .await
+        .unwrap();
+        confirmed.await.unwrap();
+        held.closed().await;
+        let (ids, batch) = waiting.recv().await.unwrap();
+        let mut expected = vec!["new-message".to_owned()];
+        expected.extend(old_ids.iter().cloned());
+        assert_eq!(ids, expected);
+        batch
+            .send(Ok(json!({"status":"timeout", "matched":[]})))
+            .unwrap();
+        let (ids, batch) = waiting.recv().await.unwrap();
+        assert_eq!(ids, expected);
+        batch
+            .send(Ok(json!({"status":"satisfied", "matched":[
+                {"type":"reply_received", "message_id":"new-message"}
+            ], "snapshot":{"conditions":[
+                {"type":"reply", "message_id":"new-message", "state":"ignored"}
+            ]}})))
+            .unwrap();
+        let (ids, batch) = waiting.recv().await.unwrap();
+        assert_eq!(ids, old_ids);
+        batch.send(Err("Fixture refused wait")).unwrap();
+        // Keep intake open until the reply error has stopped the worker.
+        send.closed().await;
+    };
+    let core = BatchCore(waits);
+    let (result, ()) = tokio::join!(work(receive, &core, &NoPost, store, 25), driver);
+    assert_eq!(result, Err("Fixture refused wait"));
+    let saved = Store::open(dir.path()).unwrap();
+    assert!(matches!(saved.entries["new"].phase, Phase::Finished));
+    assert!(
+        matches!(&saved.entries["saved-00"].phase, Phase::Waiting { message } if message == "saved-00")
+    );
+}
+
+#[tokio::test]
+async fn closing_chat_intake_cancels_a_held_wait_without_retiring_the_ask() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    store
+        .set("saved".into(), waiting_entry("saved-message".into()))
+        .unwrap();
+    let (waits, mut waiting) = mpsc::unbounded_channel::<HeldWait>();
+    let (send, receive) = mpsc::channel(1);
+    let driver = async {
+        let (ids, mut batch) = waiting.recv().await.unwrap();
+        assert_eq!(ids, ["saved-message"]);
+        drop(send);
+        batch.closed().await;
+    };
+    let core = BatchCore(waits);
+    let (result, ()) = tokio::join!(work(receive, &core, &NoPost, store, 25), driver);
+    assert_eq!(result, Err("Chat intake ended"));
+    let saved = Store::open(dir.path()).unwrap();
+    assert!(
+        matches!(&saved.entries["saved"].phase, Phase::Waiting { message } if message == "saved-message")
+    );
 }
 
 struct UrlForTest;
