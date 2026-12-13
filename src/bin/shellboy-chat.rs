@@ -18,7 +18,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
 };
 
 type Result<T> = std::result::Result<T, &'static str>;
@@ -265,16 +265,22 @@ impl Owner for Core<'_> {
                 cmd.env(key, value);
             }
         }
+        // A batched wait can return a snapshot for every checkpointed Ask.
+        let response_limit = if args.first() == Some(&"wait") {
+            8 * 1024 * 1024
+        } else {
+            1024 * 1024
+        };
         let mut child = cmd
             .spawn()
             .map_err(|_| "Cannot start configured Shellboy CLI")?;
         tokio::time::timeout(Duration::from_secs(35), async {
             if let Some(text) = input {
-                child.stdin.take().ok_or("Missing CLI stdin")?.write_all(text.as_bytes()).await.map_err(|_| "Cannot send ask text to Core")?;
+                child.stdin.take().ok_or("Missing CLI stdin")?.write_all(text.as_bytes()).await.map_err(|_| "Cannot write Core CLI stdin")?;
             }
             let mut bytes = Vec::new();
-            child.stdout.take().ok_or("Missing CLI stdout")?.take(1024*1024+1).read_to_end(&mut bytes).await.map_err(|_| "Cannot read Core response")?;
-            if bytes.len() > 1024*1024 { return Err("Core response exceeds bridge limit"); }
+            child.stdout.take().ok_or("Missing CLI stdout")?.take(response_limit + 1).read_to_end(&mut bytes).await.map_err(|_| "Cannot read Core response")?;
+            if bytes.len() as u64 > response_limit { return Err("Core response exceeds bridge limit"); }
             let status = child.wait().await.map_err(|_| "Cannot wait for Core CLI")?;
             let value: Value = serde_json::from_slice(&bytes).map_err(|_| "Invalid Core response")?;
             if let Some(refusal) = shellboy_cgi::core_refusal::protocol_mismatch(&value) {
@@ -331,6 +337,7 @@ async fn work(
 ) -> Result<()> {
     // The store lock covers snapshots and their writes, not Core or transport I/O.
     let store = Mutex::new(store);
+    let (admitted, mut changes) = watch::channel(());
     let admissions = async {
         while let Some(Event {
             request,
@@ -350,7 +357,10 @@ async fn work(
                 _ = expire => {},
                 result = async { admit(owner, &store, request, state::now()?, hours).await } => {
                     match result {
-                        Ok(()) => { let _ = ack.send(()); }
+                        Ok(waiting_added) => {
+                            if waiting_added { admitted.send_replace(()); }
+                            let _ = ack.send(());
+                        }
                         Err(cause) => eprintln!("shellboy-chat: {cause}; mention not acknowledged"),
                     }
                 }
@@ -359,16 +369,33 @@ async fn work(
         Err("Chat intake ended")
     };
     let deliveries = async {
-        let mut tick = tokio::time::interval(Duration::from_secs(2));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            tick.tick().await;
-            if let Err(cause) = replies(owner, edge, &store).await {
-                eprintln!("shellboy-chat: {cause}");
+            changes.borrow_and_update();
+            let pending = waiting_asks(&store)?;
+            if pending.is_empty() {
+                changes.changed().await.map_err(|_| "Chat intake ended")?;
+                continue;
+            }
+            let settled = tokio::select! {
+                biased;
+                result = wait_replies(owner, &pending) => result?,
+                // Drop only the observation; do not cancel an in-flight post on admission.
+                _ = changes.changed() => continue,
+            };
+            for (message, node) in settled {
+                deliver_reply(
+                    owner,
+                    edge,
+                    &store,
+                    &pending[&message],
+                    &message,
+                    node.as_deref(),
+                )
+                .await?;
             }
         }
     };
-    tokio::select! { result = admissions => result, _ = deliveries => unreachable!("reply polling does not terminate") }
+    tokio::select! { result = admissions => result, result = deliveries => result }
 }
 
 async fn admit(
@@ -377,7 +404,7 @@ async fn admit(
     request: Request,
     now: u64,
     hours: u64,
-) -> Result<()> {
+) -> Result<bool> {
     let Request {
         platform,
         key,
@@ -390,19 +417,19 @@ async fn admit(
     let existing = store.lock().expect("chat store").entries.get(&key).cloned();
     let mut entry = if let Some(entry) = existing {
         if !matches!(entry.phase, Phase::Admitting) {
-            return Ok(());
+            return Ok(false);
         }
         entry
     } else {
         let Some(thread) = current_route else {
-            return Ok(());
+            return Ok(false);
         };
         if !store
             .lock()
             .expect("chat store")
             .allows_new(created, now, hours)
         {
-            return Ok(());
+            return Ok(false);
         }
         let status = owner.call(&["status"], None).await?;
         let epoch = field(&status, "operation_epoch")?;
@@ -437,7 +464,8 @@ async fn admit(
     entry.phase = Phase::Waiting {
         message: field(&result, "message_id")?.into(),
     };
-    store.lock().expect("chat store").set(key, entry)
+    store.lock().expect("chat store").set(key, entry)?;
+    Ok(true)
 }
 
 fn field<'a>(value: &'a Value, field: &str) -> Result<&'a str> {
@@ -447,47 +475,70 @@ fn field<'a>(value: &'a Value, field: &str) -> Result<&'a str> {
         .ok_or("Missing expected response field")
 }
 
-async fn replies(owner: &impl Owner, edge: &impl ReplyEdge, store: &Mutex<Store>) -> Result<()> {
-    let pending: Vec<_> = store
-        .lock()
-        .expect("chat store")
-        .entries
-        .iter()
-        .filter_map(|(key, entry)| match &entry.phase {
-            Phase::Waiting { message } => Some((key.clone(), message.clone())),
-            _ => None,
-        })
-        .collect();
-    for batch in pending.chunks(64) {
-        let conditions: Vec<_> = batch
-            .iter()
-            .map(|(_, message)| json!({"type":"reply_received","message_id":message}))
-            .collect();
-        let result = owner
-            .call(
-                &[
-                    "wait",
-                    "--conditions-json",
-                    &json!(conditions).to_string(),
-                    "--timeout-ms",
-                    "1",
-                ],
-                None,
-            )
-            .await?;
-        let Some(matched) = result["matched"].as_array() else {
-            return Err("Missing Core wait matches");
-        };
-        for (key, message) in batch {
-            if !matched.iter().any(|hit| hit["message_id"] == *message) {
-                continue;
-            }
-            if let Err(cause) = deliver_reply(owner, edge, store, key, message).await {
-                eprintln!("shellboy-chat: {cause}");
-            }
+fn waiting_asks(store: &Mutex<Store>) -> Result<BTreeMap<String, String>> {
+    let store = store.lock().expect("chat store");
+    let mut pending = BTreeMap::new();
+    for (key, entry) in &store.entries {
+        if let Phase::Waiting { message } = &entry.phase
+            && pending.insert(message.clone(), key.clone()).is_some()
+        {
+            return Err("Duplicate Ask ID in chat checkpoint");
         }
     }
-    Ok(())
+    Ok(pending)
+}
+
+async fn wait_replies(
+    owner: &impl Owner,
+    pending: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, Option<String>>> {
+    let conditions: Vec<_> = pending
+        .keys()
+        .map(|message| json!({"type":"reply_received","message_id":message}))
+        .collect();
+    let result = owner
+        .call(
+            &["wait", "--conditions-stdin", "--timeout-ms", "30000"],
+            Some(&json!(conditions).to_string()),
+        )
+        .await?;
+    let matched = result["matched"]
+        .as_array()
+        .ok_or("Missing Core wait matches")?;
+    match field(&result, "status")? {
+        "timeout" if matched.is_empty() => return Ok(BTreeMap::new()),
+        "satisfied" if !matched.is_empty() => {}
+        _ => return Err("Core reply wait ended without a valid settlement or timeout"),
+    }
+    let conditions = result["snapshot"]["conditions"]
+        .as_array()
+        .ok_or("Missing Core wait snapshot")?;
+    let mut by_id = BTreeMap::new();
+    for condition in conditions {
+        let id = field(condition, "message_id")?;
+        if condition["type"] != "reply"
+            || !pending.contains_key(id)
+            || by_id.insert(id, condition).is_some()
+        {
+            return Err("Unexpected Ask in Core wait snapshot");
+        }
+    }
+    let mut settled = BTreeMap::new();
+    for hit in matched {
+        let id = field(hit, "message_id")?;
+        let condition = by_id
+            .get(id)
+            .ok_or("Missing matched Ask in Core wait snapshot")?;
+        let node = match field(condition, "state")? {
+            "ignored" | "cancelled" | "recipient_deleted" => None,
+            "replied" => Some(field(condition, "reply_node_id")?.to_owned()),
+            _ => return Err("Unexpected Core reply state; nothing posted"),
+        };
+        if hit["type"] != "reply_received" || settled.insert(id.to_owned(), node).is_some() {
+            return Err("Unexpected match in Core reply wait");
+        }
+    }
+    Ok(settled)
 }
 
 async fn deliver_reply(
@@ -496,28 +547,21 @@ async fn deliver_reply(
     store: &Mutex<Store>,
     key: &str,
     message: &str,
+    node: Option<&str>,
 ) -> Result<()> {
-    let saved = owner
-        .call(&["message", "get", "--message", message], None)
-        .await?;
     let mut entry = store.lock().expect("chat store").entries[key].clone();
-    match field(&saved["reply"], "state")? {
-        "ignored" | "cancelled" | "recipient_deleted" => {}
-        "replied" => {
-            let node = field(&saved["reply"], "node_id")?;
-            let text = reply_text(owner, node).await?;
-            let prepared = edge.prepare_reply(&entry, &text).await?;
-            // Once dispatch may have happened, never resend an uncertain post.
-            entry.phase = Phase::Posting {
-                message: message.into(),
-            };
-            store
-                .lock()
-                .expect("chat store")
-                .set(key.into(), entry.clone())?;
-            edge.post_reply(prepared).await?;
-        }
-        _ => return Err("Unexpected Core reply state; nothing posted"),
+    if let Some(node) = node {
+        let text = reply_text(owner, node).await?;
+        let prepared = edge.prepare_reply(&entry, &text).await?;
+        // Once dispatch may have happened, never resend an uncertain post.
+        entry.phase = Phase::Posting {
+            message: message.into(),
+        };
+        store
+            .lock()
+            .expect("chat store")
+            .set(key.into(), entry.clone())?;
+        edge.post_reply(prepared).await?;
     }
     entry.phase = Phase::Finished;
     store.lock().expect("chat store").set(key.into(), entry)

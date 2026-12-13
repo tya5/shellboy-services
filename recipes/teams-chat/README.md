@@ -55,8 +55,7 @@ Example (paths and IDs are placeholders):
 
 Run `shellboy-chat --teams --config /srv/teams/chat.json` from an OS service
 manager or use it as the Shellboy service command as in the
-[Slack recipe](../slack-chat/README.md). Use an already-running Core v0.19.0+
-owner. A service registered under the model's OS account is **not** token
+[Slack recipe](../slack-chat/README.md). Use an already-running Core owner with `wait --conditions-stdin` support. A service registered under the model's OS account is **not** token
 isolation: same-account code can read its files or process state. For untrusted
 workloads require separate, ACL-isolated accounts and an approved restricted
 route to Core; this slice does not grant cross-account owner access.
@@ -77,7 +76,9 @@ completed receipts in the same state write. Unresolved asks and uncertain
 posts are not retired.
 
 Restart with the same state and
-Connector binding to resume pending replies. A token acquisition failure leaves the reply pending. An ambiguous post needs manual
+Connector binding to resume pending replies. The bridge uses one blocking Core
+wait for pending asks and stops on reply wait or delivery errors. A token
+acquisition failure leaves the reply pending. An ambiguous post needs manual
 reconciliation rather than an automatic repost. Follow the Slack recipe's
 state retention and Core receipt recovery rules. Removing a route stops new
 asks, not recovery of a saved admission on that route. Do not rotate the configured

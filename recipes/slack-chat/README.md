@@ -24,7 +24,7 @@ history, relay attachments, or support Teams.
    and both credential files (on Unix: directory `0700`, files `0600`). Use
    absolute paths. Set `team` to the installed workspace ID, and map Slack
    channel IDs to full Shellboy Thread IDs. Run against an already-running
-   Core owner (v0.19.0 or newer) on the selected data directory.
+   Core owner on the selected data directory. Use a Core build that supports `wait --conditions-stdin`.
 
 ```json
 {
@@ -64,7 +64,9 @@ operation ID, then sends the Core ask over stdin. It saves the receipt before
 acknowledging Slack. Slack may redeliver pending events; they use the saved
 operation ID, not a new ask. The bridge does not buffer message text on disk
 and does not guarantee Slack will redeliver after an outage. A restart can
-resume waiting for saved asks. If Core refuses the saved operation, inspect its
+resume waiting for saved asks. The bridge keeps one blocking Core wait over
+those asks, with no periodic reply reads; a reply wait or delivery error stops
+the bridge and preserves the checkpoint. If Core refuses the saved operation, inspect its
 receipt (`shellboy operation get --operation ID`); do not replace the operation
 ID on an uncertain result. For replies, the bridge posts only the saved reply
 node into the mention's original parent, with long answers split at character
