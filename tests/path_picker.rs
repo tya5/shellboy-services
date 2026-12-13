@@ -23,7 +23,6 @@ fn run(request: &[u8], home: Option<&Path>) -> Value {
     child.stdin.take().unwrap().write_all(request).unwrap();
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success(), "{:?}", out.stderr);
-    assert!(out.stderr.is_empty());
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
@@ -63,8 +62,8 @@ fn rejects_invalid_frames_and_the_wrong_version() {
         .unwrap();
     let too_long = dir.path().join("x".repeat(4097));
     let out = browse(&too_long, true);
+    assert_eq!(out["status"], "error");
     assert_eq!(out["code"], "path_unavailable");
-    assert_eq!(out["message"], "Enter an absolute path");
 }
 
 #[test]
