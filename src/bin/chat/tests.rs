@@ -5,6 +5,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::{Response, body::Incoming, service::service_fn};
 use hyper_util::rt::TokioIo;
 use std::{
+    collections::BTreeSet,
     convert::Infallible,
     sync::{
         Arc, Mutex,
@@ -52,7 +53,8 @@ impl Owner for FakeCore {
                 }
                 json!({"message_id":"message-1"})
             }
-            ["wait", "--conditions-stdin", "--timeout-ms", "30000"] => {
+            ["wait", "--conditions-stdin", "--timeout-ms", timeout] => {
+                assert!(timeout.parse::<u64>().unwrap() > 0);
                 let ids: Value = serde_json::from_str(input.unwrap()).unwrap();
                 assert_eq!(
                     ids,
@@ -67,6 +69,7 @@ impl Owner for FakeCore {
                 ]}})
             }
             ["history", "read", "--node", "answer-1", "--limit-bytes", _] => {
+                assert!(self.replied.load(Ordering::Acquire));
                 json!({"text":"fixture answer"})
             }
             _ => panic!("Unexpected Core command: {args:?}"),
@@ -161,21 +164,23 @@ async fn socket_redelivery_after_route_removal_recovers_and_posts_saved_reply() 
     }).await.expect("loopback Slack scenario must finish");
 }
 
-type HeldWait = (Vec<String>, oneshot::Sender<Result<Value>>);
+type HeldWait = (BTreeSet<String>, oneshot::Sender<Result<Value>>);
 struct BatchCore(mpsc::UnboundedSender<HeldWait>);
 
 impl Owner for BatchCore {
     async fn call(&self, args: &[&str], stdin: Option<&str>) -> Result<Value> {
         match args {
-            ["wait", "--conditions-stdin", "--timeout-ms", "30000"] => {
+            ["wait", "--conditions-stdin", "--timeout-ms", timeout] => {
+                assert!(timeout.parse::<u64>().unwrap() > 0);
                 let conditions: Vec<Value> = serde_json::from_str(stdin.unwrap()).unwrap();
-                let ids = conditions
+                let ids: BTreeSet<_> = conditions
                     .iter()
                     .map(|condition| {
                         assert_eq!(condition["type"], "reply_received");
                         condition["message_id"].as_str().unwrap().to_owned()
                     })
                     .collect();
+                assert_eq!(ids.len(), conditions.len(), "duplicate Ask IDs");
                 let (send, receive) = oneshot::channel();
                 self.0.send((ids, send)).unwrap();
                 receive.await.unwrap()
@@ -222,7 +227,7 @@ async fn admission_replaces_one_restored_batch_and_wait_error_stops_the_worker()
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(dir.path()).unwrap();
     // Cross the former 64-condition shard boundary using durable checkpoints.
-    let old_ids: Vec<_> = (0..65).map(|i| format!("saved-{i:02}")).collect();
+    let old_ids: BTreeSet<_> = (0..65).map(|i| format!("saved-{i:02}")).collect();
     for id in &old_ids {
         store.set(id.clone(), waiting_entry(id.clone())).unwrap();
     }
@@ -250,8 +255,8 @@ async fn admission_replaces_one_restored_batch_and_wait_error_stops_the_worker()
         confirmed.await.unwrap();
         held.closed().await;
         let (ids, batch) = waiting.recv().await.unwrap();
-        let mut expected = vec!["new-message".to_owned()];
-        expected.extend(old_ids.iter().cloned());
+        let mut expected = old_ids.clone();
+        expected.insert("new-message".to_owned());
         assert_eq!(ids, expected);
         batch
             .send(Ok(json!({"status":"timeout", "matched":[]})))
@@ -292,7 +297,7 @@ async fn closing_chat_intake_cancels_a_held_wait_without_retiring_the_ask() {
     let (send, receive) = mpsc::channel(1);
     let driver = async {
         let (ids, mut batch) = waiting.recv().await.unwrap();
-        assert_eq!(ids, ["saved-message"]);
+        assert_eq!(ids, BTreeSet::from(["saved-message".to_owned()]));
         drop(send);
         batch.closed().await;
     };

@@ -13,6 +13,7 @@ struct FixtureOwner {
     replied: AtomicBool,
     started: tokio::sync::Notify,
     receipt: tokio::sync::Notify,
+    waiting: tokio::sync::Notify,
     reply_ready: tokio::sync::Notify,
 }
 impl Owner for FixtureOwner {
@@ -43,12 +44,14 @@ impl Owner for FixtureOwner {
                 }
                 json!({"message_id":"message-1"})
             }
-            ["wait", "--conditions-stdin", "--timeout-ms", "30000"] => {
+            ["wait", "--conditions-stdin", "--timeout-ms", timeout] => {
+                assert!(timeout.parse::<u64>().unwrap() > 0);
                 let matched: Value = serde_json::from_str(input.unwrap()).unwrap();
                 assert_eq!(
                     matched,
                     json!([{"type":"reply_received","message_id":"message-1"}])
                 );
+                self.waiting.notify_one();
                 while !self.replied.load(Ordering::Acquire) {
                     self.reply_ready.notified().await;
                 }
@@ -57,6 +60,7 @@ impl Owner for FixtureOwner {
                 ]}})
             }
             ["history", "read", "--node", "node-1", "--limit-bytes", _] => {
+                assert!(self.replied.load(Ordering::Acquire));
                 json!({"text":"fixture reply"})
             }
             _ => panic!("unexpected command {args:?}"),
@@ -182,12 +186,15 @@ async fn signed_mention_replays_and_restart_posts_to_original_teams_thread() {
         assert_eq!(request(&new).send().await.unwrap().status(),StatusCode::OK);
         assert_eq!(request(&mention).send().await.unwrap().status(),StatusCode::OK);
         assert_eq!(owner.asked.lock().await.len(),1);
-        recovered.abort();
-        assert!(recovered.await.unwrap_err().is_cancelled());
+        owner.waiting.notified().await;
         owner.replied.store(true,Ordering::Release);
         owner.reply_ready.notify_one();
-        let (_,refused)=start(updated_routes.clone()).await;
-        assert_eq!(refused.await.unwrap(), Err("Microsoft endpoint returned an error"));
+        assert!(recovered.await.unwrap().is_err());
+        let saved = Store::open_named(&config.state_dir, "teams-test").unwrap();
+        assert!(saved.entries.values().any(|entry| matches!(
+            &entry.phase, super::super::Phase::Waiting { message } if message == "message-1"
+        )));
+        drop(saved);
         let (_,second)=start(updated_routes).await;
         let (path,message)=posted.recv().await.unwrap();
         assert_eq!(path,"/connector/v3/conversations/19:room@thread.tacv2/replyChains/thread-root");

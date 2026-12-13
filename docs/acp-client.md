@@ -7,7 +7,11 @@ ACP agent to editors such as Zed.
 
 ## Install and configure
 
-Services v0.9.0 pairs with [Core v0.27.0](../.github/acp-core-pin.txt) (native IPC 111). Update Core and Services together.
+The [Services v0.9.0 release](release-v0.9.0.md) pairs with Core v0.27.0
+(native IPC 111). The [development Core pin](../.github/acp-core-pin.txt)
+identifies the Core build tested with this source checkout. Update Core and
+Services together.
+
 From the Services source checkout:
 
 ```sh
