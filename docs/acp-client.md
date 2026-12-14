@@ -57,6 +57,10 @@ inherited API key over its subscription login.
   or grant permission requests without owner authority.
 - Image content in a tool result is never forwarded as base64. History holds
   a placeholder with the kind, media type and decoded byte size instead.
+- One handler process serves one Thread; a Turn for another Thread ends the
+  process. If Core refuses an append (for example at the per-attempt output
+  limit), that Turn finishes as failed and the Thread's next Turn runs normally.
+  Only relay, pull and protocol failures end the process.
 - Each delegated Turn launches a native ACP process with that Turn's Core
   origin, after joining the previous child. Continuity requires `loadSession`:
   the handler loads the exact saved session when supported. If the agent does

@@ -7,17 +7,18 @@ use shellboy_cgi::acp_client::{
         runtime::{AgentCommand, ThreadSession, turn},
     },
 };
-use std::{collections::HashMap, io, sync::Arc, time::Duration};
+use std::{io, sync::Arc, time::Duration};
 use tokio::{
     sync::{Notify, oneshot, watch},
     task::JoinSet,
 };
 
-const MAX_SESSION_LANES: usize = 256;
 const SETTLEMENT_LIMIT: Duration = Duration::from_secs(10);
 
+/// The one Thread this process serves; Core starts one handler per Thread.
 #[derive(Default)]
 struct Lane {
+    thread: Option<String>,
     session: Option<ThreadSession>,
     active: Option<String>,
     next: Option<Box<TurnGrant>>,
@@ -25,7 +26,6 @@ struct Lane {
 }
 
 struct Settled {
-    thread: String,
     result: io::Result<Option<ThreadSession>>,
 }
 
@@ -33,41 +33,27 @@ type Jobs = JoinSet<io::Result<Option<Settled>>>;
 
 pub(super) async fn run(owner: Client, config: AgentCommand) -> io::Result<()> {
     let owner = Arc::new(owner);
-    let result = run_with_session_budget(owner.clone(), config, MAX_SESSION_LANES, || {
-        owner.begin_shutdown()
-    })
-    .await;
+    let result = serve(owner.clone(), config, || owner.begin_shutdown()).await;
     after_cleanup(result, owner.shutdown().await)
 }
 
-async fn run_with_session_budget(
+async fn serve(
     owner: Arc<impl HandlerClient + Send + Sync + 'static>,
     config: AgentCommand,
-    session_budget: usize,
     close_relay: impl FnOnce(),
 ) -> io::Result<()> {
     let config = Arc::new(config);
-    let mut threads = HashMap::<String, Lane>::new();
+    let mut lane = Lane::default();
     let mut jobs = Jobs::new();
     let exit_notice = Arc::new(Notify::new());
     let (stop, stopping) = watch::channel(false);
-    let result = coordinate(
-        owner,
-        config,
-        session_budget,
-        &mut threads,
-        &mut jobs,
-        exit_notice,
-        stopping,
-    )
-    .await;
+    let result = coordinate(owner, config, &mut lane, &mut jobs, exit_notice, stopping).await;
 
     // Admission is closed, including any retained successor. Do not abort jobs:
     // each owns its session until the direct child and observer are joined.
     close_relay();
     stop.send_replace(true);
-    let mut cleanup =
-        shutdown_sessions(threads.into_values().filter_map(|lane| lane.session)).await;
+    let mut cleanup = shutdown_sessions(lane.session).await;
     while let Some(job) = jobs.join_next().await {
         let joined = match job {
             Ok(Ok(Some(settled))) => match settled.result {
@@ -86,8 +72,7 @@ async fn run_with_session_budget(
 async fn coordinate(
     owner: Arc<impl HandlerClient + Send + Sync + 'static>,
     config: Arc<AgentCommand>,
-    session_budget: usize,
-    threads: &mut HashMap<String, Lane>,
+    lane: &mut Lane,
     jobs: &mut Jobs,
     exit_notice: Arc<Notify>,
     stopping: watch::Receiver<bool>,
@@ -104,18 +89,12 @@ async fn coordinate(
         tokio::select! {
             biased;
             () = exit_notice.notified() => {
-                let mut exited = Vec::new();
-                threads.retain(|_, lane| {
-                    if lane.session.as_ref().is_some_and(ThreadSession::exited) {
-                        exited.push(lane.session.take().expect("dead idle session"));
-                    }
-                    lane.active.is_some() || lane.session.is_some() || lane.fenced.is_some()
-                });
-                shutdown_sessions(exited).await?;
+                if lane.session.as_ref().is_some_and(ThreadSession::exited) {
+                    shutdown_sessions(lane.session.take()).await?;
+                }
             }
             settled = jobs.join_next(), if !jobs.is_empty() => {
                 if let Some(settled) = settled.expect("nonempty set").map_err(io::Error::other)?? {
-                    let lane = threads.get_mut(&settled.thread).expect("existing Thread lane");
                     let mut session = match settled.result {
                         Err(error) if error.get_ref().is_some_and(|cause|
                             cause.is::<CoreRefusal>() || cause.is::<LaunchReplyUnresolved>()) => {
@@ -136,8 +115,6 @@ async fn coordinate(
                     lane.session = session;
                     if let Some(next) = lane.next.take() {
                         dispatch(jobs, lane, *next, owner.clone(), config.clone(), exit_notice.clone(), stopping.clone());
-                    } else if lane.session.is_none() {
-                        threads.remove(&settled.thread);
                     }
                 }
             }
@@ -179,12 +156,9 @@ async fn coordinate(
                         });
                     }
                     Work::Turn(grant) => {
-                        if threads.len() >= session_budget && !threads.contains_key(&grant.thread_id) {
-                            refuse_turn(&*owner, &grant.attempt_id).await?;
-                            pull = Box::pin(owner.wait(None));
-                            continue;
+                        if lane.thread.get_or_insert_with(|| grant.thread_id.clone()) != &grant.thread_id {
+                            return Err(io::Error::other("ACP handler was granted a Turn of another Thread"));
                         }
-                        let lane = threads.entry(grant.thread_id.clone()).or_default();
                         if lane.fenced.is_some() {
                             if lane.active.as_deref() != Some(&grant.attempt_id) {
                                 refuse_turn(&*owner, &grant.attempt_id).await?;
@@ -238,7 +212,6 @@ fn dispatch(
     mut stopping: watch::Receiver<bool>,
 ) {
     let (stop, cancel) = oneshot::channel();
-    let thread = grant.thread_id.clone();
     let attempt = grant.attempt_id.clone();
     lane.active = Some(attempt.clone());
     let session = lane.session.take();
@@ -293,10 +266,7 @@ fn dispatch(
             };
             return after_cleanup(Err(error), cleanup).map(|()| None);
         }
-        Ok(Some(Settled {
-            thread,
-            result: session,
-        }))
+        Ok(Some(Settled { result: session }))
     });
 }
 
@@ -454,15 +424,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn full_budget_and_diagnostic_leave_live_lane_running() {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            let (send, work) = mpsc::unbounded_channel();
-            let (events, mut seen) = mpsc::unbounded_channel();
-            let (release, hold) = oneshot::channel();
-            let (release_successor, hold_successor) = oneshot::channel();
-            let root = tempfile::tempdir().unwrap();
-            let relay = super::super::relay::Client::scripted(root.path(), r#"
+    const RELAY_REFUSALS: &str = r#"
 import json, sys
 for line in sys.stdin:
     request = json.loads(line)
@@ -491,7 +453,127 @@ for line in sys.stdin:
         audit.write(record+'\n')
     print(json.dumps(dict(protocol_version=request['protocol_version'],
         operation_id=operation, ok=False, error=dict(code=code, details=details))), flush=True)
-"#).unwrap();
+"#;
+
+    fn grant(
+        thread: &str,
+        attempt: &str,
+        prompt: &str,
+        backend_session: Option<String>,
+        cwd: &Path,
+    ) -> Work {
+        serde_json::from_value(json!({"kind":"turn","thread_id":thread,"attempt_id":attempt,"run_id":"run","turn_id":"turn","cwd":cwd,"backend_session":backend_session,"input":[{"content":[{"type":"input_text","text":prompt}]}],"attachments":[]})).unwrap()
+    }
+
+    /// Fake agent whose `idle` prompt completes and whose `held` prompt never does.
+    fn idle_and_held_agent(root: &Path) -> AgentCommand {
+        let path = root.join("scenario.json");
+        std::fs::write(
+            &path,
+            json!({"prompts":{
+                "idle":[{"thread_identity":true}],
+                "held":[{"thread_identity":true},{"quiet":true}]
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/acp-client/fake_agent.py");
+        AgentCommand {
+            argv: vec![
+                std::env::var_os("SHELLBOY_TEST_PYTHON")
+                    .unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into()),
+                fixture.into(),
+            ],
+            env: std::env::vars_os()
+                .filter(|(key, _)| {
+                    ["PATH", "SystemRoot", "WINDIR"]
+                        .iter()
+                        .any(|name| key.eq_ignore_ascii_case(name))
+                })
+                .chain([("SHELLBOY_FAKE_ACP_SCRIPT".into(), path.into())])
+                .collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_and_unresolved_launches_fail_their_turns_and_a_refused_pull_ends_the_process()
+    {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (send, work) = mpsc::unbounded_channel();
+            let (events, mut seen) = mpsc::unbounded_channel();
+            let root = tempfile::tempdir().unwrap();
+            let relay = super::super::relay::Client::scripted(root.path(), RELAY_REFUSALS).unwrap();
+            let owner = Owner {
+                work: Mutex::new(work),
+                relay,
+                events,
+                release: Mutex::default(),
+            };
+            let handler = serve(Arc::new(owner), idle_and_held_agent(root.path()), || {});
+            let drive = async {
+                send.send(grant("held", "rejected-issue", "idle", None, root.path()))
+                    .unwrap();
+                assert_eq!(
+                    seen.recv().await.unwrap(),
+                    Event::TurnFinished("rejected-issue".into(), Outcome::Failed, None)
+                );
+                assert_eq!(
+                    seen.recv().await.unwrap(),
+                    Event::ObserverJoined("rejected-issue".into())
+                );
+                send.send(grant("held", "unresolved-issue", "idle", None, root.path()))
+                    .unwrap();
+                assert_eq!(
+                    seen.recv().await.unwrap(),
+                    Event::ObserverJoined("unresolved-issue".into())
+                );
+                // The unresolved launch fences the lane: nothing else is issued for it.
+                send.send(grant(
+                    "held",
+                    "blocked-successor",
+                    "idle",
+                    None,
+                    root.path(),
+                ))
+                .unwrap();
+                assert_eq!(
+                    seen.recv().await.unwrap(),
+                    Event::TurnFinished("blocked-successor".into(), Outcome::Failed, None)
+                );
+                send.send(Work::Timeout).unwrap();
+                assert_eq!(seen.recv().await.unwrap(), Event::PullRefused);
+            };
+            let (result, ()) = tokio::join!(handler, drive);
+            let error = result.unwrap_err();
+            let refusal = error
+                .get_ref()
+                .unwrap()
+                .downcast_ref::<CoreRefusal>()
+                .unwrap();
+            assert!(!refusal.may_have_been_applied);
+            assert_eq!(refusal.reason.as_deref(), Some("operation_epoch_rolled"));
+            let requests = std::fs::read_to_string(root.path().join("requests")).unwrap();
+            assert!(
+                requests
+                    .lines()
+                    .eq(["rejected-issue", "unresolved-issue", "pull"]),
+                "expected one request per issue and one refused pull, got {requests:?}"
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn diagnostic_and_successor_leave_the_live_turn_running() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (send, work) = mpsc::unbounded_channel();
+            let (events, mut seen) = mpsc::unbounded_channel();
+            let (release, hold) = oneshot::channel();
+            let (release_successor, hold_successor) = oneshot::channel();
+            let root = tempfile::tempdir().unwrap();
+            let relay = super::super::relay::Client::scripted(root.path(), RELAY_REFUSALS).unwrap();
             let owner = Owner { work: Mutex::new(work), relay, events, release: Mutex::new([hold, hold_successor].into()) };
             let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/acp-client/fake_agent.py");
             let scenario = |file: &str, code: i32| {
@@ -508,22 +590,10 @@ for line in sys.stdin:
                 ],
                 env: std::env::vars_os().filter(|(key, _)| ["PATH", "SystemRoot", "WINDIR"].iter().any(|name| key.eq_ignore_ascii_case(name))).collect(),
             };
-            let handler = run_with_session_budget(Arc::new(owner), config, 2, || {});
+            let handler = serve(Arc::new(owner), config, || {});
             let drive = async {
-                let grant = |thread: &str, attempt: &str, backend_session: Option<String>| {
-                    serde_json::from_value::<Work>(json!({"kind":"turn","thread_id":thread,"attempt_id":attempt,"run_id":"run","turn_id":"turn","cwd":root.path(),"backend_session":backend_session,"input":[{"content":[{"type":"input_text","text":"prompt"}]}],"attachments":[]})).unwrap()
-                };
-                send.send(grant("held", "first", None)).unwrap();
+                send.send(grant("held", "first", "prompt", None, root.path())).unwrap();
                 assert_eq!(seen.recv().await.unwrap(), Event::LiveAppend("first".into()));
-                send.send(grant("rejected", "rejected-issue", None)).unwrap();
-                assert_eq!(seen.recv().await.unwrap(), Event::TurnFinished("rejected-issue".into(), Outcome::Failed, None));
-                assert_eq!(seen.recv().await.unwrap(), Event::ObserverJoined("rejected-issue".into()));
-                send.send(grant("fenced", "unresolved-issue", None)).unwrap();
-                assert_eq!(seen.recv().await.unwrap(), Event::ObserverJoined("unresolved-issue".into()));
-                send.send(grant("fenced", "blocked-successor", None)).unwrap();
-                assert_eq!(seen.recv().await.unwrap(), Event::TurnFinished("blocked-successor".into(), Outcome::Failed, None));
-                send.send(grant("overflow", "refused", None)).unwrap();
-                assert_eq!(seen.recv().await.unwrap(), Event::TurnFinished("refused".into(), Outcome::Failed, None));
                 send.send(Work::Check { check_id: "diagnostic".into(), stage: CheckStage::Reply { prompt: "check".into() } }).unwrap();
                 assert_eq!(seen.recv().await.unwrap(), Event::CheckFinished("diagnostic".into(), CheckReport::Reply { received_reply: true }));
                 send.send(Work::Check { check_id: "lost-handshake".into(), stage: CheckStage::Handshake }).unwrap();
@@ -531,7 +601,7 @@ for line in sys.stdin:
                 release.send(()).unwrap();
                 let Event::TurnFinished(attempt, Outcome::Completed, Some(session)) = seen.recv().await.unwrap() else { panic!("live Turn did not finish") };
                 assert_eq!(attempt, "first");
-                send.send(grant("held", "successor", Some(session.clone()))).unwrap();
+                send.send(grant("held", "successor", "prompt", Some(session.clone()), root.path())).unwrap();
                 assert_eq!(seen.recv().await.unwrap(), Event::ObserverJoined("first".into()));
                 assert_eq!(seen.recv().await.unwrap(), Event::LiveAppend("successor".into()));
                 send.send(Work::Timeout).unwrap();
@@ -541,64 +611,29 @@ for line in sys.stdin:
                 assert_eq!(seen.recv().await.unwrap(), Event::ObserverJoined("successor".into()));
             };
             let (result, ()) = tokio::join!(handler, drive);
+            // The refused pull ends the process only after the admitted Turn settled.
             let error = result.unwrap_err();
-            let refusal = error.get_ref().unwrap().downcast_ref::<CoreRefusal>().unwrap();
-            assert!(!refusal.may_have_been_applied);
-            assert_eq!(refusal.reason.as_deref(), Some("operation_epoch_rolled"));
-            let requests = std::fs::read_to_string(root.path().join("requests")).unwrap();
-            assert!(requests.lines().eq(["rejected-issue", "unresolved-issue", "pull"]),
-                "expected one request per issue and one refused pull, got {requests:?}");
+            assert!(error.get_ref().unwrap().is::<CoreRefusal>());
         }).await.unwrap();
     }
 
     #[tokio::test]
-    async fn refused_append_fails_only_that_turn_while_another_thread_completes() {
+    async fn refused_append_fails_that_turn_and_the_next_turn_runs() {
         tokio::time::timeout(Duration::from_secs(20), async {
             let (send, work) = mpsc::unbounded_channel();
             let (events, mut seen) = mpsc::unbounded_channel();
-            let (release, hold) = oneshot::channel();
             let root = tempfile::tempdir().unwrap();
             let relay = Client::scripted(root.path(), "import sys; sys.stdin.read()").unwrap();
-            let owner = Arc::new(Owner { work: Mutex::new(work), relay, events, release: Mutex::new([hold].into()) });
-            let path = root.path().join("scenario.json");
-            std::fs::write(&path, json!({"prompts":{
-                "idle":[{"thread_identity":true}],
-                "held":[{"thread_identity":true},{"quiet":true}]
-            }}).to_string()).unwrap();
-            let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/acp-client/fake_agent.py");
-            let config = AgentCommand {
-                argv: vec![
-                    std::env::var_os("SHELLBOY_TEST_PYTHON").unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into()),
-                    fixture.into(),
-                ],
-                env: std::env::vars_os().filter(|(key, _)| ["PATH", "SystemRoot", "WINDIR"].iter().any(|name| key.eq_ignore_ascii_case(name)))
-                    .chain([("SHELLBOY_FAKE_ACP_SCRIPT".into(), path.into())]).collect(),
-            };
-            let handler = run_with_session_budget(owner.clone(), config, 3, || {});
-            let grant = |thread: &str, attempt: &str, prompt: &str| {
-                serde_json::from_value::<Work>(json!({"kind":"turn","thread_id":thread,"attempt_id":attempt,"run_id":"run","turn_id":"turn","cwd":root.path(),"input":[{"content":[{"type":"input_text","text":prompt}]}],"attachments":[]})).unwrap()
-            };
+            let owner = Arc::new(Owner { work: Mutex::new(work), relay, events, release: Mutex::default() });
+            let handler = serve(owner.clone(), idle_and_held_agent(root.path()), || {});
             let drive = async {
-                // Thread B's append waits at Core while Thread "held" has its append refused.
-                send.send(grant("B", "saved", "idle")).unwrap();
-                assert_eq!(seen.recv().await.unwrap(), Event::LiveAppend("saved".into()));
-                send.send(grant("held", "refused-append", "held")).unwrap();
+                send.send(grant("held", "refused-append", "held", None, root.path())).unwrap();
                 assert_eq!(seen.recv().await.unwrap(), Event::LiveAppend("refused-append".into()));
-                loop {
-                    match seen.recv().await.unwrap() {
-                        Event::TurnFinished(id, Outcome::Failed, _) if id == "refused-append" => break,
-                        Event::ObserverJoined(_) | Event::ProcessRetired(_) => {}
-                        other => panic!("unexpected event {other:?}"),
-                    }
-                }
-                release.send(()).unwrap();
-                loop {
-                    match seen.recv().await.unwrap() {
-                        Event::TurnFinished(id, Outcome::Completed, Some(_)) if id == "saved" => break,
-                        Event::ObserverJoined(_) | Event::ProcessRetired(_) => {}
-                        other => panic!("unexpected event {other:?}"),
-                    }
-                }
+                assert!(matches!(seen.recv().await.unwrap(), Event::TurnFinished(id, Outcome::Failed, _) if id == "refused-append"));
+                assert_eq!(seen.recv().await.unwrap(), Event::ObserverJoined("refused-append".into()));
+                send.send(grant("held", "again", "idle", None, root.path())).unwrap();
+                assert_eq!(seen.recv().await.unwrap(), Event::LiveAppend("again".into()));
+                assert!(matches!(seen.recv().await.unwrap(), Event::TurnFinished(id, Outcome::Completed, Some(_)) if id == "again"));
                 send.send(Work::Cancelled).unwrap();
             };
             let (result, ()) = tokio::join!(handler, drive);
@@ -609,48 +644,55 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
+    async fn a_turn_of_another_thread_is_a_protocol_failure() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (send, work) = mpsc::unbounded_channel();
+            let (events, mut seen) = mpsc::unbounded_channel();
+            let root = tempfile::tempdir().unwrap();
+            let relay = Client::scripted(root.path(), "import sys; sys.stdin.read()").unwrap();
+            let owner = Arc::new(Owner { work: Mutex::new(work), relay, events, release: Mutex::default() });
+            let handler = serve(owner.clone(), idle_and_held_agent(root.path()), || {});
+            let drive = async {
+                send.send(grant("B", "saved", "idle", None, root.path())).unwrap();
+                assert_eq!(seen.recv().await.unwrap(), Event::LiveAppend("saved".into()));
+                assert!(matches!(seen.recv().await.unwrap(), Event::TurnFinished(id, Outcome::Completed, Some(_)) if id == "saved"));
+                send.send(grant("other", "intruder", "idle", None, root.path())).unwrap();
+            };
+            let (result, ()) = tokio::join!(handler, drive);
+            assert!(result.unwrap_err().to_string().contains("another Thread"));
+            owner.relay.shutdown().await.unwrap();
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn owner_stop_and_fatal_job_join_active_and_idle_children() {
         tokio::time::timeout(Duration::from_secs(20), async {
-            for fatal in [false, true] {
+            // An idle session and an active one, each stopped by the owner or a fatal job.
+            for (thread, attempt, prompt, fatal) in [("B", "drain-idle", "idle", false), ("B", "drain-idle", "idle", true), ("held", "drain-held", "held", false)] {
                 let (send, work) = mpsc::unbounded_channel();
                 let (events, mut seen) = mpsc::unbounded_channel();
                 let root = tempfile::tempdir().unwrap();
                 let relay = Client::scripted(root.path(), "import sys; sys.stdin.read()").unwrap();
                 let owner = Arc::new(Owner { work: Mutex::new(work), relay, events, release: Mutex::default() });
-                let path = root.path().join("scenario.json");
-                std::fs::write(&path, json!({"prompts":{
-                    "idle":[{"thread_identity":true}],
-                    "held":[{"thread_identity":true},{"quiet":true}]
-                }}).to_string()).unwrap();
-                let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/acp-client/fake_agent.py");
-                let config = AgentCommand {
-                    argv: vec![
-                        std::env::var_os("SHELLBOY_TEST_PYTHON").unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into()),
-                        fixture.into(),
-                    ],
-                    env: std::env::vars_os().filter(|(key, _)| ["PATH", "SystemRoot", "WINDIR"].iter().any(|name| key.eq_ignore_ascii_case(name)))
-                        .chain([("SHELLBOY_FAKE_ACP_SCRIPT".into(), path.into())]).collect(),
-                };
-                let handler = run_with_session_budget(owner.clone(), config, 3, || {});
-                let grant = |thread: &str, attempt: &str, prompt: &str| {
-                    serde_json::from_value::<Work>(json!({"kind":"turn","thread_id":thread,"attempt_id":attempt,"run_id":"run","turn_id":"turn","cwd":root.path(),"input":[{"content":[{"type":"input_text","text":prompt}]}],"attachments":[]})).unwrap()
-                };
+                let handler = serve(owner.clone(), idle_and_held_agent(root.path()), || {});
                 let drive = async {
-                    send.send(grant("B", "drain-idle", "idle")).unwrap();
-                    assert_eq!(seen.recv().await.unwrap(), Event::LiveAppend("drain-idle".into()));
-                    assert!(matches!(seen.recv().await.unwrap(), Event::TurnFinished(id, Outcome::Completed, Some(_)) if id == "drain-idle"));
-                    assert_eq!(seen.recv().await.unwrap(), Event::ObserverJoined("drain-idle".into()));
-                    send.send(grant("held", "drain-held", "held")).unwrap();
-                    assert_eq!(seen.recv().await.unwrap(), Event::LiveAppend("drain-held".into()));
-                    send.send(if fatal { grant("fatal", "fatal-job", "idle") } else { Work::Cancelled }).unwrap();
+                    send.send(grant(thread, attempt, prompt, None, root.path())).unwrap();
+                    assert_eq!(seen.recv().await.unwrap(), Event::LiveAppend(attempt.into()));
+                    if prompt == "idle" {
+                        assert!(matches!(seen.recv().await.unwrap(), Event::TurnFinished(id, Outcome::Completed, Some(_)) if id == attempt));
+                        assert_eq!(seen.recv().await.unwrap(), Event::ObserverJoined(attempt.into()));
+                    }
+                    send.send(if fatal { grant(thread, "fatal-job", "idle", None, root.path()) } else { Work::Cancelled }).unwrap();
                 };
                 let (result, ()) = tokio::join!(handler, drive);
                 assert!(result.is_err());
                 let remaining: Vec<_> = std::iter::from_fn(|| seen.try_recv().ok()).collect();
-                assert!(remaining.contains(&Event::ObserverJoined("drain-held".into())), "{remaining:?}");
-                assert!(remaining.contains(&Event::ProcessRetired("idle".into())), "{remaining:?}");
-                assert!(remaining.contains(&Event::ProcessRetired("held".into())), "{remaining:?}");
-                assert!(remaining.iter().any(|event| matches!(event, Event::TurnFinished(id, Outcome::Cancelled, _) if id == "drain-held")), "{remaining:?}");
+                let process = attempt.strip_prefix("drain-").unwrap();
+                assert!(remaining.contains(&Event::ProcessRetired(process.into())), "{remaining:?}");
+                if prompt == "held" {
+                    assert!(remaining.contains(&Event::ObserverJoined(attempt.into())), "{remaining:?}");
+                    assert!(remaining.iter().any(|event| matches!(event, Event::TurnFinished(id, Outcome::Cancelled, _) if id == attempt)), "{remaining:?}");
+                }
                 owner.relay.shutdown().await.unwrap();
             }
         }).await.unwrap();
