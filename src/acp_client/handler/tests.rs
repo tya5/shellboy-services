@@ -167,7 +167,8 @@ async fn image_bytes_become_a_typed_placeholder() {
         let root = tempfile::tempdir().unwrap();
         let fixture = Fixture::new("images").with_script(&root.path().join("scenario.json"), json!({"prompts":{"images":[
             {"update":{"sessionUpdate":"tool_call","toolCallId":"acp","title":"Read","status":"completed","content":[{"type":"content","content":{"type":"image","data":"QUJD","mimeType":"image/png"}}]}},
-            {"update":{"sessionUpdate":"tool_call","toolCallId":"raw","title":"Read","status":"completed","rawOutput":[{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"QUI="}},{"type":"text","text":"kept"}]}}
+            {"update":{"sessionUpdate":"tool_call","toolCallId":"raw","title":"Read","status":"completed","rawOutput":[{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"QUI="}},{"type":"text","text":"kept"}]}},
+            {"update":{"sessionUpdate":"tool_call","toolCallId":"padding","title":"Read","status":"completed","rawOutput":[{"type":"image","source":{"type":"base64","media_type":"image/gif","data":"="}}]}}
         ]}}));
         let owner = FakeOwner::default();
         let mut agent = Agent::open(fixture.launch(), &fixture.cwd, None, PermissionPolicy::Ask, pending()).await.unwrap();
@@ -180,6 +181,7 @@ async fn image_bytes_become_a_typed_placeholder() {
         assert_eq!(outputs, [
             json!([{"type":"content","content":{"kind":"image","media_type":"image/png","bytes":3}}]),
             json!([{"kind":"image","media_type":"image/jpeg","bytes":2},{"type":"text","text":"kept"}]),
+            json!([{"kind":"image","media_type":"image/gif","bytes":0}]),
         ]);
     }).await.unwrap();
 }
