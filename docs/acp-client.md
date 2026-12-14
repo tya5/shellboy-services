@@ -78,6 +78,32 @@ inherited API key over its subscription login.
   agent's own configuration. The current client also refuses attachments,
   non-text prompt input, and unsupported model, effort, and token settings.
 
+## Background work across Turns
+
+The agent process belongs to one Turn. Each delegated Turn launches a new
+process with that Turn's origin. A completed Turn's process is shut down when
+the next Turn of the Thread starts; a Turn that fails or is cancelled shuts its
+process down as it ends. No agent process carries work from one Turn into the
+next.
+
+Work that must outlive the Turn therefore goes through Shellboy, as the
+[Agent Guide's External agents section](https://github.com/tya5/shellboy/blob/main/docs/guides/agent-guide.md#external-agents)
+describes:
+
+- `shellboy shell start -- COMMAND...` starts a background shell owned by the
+  Turn's Run. The Run stays live while it runs, its end opens the next Turn
+  with a `shell_ended` event, and stopping the Run stops it. It needs a Core
+  that includes [tya5/shellboy#665](https://github.com/tya5/shellboy/issues/665).
+- `shellboy service add` runs a Thread-owned service; its end is delivered to
+  the Thread as a message and starts a new Turn.
+- `shellboy wait` observes either one from a later Turn.
+
+Background jobs or monitors started with the agent's own tools are not Shellboy
+shells. Shellboy does not see them, their Shellboy CLI calls are refused once
+the Turn ends, their end does not start a Turn, and the process that started
+them is replaced at the next Turn. The client does not disable those native
+tools; use the Shellboy commands above instead.
+
 ## Check the connection
 
 1. **Check connection** is stage one. With the intended owner running, use
@@ -111,7 +137,7 @@ An agent with its own shell tool can resolve `shellboy` on `PATH` if its native
 sandbox permits it. This is distinct from the private handler relay and does
 not turn the agent's shell into a Shellboy shell execution. Authenticated CLI
 calls as the delegated Thread against the launching owner require a Core-issued
-execution-scoped origin, not merely a Thread ID or a binary on `PATH`. Core issues that origin when the Thread agent process launches. The scoped origin is valid only during the issuing attempt. Core retires it when that attempt settles or is cancelled, even if the same process handles later Turns. Diagnostics receive no origin. This does not establish descendant containment or relax the agent sandbox, and the handler token is never forwarded.
+execution-scoped origin, not merely a Thread ID or a binary on `PATH`. Core issues that origin when the Thread agent process launches. The scoped origin is valid only during the issuing attempt. Core retires it when that attempt settles or is cancelled, even if the process is still running until the next Turn replaces it. Diagnostics receive no origin. This does not establish descendant containment or relax the agent sandbox, and the handler token is never forwarded.
 
 A settled delegated attempt can show `reported_selection` in Core status: the
 last model and effort values reported by that ACP session before its terminal
