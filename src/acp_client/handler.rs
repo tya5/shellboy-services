@@ -764,7 +764,7 @@ fn image_placeholder(block: &serde_json::Map<String, Value>) -> Option<Value> {
     Some(serde_json::json!({
         "kind": "image",
         "media_type": media_type,
-        "bytes": data.len() * 3 / 4 - padding,
+        "bytes": (data.len() * 3 / 4).saturating_sub(padding),
     }))
 }
 
