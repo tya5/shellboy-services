@@ -720,10 +720,52 @@ impl ToolProjection {
                 .or(tool.content)
                 .map_or_else(String::new, |value| match value {
                     Value::String(text) => text,
-                    other => other.to_string(),
+                    other => omit_images(other).to_string(),
                 }),
         })
     }
+}
+
+/// Image bytes never travel as tool output: History must not hold image
+/// payloads as text. Each image becomes a typed placeholder.
+fn omit_images(value: Value) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(items.into_iter().map(omit_images).collect()),
+        Value::Object(fields) => {
+            if fields.get("type").and_then(Value::as_str) == Some("image")
+                && let Some(placeholder) = image_placeholder(&fields)
+            {
+                return placeholder;
+            }
+            Value::Object(
+                fields
+                    .into_iter()
+                    .map(|(key, value)| (key, omit_images(value)))
+                    .collect(),
+            )
+        }
+        other => other,
+    }
+}
+
+/// ACP carries `data` and `mimeType` on the block; the Anthropic shape nests
+/// them as `source.data` and `source.media_type`.
+fn image_placeholder(block: &serde_json::Map<String, Value>) -> Option<Value> {
+    let source = block
+        .get("source")
+        .and_then(Value::as_object)
+        .unwrap_or(block);
+    let data = source.get("data")?.as_str()?;
+    let media_type = ["mimeType", "media_type", "mime_type"]
+        .iter()
+        .find_map(|key| source.get(*key).or_else(|| block.get(*key))?.as_str())
+        .unwrap_or("unknown");
+    let padding = data.bytes().rev().take_while(|byte| *byte == b'=').count();
+    Some(serde_json::json!({
+        "kind": "image",
+        "media_type": media_type,
+        "bytes": data.len() * 3 / 4 - padding,
+    }))
 }
 
 #[cfg(test)]
