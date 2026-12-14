@@ -2,9 +2,9 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use shellboy_cgi::acp_client::handler::RelayCleanupUnconfirmed;
 use shellboy_cgi::acp_client::handler::{
-    AppendReply, AttemptEnd, AttemptObservation, CheckReply, CheckReport, CoreRefusal,
-    FailureReason, FinishObservation, FinishReply, HandlerClient, Outcome, ProcessOrigin,
-    TurnGrant, Update, Work,
+    AppendRefused, AppendReply, AttemptEnd, AttemptObservation, CheckReply, CheckReport,
+    CoreRefusal, FailureReason, FinishObservation, FinishReply, HandlerClient, Outcome,
+    ProcessOrigin, TurnGrant, Update, Work,
 };
 use std::{
     ffi::{OsStr, OsString},
@@ -267,6 +267,20 @@ impl Client {
                 code: code.into(),
                 reason: error["details"]["reason"].as_str().map(str::to_owned),
             }));
+        }
+        if command == "agent.turn.append"
+            && !response.ok
+            && let Some(error) = response.error.as_ref()
+            && let Some(code) = error["code"].as_str()
+            && error["details"]["request_may_have_been_applied"].as_bool() != Some(true)
+        {
+            let refused = AppendRefused {
+                code: code.into(),
+                message: error["message"].as_str().map(str::to_owned),
+            };
+            // Core shows nothing for this Turn but its failure; the cause stays on stderr.
+            eprintln!("{refused}");
+            return Err(io::Error::other(refused));
         }
         if !response.ok || response.error.is_some() {
             return Err(missing(io::Error::other(
