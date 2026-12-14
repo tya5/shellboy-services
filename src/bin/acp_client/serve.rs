@@ -305,7 +305,8 @@ mod tests {
     use super::*;
     use serde_json::json;
     use shellboy_cgi::acp_client::handler::{
-        AppendReply, CheckReply, CheckReport, FinishReply, Outcome, ProcessOrigin, Update,
+        AppendRefused, AppendReply, CheckReply, CheckReport, FinishReply, Outcome, ProcessOrigin,
+        Update,
     };
     use std::path::Path;
     use tokio::sync::{Mutex, mpsc};
@@ -410,6 +411,12 @@ mod tests {
             _: Update,
         ) -> io::Result<AppendReply> {
             self.events.send(Event::LiveAppend(attempt.into())).unwrap();
+            if attempt == "refused-append" {
+                return Err(io::Error::other(AppendRefused {
+                    code: "invalid_argument".into(),
+                    message: Some("Agent output exceeds attempt limit".into()),
+                }));
+            }
             let release = self.release.lock().await.pop_front();
             if let Some(release) = release {
                 release.await.unwrap();
@@ -541,6 +548,63 @@ for line in sys.stdin:
             let requests = std::fs::read_to_string(root.path().join("requests")).unwrap();
             assert!(requests.lines().eq(["rejected-issue", "unresolved-issue", "pull"]),
                 "expected one request per issue and one refused pull, got {requests:?}");
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn refused_append_fails_only_that_turn_while_another_thread_completes() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let (send, work) = mpsc::unbounded_channel();
+            let (events, mut seen) = mpsc::unbounded_channel();
+            let (release, hold) = oneshot::channel();
+            let root = tempfile::tempdir().unwrap();
+            let relay = Client::scripted(root.path(), "import sys; sys.stdin.read()").unwrap();
+            let owner = Arc::new(Owner { work: Mutex::new(work), relay, events, release: Mutex::new([hold].into()) });
+            let path = root.path().join("scenario.json");
+            std::fs::write(&path, json!({"prompts":{
+                "idle":[{"thread_identity":true}],
+                "held":[{"thread_identity":true},{"quiet":true}]
+            }}).to_string()).unwrap();
+            let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/acp-client/fake_agent.py");
+            let config = AgentCommand {
+                argv: vec![
+                    std::env::var_os("SHELLBOY_TEST_PYTHON").unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into()),
+                    fixture.into(),
+                ],
+                env: std::env::vars_os().filter(|(key, _)| ["PATH", "SystemRoot", "WINDIR"].iter().any(|name| key.eq_ignore_ascii_case(name)))
+                    .chain([("SHELLBOY_FAKE_ACP_SCRIPT".into(), path.into())]).collect(),
+            };
+            let handler = run_with_session_budget(owner.clone(), config, 3, || {});
+            let grant = |thread: &str, attempt: &str, prompt: &str| {
+                serde_json::from_value::<Work>(json!({"kind":"turn","thread_id":thread,"attempt_id":attempt,"run_id":"run","turn_id":"turn","cwd":root.path(),"input":[{"content":[{"type":"input_text","text":prompt}]}],"attachments":[]})).unwrap()
+            };
+            let drive = async {
+                // Thread B's append waits at Core while Thread "held" has its append refused.
+                send.send(grant("B", "saved", "idle")).unwrap();
+                assert_eq!(seen.recv().await.unwrap(), Event::LiveAppend("saved".into()));
+                send.send(grant("held", "refused-append", "held")).unwrap();
+                assert_eq!(seen.recv().await.unwrap(), Event::LiveAppend("refused-append".into()));
+                loop {
+                    match seen.recv().await.unwrap() {
+                        Event::TurnFinished(id, Outcome::Failed, _) if id == "refused-append" => break,
+                        Event::ObserverJoined(_) | Event::ProcessRetired(_) => {}
+                        other => panic!("unexpected event {other:?}"),
+                    }
+                }
+                release.send(()).unwrap();
+                loop {
+                    match seen.recv().await.unwrap() {
+                        Event::TurnFinished(id, Outcome::Completed, Some(_)) if id == "saved" => break,
+                        Event::ObserverJoined(_) | Event::ProcessRetired(_) => {}
+                        other => panic!("unexpected event {other:?}"),
+                    }
+                }
+                send.send(Work::Cancelled).unwrap();
+            };
+            let (result, ()) = tokio::join!(handler, drive);
+            // Only the owner's retirement ends the process.
+            assert_eq!(result.unwrap_err().to_string(), "Core retired the ACP handler");
+            owner.relay.shutdown().await.unwrap();
         }).await.unwrap();
     }
 

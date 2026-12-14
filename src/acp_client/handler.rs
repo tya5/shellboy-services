@@ -122,6 +122,25 @@ impl std::fmt::Display for CoreRefusal {
 }
 impl std::error::Error for CoreRefusal {}
 
+/// Core's definite answer that it did not take one append (for example the
+/// attempt's output limit). It fails that Turn only; it says nothing about the relay.
+#[derive(Debug)]
+pub struct AppendRefused {
+    pub code: String,
+    pub message: Option<String>,
+}
+
+impl std::fmt::Display for AppendRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Core refused the Turn append ({})", self.code)?;
+        match &self.message {
+            Some(message) => write!(f, ": {message}"),
+            None => Ok(()),
+        }
+    }
+}
+impl std::error::Error for AppendRefused {}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FailureReason {
@@ -605,6 +624,15 @@ async fn drive_prompt(
             };
             let rejected = match receipt.and_then(|reply| check_append_attempt(reply, attempt)) {
                 Ok(rejected) => rejected,
+                Err(error)
+                    if error
+                        .get_ref()
+                        .is_some_and(|cause| cause.is::<AppendRefused>()) =>
+                {
+                    // The attempt cannot continue, but only this Turn fails. An agent
+                    // that does not settle is not reused: the error ends the Turn's job.
+                    break 'prompt ("append_refused".into(), cancel_and_settle(agent).await?);
+                }
                 Err(error) => {
                     // Do not manufacture a terminal Core receipt after an uncertain append.
                     let _ = cancel_and_settle(agent).await;
