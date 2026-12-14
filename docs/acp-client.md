@@ -55,6 +55,8 @@ inherited API key over its subscription login.
   tool calls and results are reported as tool facts, not Shellboy shell
   executions. The handler does not provide ACP filesystem or terminal tools
   or grant permission requests without owner authority.
+- Image content in a tool result is never forwarded as base64. History holds
+  a placeholder with the kind, media type and decoded byte size instead.
 - Each delegated Turn launches a native ACP process with that Turn's Core
   origin, after joining the previous child. Continuity requires `loadSession`:
   the handler loads the exact saved session when supported. If the agent does

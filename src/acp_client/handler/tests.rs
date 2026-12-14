@@ -162,6 +162,29 @@ async fn projects_one_declaration_and_one_terminal_result_per_tool() {
 }
 
 #[tokio::test]
+async fn image_bytes_become_a_typed_placeholder() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let root = tempfile::tempdir().unwrap();
+        let fixture = Fixture::new("images").with_script(&root.path().join("scenario.json"), json!({"prompts":{"images":[
+            {"update":{"sessionUpdate":"tool_call","toolCallId":"acp","title":"Read","status":"completed","content":[{"type":"content","content":{"type":"image","data":"QUJD","mimeType":"image/png"}}]}},
+            {"update":{"sessionUpdate":"tool_call","toolCallId":"raw","title":"Read","status":"completed","rawOutput":[{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"QUI="}},{"type":"text","text":"kept"}]}}
+        ]}}));
+        let owner = FakeOwner::default();
+        let mut agent = Agent::open(fixture.launch(), &fixture.cwd, None, PermissionPolicy::Ask, pending()).await.unwrap();
+        assert_eq!(run_prompt(&owner, &mut agent, "attempt", "images".into(), pending()).await.unwrap(), (FinishReply::Reported, Outcome::Completed));
+        assert!(agent.shutdown().await.unwrap().status.success());
+        let outputs: Vec<Value> = owner.updates.into_inner().unwrap().iter().filter_map(|(_, _, update)| match update {
+            Update::ToolResult { output, .. } => Some(serde_json::from_str(output).unwrap()),
+            _ => None,
+        }).collect();
+        assert_eq!(outputs, [
+            json!([{"type":"content","content":{"kind":"image","media_type":"image/png","bytes":3}}]),
+            json!([{"kind":"image","media_type":"image/jpeg","bytes":2},{"type":"text","text":"kept"}]),
+        ]);
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn denies_the_correlated_permission_without_authority() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let root = tempfile::tempdir().unwrap();
