@@ -355,7 +355,12 @@ pub async fn run_check(
         _ => None,
     };
     let capabilities = Capabilities {
-        resume: check.version_ok && check.resume,
+        resume: check.version_ok
+            && check
+                .capabilities
+                .as_ref()
+                .and_then(|caps| caps["loadSession"].as_bool())
+                == Some(true),
         // Turns apply the Thread's model through the agent's own option.
         model_options: !check.models.is_empty(),
         models: check.models,

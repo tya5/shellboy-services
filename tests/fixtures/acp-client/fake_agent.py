@@ -166,7 +166,11 @@ class Agent:
         params = frame.get("params", {})
         session = params.get("sessionId")
         if method is None:
-            self.permission_reply(frame)
+            if request == "autonomous-permission":
+                assert frame["error"]["code"] == -32601
+                audit({"autonomous_permission_refused": True})
+            else:
+                self.permission_reply(frame)
         elif method == "session/cancel":
             self.cancel(session)
         elif "id" not in frame:
@@ -176,6 +180,10 @@ class Agent:
                 print("initialize received", file=sys.stderr, flush=True)
                 return
             self.initialized = True
+            if self.script.get("autonomousAfterPrompt"):
+                assert params["protocolVersion"] == 1
+                air = params["clientCapabilities"]["_meta"]["jetbrains"]["air"]
+                assert air["version"] == 1 and "asyncTasks" in air["capabilities"]
             capabilities = {"loadSession": self.script.get("loadSession", True), "sessionCapabilities": {"delete": {}}}
             if "authStatus" in self.script:
                 capabilities["auth"] = {"status": {}}
@@ -282,6 +290,13 @@ class Agent:
                 return
             self.active[session] = (request, iter(steps))
             self.advance(session)
+            if self.script.get("autonomousAfterPrompt") == text:
+                update(session, {"sessionUpdate": "async_task_spawned", "asyncTaskId": "autonomous-fixture",
+                                 "taskType": "turn", "description": "not a Turn update"})
+                burst(session, 16)
+                emit(id="autonomous-permission", method="session/request_permission", params={"sessionId": session})
+                update(session, {"sessionUpdate": "async_task_state_update", "asyncTaskId": "autonomous-fixture",
+                                 "state": "completed"})
             if self.script.get("exitAfterPrompt") == text:
                 audit({"exit_after_prompt": text})
                 sys.exit(0)

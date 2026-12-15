@@ -658,8 +658,10 @@ for line in sys.stdin:
                 let relay = Client::scripted(root.path(), "import sys; sys.stdin.read()").unwrap();
                 let owner = Arc::new(Owner { work: Mutex::new(work), relay, events, release: Mutex::default() });
                 let path = root.path().join("scenario.json");
-                std::fs::write(&path, json!({"prompts":{
+                let audit = root.path().join("agent.jsonl");
+                std::fs::write(&path, json!({"autonomousAfterPrompt":"idle", "prompts":{
                     "idle":[{"thread_identity":true}],
+                    "next":[{"thread_identity":true}],
                     "held":[{"thread_identity":true},{"quiet":true}]
                 }}).to_string()).unwrap();
                 let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/acp-client/fake_agent.py");
@@ -669,23 +671,32 @@ for line in sys.stdin:
                         fixture.into(),
                     ],
                     env: std::env::vars_os().filter(|(key, _)| ["PATH", "SystemRoot", "WINDIR"].iter().any(|name| key.eq_ignore_ascii_case(name)))
-                        .chain([("SHELLBOY_FAKE_ACP_SCRIPT".into(), path.into())]).collect(),
+                        .chain([("SHELLBOY_FAKE_ACP_SCRIPT".into(), path.into()), ("SHELLBOY_FAKE_ACP_AUDIT".into(), audit.clone().into())]).collect(),
                 };
                 let handler = run_with_session_budget(owner.clone(), config, 3, || {});
-                let grant = |thread: &str, attempt: &str, prompt: &str| {
-                    serde_json::from_value::<Work>(json!({"kind":"turn","thread_id":thread,"attempt_id":attempt,"run_id":"run","turn_id":"turn","cwd":root.path(),"input":[{"content":[{"type":"input_text","text":prompt}]}],"attachments":[]})).unwrap()
+                let grant = |thread: &str, attempt: &str, prompt: &str, backend_session: Option<String>| {
+                    serde_json::from_value::<Work>(json!({"kind":"turn","thread_id":thread,"attempt_id":attempt,"run_id":"run","turn_id":"turn","cwd":root.path(),"backend_session":backend_session,"input":[{"content":[{"type":"input_text","text":prompt}]}],"attachments":[]})).unwrap()
                 };
                 let drive = async {
-                    send.send(grant("B", "drain-idle", "idle")).unwrap();
+                    send.send(grant("B", "drain-idle", "idle", None)).unwrap();
                     assert_eq!(seen.recv().await.unwrap(), Event::LiveAppend("drain-idle".into()));
-                    assert!(matches!(seen.recv().await.unwrap(), Event::TurnFinished(id, Outcome::Completed, Some(_)) if id == "drain-idle"));
+                    let Event::TurnFinished(attempt, Outcome::Completed, Some(session)) = seen.recv().await.unwrap() else { panic!("idle Turn did not finish") };
+                    assert_eq!(attempt, "drain-idle");
                     assert_eq!(seen.recv().await.unwrap(), Event::ObserverJoined("drain-idle".into()));
-                    send.send(grant("held", "drain-held", "held")).unwrap();
+                    send.send(grant("B", "idle-successor", "next", Some(session.clone()))).unwrap();
+                    assert_eq!(seen.recv().await.unwrap(), Event::LiveAppend("idle-successor".into()));
+                    assert_eq!(seen.recv().await.unwrap(), Event::TurnFinished("idle-successor".into(), Outcome::Completed, Some(session)));
+                    assert_eq!(seen.recv().await.unwrap(), Event::ObserverJoined("idle-successor".into()));
+                    send.send(grant("held", "drain-held", "held", None)).unwrap();
                     assert_eq!(seen.recv().await.unwrap(), Event::LiveAppend("drain-held".into()));
-                    send.send(if fatal { grant("fatal", "fatal-job", "idle") } else { Work::Cancelled }).unwrap();
+                    send.send(if fatal { grant("fatal", "fatal-job", "idle", None) } else { Work::Cancelled }).unwrap();
                 };
                 let (result, ()) = tokio::join!(handler, drive);
                 assert!(result.is_err());
+                let audit = std::fs::read_to_string(audit).unwrap();
+                let audit = audit.lines().map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()).collect::<Vec<_>>();
+                assert_eq!(audit.iter().filter(|row| row["method"] == "initialize").count(), 2);
+                assert_eq!(audit.iter().filter(|row| row["autonomous_permission_refused"] == true).count(), 1);
                 let remaining: Vec<_> = std::iter::from_fn(|| seen.try_recv().ok()).collect();
                 assert!(remaining.contains(&Event::ObserverJoined("drain-held".into())), "{remaining:?}");
                 assert!(remaining.contains(&Event::ProcessRetired("idle".into())), "{remaining:?}");

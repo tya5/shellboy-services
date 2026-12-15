@@ -6,20 +6,20 @@ This library implements the native-agent side of `shellboy-acp-client`. The
 The caller owns one `Agent` per Thread. It passes exact argv and the complete
 launch environment (including Thread identity and any owner endpoint or PATH);
 the transport does not supply credentials, mint identity, or start a shell.
-`Agent::open` requests ACP v2 and uses the negotiated version. It creates one
-session, or resumes it with v2 `session/resume` or v1 `session/load`. The v2
-resume requests no replay; v1 load replay is not output from a new prompt. An
+`Agent::open` initializes ACP v1, then creates or explicitly loads one session.
+Load replay is discarded rather than reported as a new prompt's output. An
 unsupported or refused load is an error, not an implicit new session.
 
 The caller may hold follow-ups, but `start_next` does not enqueue a prompt until
 the prior prompt has settled. Cancellation retires a wholly unsent prompt
 locally without contacting the agent. Once writing has started, cancellation
-finishes the frame and sends one cancel. The v1 prompt response settles the
-prompt. For v2, the response identifies the inserted user message; only its
-matched live output and subsequent foreground idle settle the prompt. The
-handler drains the same wire between grants. It logs unsolicited foreground
-start/end metadata only; no unsolicited content or permission decision is
-forwarded to Core. It pumps both pipes,
+finishes the frame, sends one cancel, and waits for the matching prompt response.
+Between grants the handler drains the same wire. With Claude's v1 AIR async-task
+extension it logs the explicit autonomous foreground start/end markers, not
+content. It discards idle traffic other than config and lifecycle metadata and
+refuses requests while idle or within an announced autonomous turn. Those
+notifications do not establish atomic, idle-only prompt admission. Prompted ACP
+v2 and causal admission are outside this slice (Core #674). The transport pumps both pipes,
 including queued prompt, cancellation, and approval frames, and emits neutral events. In
 ask mode the caller answers the exact approval ID through `answer_permission`.
 Allow mode selects an offered allow option; the transport never executes the
