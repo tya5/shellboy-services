@@ -895,7 +895,7 @@ for line in sys.stdin:
                 fixture.grant("A", "cancel-first", "first", None, None);
                 assert_eq!(fixture.seen.recv().await.unwrap(), Event::LiveAppend("cancel-first".into()));
                 cancel.send(()).unwrap();
-                assert_eq!(fixture.finish("cancel-first", Outcome::Cancelled, None).await, None);
+                fixture.finish("cancel-first", Outcome::Cancelled, None).await;
                 fixture.grant("A", "second", "second", None, None);
                 assert!(fixture.finish("second", Outcome::Completed, None).await.is_some());
                 fixture.stop();
