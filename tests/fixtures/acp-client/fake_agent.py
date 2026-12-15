@@ -1,4 +1,4 @@
-"""Scripted ACP v1 stdio peer. No tools, subprocesses, credentials or network."""
+"""Scripted ACP v1 stdio peer. Only the inherited-stdout witness uses a local subprocess and loopback gate."""
 
 import json
 import os
@@ -172,8 +172,14 @@ class Agent:
         if method is None:
             if request == "autonomous-permission":
                 assert frame["error"]["code"] == -32601
-                audit({"autonomous_permission_refused": True})
-                self.finish_autonomous("fake-session-1")
+                audit({"refused_request": request})
+                if port := self.script.get("holdStdoutAfterRefusal"):
+                    import subprocess
+                    # The descendant inherits stdout and releases it only when the test closes the gate.
+                    subprocess.Popen([sys.executable, "-c",
+                        "import socket, sys; s = socket.create_connection(('127.0.0.1', int(sys.argv[1])), 20); s.settimeout(25); s.recv(1)",
+                        str(port)], stdin=subprocess.DEVNULL, stdout=sys.stdout)
+                sys.exit(0)
             elif request == "joined-permission":
                 assert frame["result"]["outcome"]["outcome"] == "cancelled"
                 audit({"joined_permission_answered": True})

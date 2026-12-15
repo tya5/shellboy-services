@@ -9,20 +9,22 @@ use shellboy_cgi::acp_client::{
 };
 use std::{collections::HashMap, io, sync::Arc, time::Duration};
 use tokio::{
-    sync::{Notify, oneshot, watch},
+    sync::{oneshot, watch},
     task::JoinSet,
 };
 
 const MAX_SESSION_LANES: usize = 256;
 const SETTLEMENT_LIMIT: Duration = Duration::from_secs(10);
 
-#[derive(Default)]
-struct Lane {
-    session: Option<ThreadSession>,
-    active: Option<String>,
-    idle: Option<oneshot::Sender<bool>>,
-    next: Option<Box<TurnGrant>>,
-    fenced: Option<io::Error>,
+enum Lane {
+    Active {
+        attempt: String,
+        next: Option<Box<TurnGrant>>,
+    },
+    Idle(oneshot::Sender<()>),
+    Handoff(Box<TurnGrant>),
+    Retiring,
+    Fenced(String),
 }
 
 struct Settled {
@@ -50,7 +52,6 @@ async fn run_with_session_budget(
     let config = Arc::new(config);
     let mut threads = HashMap::<String, Lane>::new();
     let mut jobs = Jobs::new();
-    let exit_notice = Arc::new(Notify::new());
     let (stop, stopping) = watch::channel(false);
     let result = coordinate(
         owner,
@@ -58,7 +59,6 @@ async fn run_with_session_budget(
         session_budget,
         &mut threads,
         &mut jobs,
-        exit_notice,
         stopping,
     )
     .await;
@@ -67,8 +67,8 @@ async fn run_with_session_budget(
     // each owns its session until the direct child and observer are joined.
     close_relay();
     stop.send_replace(true);
-    let mut cleanup =
-        shutdown_sessions(threads.into_values().filter_map(|lane| lane.session)).await;
+    drop(threads);
+    let mut cleanup = Ok(());
     while let Some(job) = jobs.join_next().await {
         let joined = match job {
             Ok(Ok(Some(settled))) => match settled.result {
@@ -90,7 +90,6 @@ async fn coordinate(
     session_budget: usize,
     threads: &mut HashMap<String, Lane>,
     jobs: &mut Jobs,
-    exit_notice: Arc<Notify>,
     stopping: watch::Receiver<bool>,
 ) -> io::Result<()> {
     // Never abandon an in-flight pull simply because a worker settled.
@@ -104,70 +103,37 @@ async fn coordinate(
         }
         tokio::select! {
             biased;
-            () = exit_notice.notified() => {
-                let mut exited = Vec::new();
-                threads.retain(|_, lane| {
-                    if lane.session.as_ref().is_some_and(ThreadSession::exited) {
-                        exited.push(lane.session.take().expect("dead idle session"));
-                    }
-                    lane.active.is_some() || lane.idle.is_some() || lane.next.is_some() || lane.session.is_some() || lane.fenced.is_some()
-                });
-                shutdown_sessions(exited).await?;
-            }
             settled = jobs.join_next(), if !jobs.is_empty() => {
                 if let Some(settled) = settled.expect("nonempty set").map_err(io::Error::other)?? {
-                    let Some(lane) = threads.get_mut(&settled.thread) else {
-                        shutdown_sessions(settled.result?).await?;
-                        continue;
+                    let prior = threads.remove(&settled.thread).expect("settled lane exists");
+                    let (attempt, next) = match prior {
+                        Lane::Active { attempt, next } => (Some(attempt), next),
+                        Lane::Handoff(next) => (None, Some(next)),
+                        Lane::Idle(_) | Lane::Retiring => (None, None),
+                        Lane::Fenced(_) => unreachable!("fenced lane has no job"),
                     };
-                    lane.idle = None;
-                    let mut session = match settled.result {
+                    let session = match settled.result {
                         Err(error) if error.get_ref().is_some_and(|cause|
                             cause.is::<CoreRefusal>() || cause.is::<LaunchReplyUnresolved>()) => {
-                            // The observer is joined. No child was spawned and the launch
-                            // receipt remains unresolved; never reissue or finish that attempt.
-                            lane.fenced = Some(error);
-                            if let Some(next) = lane.next.take() {
+                            // No child was spawned; do not reissue the unresolved launch.
+                            threads.insert(settled.thread, Lane::Fenced(attempt.expect("launching attempt")));
+                            if let Some(next) = next {
                                 refuse_turn(&*owner, &next.attempt_id).await?;
                             }
                             continue;
                         }
                         result => result?,
                     };
-                    if session.as_ref().is_some_and(ThreadSession::exited) {
-                        session.take().expect("dead settled session").shutdown().await?;
-                    }
-                    lane.active = None;
-                    lane.session = session;
-                    if let Some(next) = lane.next.take() {
-                        dispatch(jobs, lane, *next, owner.clone(), config.clone(), exit_notice.clone(), stopping.clone());
-                    } else if let Some(session) = lane.session.take() {
+                    if let Some(next) = next {
+                        let lane = dispatch(jobs, session, *next, owner.clone(), config.clone(), stopping.clone());
+                        threads.insert(settled.thread, lane);
+                    } else if let Some(session) = session {
                         if refused_pull.is_some() {
                             session.shutdown().await?;
-                            threads.remove(&settled.thread);
-                            continue;
+                        } else {
+                            let lane = idle(jobs, settled.thread.clone(), session, stopping.clone());
+                            threads.insert(settled.thread, lane);
                         }
-                        let (wake, requested) = oneshot::channel();
-                        lane.idle = Some(wake);
-                        let mut stopping = stopping.clone();
-                        jobs.spawn(async move {
-                            let mut session = session;
-                            let result = tokio::select! {
-                                biased;
-                                () = stop_requested(&mut stopping) => session.shutdown().await.map(|_| None),
-                                request = requested => match request {
-                                    Ok(true) => Ok(Some(session)),
-                                    _ => session.shutdown().await.map(|_| None),
-                                },
-                                result = session.read_idle() => {
-                                    let cleanup = session.shutdown().await.map(|_| ());
-                                    after_cleanup(result, cleanup).map(|()| None)
-                                }
-                            };
-                            Ok(Some(Settled { thread: settled.thread, result }))
-                        });
-                    } else {
-                        threads.remove(&settled.thread);
                     }
                 }
             }
@@ -177,8 +143,8 @@ async fn coordinate(
                         // Do not replay or claim more work; already admitted Turns can settle.
                         refused_pull = Some(error);
                         for lane in threads.values_mut() {
-                            if let Some(wake) = lane.idle.take() {
-                                let _ = wake.send(false);
+                            if matches!(lane, Lane::Idle(_)) {
+                                *lane = Lane::Retiring;
                             }
                         }
                         continue;
@@ -219,25 +185,28 @@ async fn coordinate(
                             pull = Box::pin(owner.wait(None));
                             continue;
                         }
-                        let lane = threads.entry(grant.thread_id.clone()).or_default();
-                        if lane.fenced.is_some() {
-                            if lane.active.as_deref() != Some(&grant.attempt_id) {
-                                refuse_turn(&*owner, &grant.attempt_id).await?;
+                        use std::collections::hash_map::Entry;
+                        match threads.entry(grant.thread_id.clone()) {
+                            Entry::Vacant(entry) => {
+                                entry.insert(dispatch(jobs, None, *grant, owner.clone(), config.clone(), stopping.clone()));
                             }
-                        } else if let Some(wake) = lane.idle.take() {
-                            lane.next = Some(grant);
-                            let _ = wake.send(true);
-                        } else if lane.next.is_some() && lane.active.is_none() {
-                            return Err(io::Error::other("Overlapping ACP grants during idle handoff"));
-                        } else if let Some(active) = &lane.active {
-                            // The owner can publish a successor while the prior
-                            // finish reply is still travelling back on the wire.
-                            if *active == grant.attempt_id || lane.next.is_some() {
-                                return Err(io::Error::other("Overlapping or repeated ACP grants"));
-                            }
-                            lane.next = Some(grant);
-                        } else {
-                            dispatch(jobs, lane, *grant, owner.clone(), config.clone(), exit_notice.clone(), stopping.clone());
+                            Entry::Occupied(mut entry) => match entry.get_mut() {
+                                Lane::Idle(_) => {
+                                    let Lane::Idle(wake) = entry.insert(Lane::Handoff(grant)) else { unreachable!() };
+                                    // If the child exited first, the job still owns cleanup.
+                                    let _ = wake.send(());
+                                }
+                                Lane::Active { attempt, next } if *attempt != grant.attempt_id && next.is_none() => {
+                                    // A successor can arrive before the prior Finish reply.
+                                    *next = Some(grant);
+                                }
+                                Lane::Fenced(attempt) => {
+                                    if *attempt != grant.attempt_id {
+                                        refuse_turn(&*owner, &grant.attempt_id).await?;
+                                    }
+                                }
+                                _ => return Err(io::Error::other("Overlapping or repeated ACP grants")),
+                            },
                         }
                     }
                 }
@@ -268,22 +237,50 @@ async fn stop_requested(stopping: &mut watch::Receiver<bool>) {
     let _ = stopping.wait_for(|stopping| *stopping).await;
 }
 
+fn idle(
+    jobs: &mut Jobs,
+    thread: String,
+    mut session: ThreadSession,
+    mut stopping: watch::Receiver<bool>,
+) -> Lane {
+    let (wake, requested) = oneshot::channel();
+    let mut child_joined = session.child_joined();
+    jobs.spawn(async move {
+        let result = tokio::select! {
+            biased;
+            () = stop_requested(&mut stopping) => Ok(()),
+            _ = child_joined.wait_for(|joined| *joined) => Ok(()),
+            request = requested => {
+                if request.is_ok() {
+                    return Ok(Some(Settled { thread, result: Ok(Some(session)) }));
+                }
+                Ok(())
+            }
+            result = session.read_idle() => result,
+        };
+        let cleanup = session.shutdown().await.map(|_| ());
+        Ok(Some(Settled {
+            thread,
+            result: after_cleanup(result, cleanup).map(|()| None),
+        }))
+    });
+    Lane::Idle(wake)
+}
+
 fn dispatch(
     jobs: &mut Jobs,
-    lane: &mut Lane,
+    session: Option<ThreadSession>,
     grant: TurnGrant,
     owner: Arc<impl HandlerClient + Send + Sync + 'static>,
     config: Arc<AgentCommand>,
-    exit_notice: Arc<Notify>,
     mut stopping: watch::Receiver<bool>,
-) {
+) -> Lane {
     let (stop, cancel) = oneshot::channel();
     let thread = grant.thread_id.clone();
     let attempt = grant.attempt_id.clone();
-    lane.active = Some(attempt.clone());
-    let session = lane.session.take();
+    let active = attempt.clone();
     jobs.spawn(async move {
-        let turn = turn(owner.clone(), &config, grant, session, cancel, exit_notice);
+        let turn = turn(owner.clone(), &config, grant, session, cancel);
         tokio::pin!(turn);
         let (end_observation, observation_stop) = oneshot::channel();
         let observation = owner.observe_attempt(&attempt, observation_stop);
@@ -338,6 +335,10 @@ fn dispatch(
             result: session,
         }))
     });
+    Lane::Active {
+        attempt: active,
+        next: None,
+    }
 }
 
 #[cfg(test)]
@@ -646,6 +647,60 @@ for line in sys.stdin:
             assert_eq!(result.unwrap_err().to_string(), "Core retired the ACP handler");
             owner.relay.shutdown().await.unwrap();
         }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn idle_child_exit_retires_before_successor_with_stdout_still_open() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let gate = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (_send, work) = mpsc::unbounded_channel();
+            let (events, mut seen) = mpsc::unbounded_channel();
+            let root = tempfile::tempdir().unwrap();
+            let relay = Client::scripted(root.path(), "import sys; sys.stdin.read()").unwrap();
+            let owner = Arc::new(Owner { work: Mutex::new(work), relay, events, release: Mutex::default() });
+            let path = root.path().join("scenario.json");
+            std::fs::write(&path, json!({"autonomousAfterPrompt":"prime", "loadSession":false,
+                "holdStdoutAfterRefusal":gate.local_addr().unwrap().port(),
+                "prompts":{"prime":[{"thread_identity":true}], "next":[{"thread_identity":true}]}
+            }).to_string()).unwrap();
+            let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/acp-client/fake_agent.py");
+            let config = Arc::new(AgentCommand {
+                argv: vec![
+                    std::env::var_os("SHELLBOY_TEST_PYTHON").unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into()),
+                    fixture.into(),
+                ],
+                env: std::env::vars_os().filter(|(key, _)| ["PATH", "SystemRoot", "WINDIR"].iter().any(|name| key.eq_ignore_ascii_case(name)))
+                    .chain([("SHELLBOY_FAKE_ACP_SCRIPT".into(), path.into())]).collect(),
+            });
+            let grant = |attempt: &str, prompt: &str, backend_session: Option<String>| {
+                serde_json::from_value::<TurnGrant>(json!({"kind":"turn","thread_id":"B","attempt_id":attempt,"run_id":"run","turn_id":"turn","cwd":root.path(),"backend_session":backend_session,"input":[{"content":[{"type":"input_text","text":prompt}]}],"attachments":[]})).unwrap()
+            };
+            let (_stop, stopping) = watch::channel(false);
+            let mut jobs = Jobs::new();
+            dispatch(&mut jobs, None, grant("drain-idle", "prime", None), owner.clone(), config.clone(), stopping.clone());
+            let settled = jobs.join_next().await.unwrap().unwrap().unwrap().unwrap();
+            let session = settled.result.unwrap().unwrap();
+            assert_eq!(seen.recv().await.unwrap(), Event::LiveAppend("drain-idle".into()));
+            let Event::TurnFinished(attempt, Outcome::Completed, Some(saved)) = seen.recv().await.unwrap() else { panic!("prime Turn did not finish") };
+            assert_eq!(attempt, "drain-idle");
+            assert_eq!(seen.recv().await.unwrap(), Event::ObserverJoined("drain-idle".into()));
+            let lane = idle(&mut jobs, settled.thread, session, stopping.clone());
+            let (held_stdout, _) = gate.accept().await.unwrap();
+            // No wake, successor, or EOF can complete this idle job.
+            let retired = jobs.join_next().await.unwrap().unwrap().unwrap().unwrap();
+            assert!(retired.result.unwrap().is_none());
+            assert_eq!(seen.recv().await.unwrap(), Event::ProcessRetired("idle".into()));
+            drop(lane);
+
+            dispatch(&mut jobs, None, grant("saved", "next", Some(saved.clone())), owner.clone(), config, stopping);
+            let successor = jobs.join_next().await.unwrap().unwrap().unwrap().unwrap();
+            assert_eq!(seen.recv().await.unwrap(), Event::LiveAppend("saved".into()));
+            assert_eq!(seen.recv().await.unwrap(), Event::TurnFinished("saved".into(), Outcome::Completed, Some(saved)));
+            assert_eq!(seen.recv().await.unwrap(), Event::ObserverJoined("saved".into()));
+            successor.result.unwrap().unwrap().shutdown().await.unwrap();
+            drop(held_stdout);
+            owner.relay.shutdown().await.unwrap();
+        }).await.expect("idle child exit watchdog");
     }
 
     #[tokio::test]

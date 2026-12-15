@@ -204,6 +204,10 @@ impl Wire {
         SendDisposition::UnsentRetired
     }
 
+    pub(super) fn child_joined(&self) -> watch::Receiver<bool> {
+        self.joined.clone()
+    }
+
     pub(super) fn exited(&self) -> bool {
         *self.joined.borrow()
     }

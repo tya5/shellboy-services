@@ -17,7 +17,9 @@ finishes the frame, sends one cancel, and waits for the matching prompt response
 Between grants the handler drains the same wire. With Claude's v1 AIR async-task
 extension it logs the explicit autonomous foreground start/end markers, not
 content. It discards idle traffic other than config and lifecycle metadata and
-refuses requests while idle. The bookends do not gate an active v1 prompt: the
+refuses requests while idle. The idle owner retires the lane on the direct
+child's exit signal even if a descendant still holds stdout open. The lane
+remains occupied until cleanup joins. The bookends do not gate an active v1 prompt: the
 agent may merge the prompt into that cycle, whose output, permission requests,
 and matching prompt result then belong to the prompted Turn. Forwarding purely
 autonomous work waits for Core #674; this slice does not enable prompted ACP v2. The transport pumps both pipes,

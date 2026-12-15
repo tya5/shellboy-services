@@ -450,19 +450,19 @@ async fn idle_autonomous_work_is_drained_without_prompt_authority() {
             agent.next_event().await.unwrap(),
             Event::Finished { .. }
         ));
-        agent.read_idle_frame().await.unwrap();
-        assert!(agent.autonomous_task.is_some());
-        // Discard the idle text and refuse the request before reading its bookend.
-        for _ in 0..3 {
-            agent.read_idle_frame().await.unwrap();
+        loop {
+            match agent.read_idle_frame().await {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
+                Err(error) => panic!("idle reader failed: {error}"),
+            }
         }
-        assert!(agent.autonomous_task.is_none());
         assert!(agent.shutdown().await.unwrap().status.success());
-        assert!(
-            std::fs::read_to_string(audit)
-                .unwrap()
-                .contains("autonomous_permission_refused")
-        );
+        let observations = std::fs::read_to_string(audit).unwrap();
+        assert!(observations.lines().any(|line| {
+            serde_json::from_str::<Value>(line).unwrap()["refused_request"]
+                == "autonomous-permission"
+        }));
     })
     .await
     .unwrap();
