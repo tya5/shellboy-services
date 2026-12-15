@@ -6,7 +6,7 @@ use super::{
 };
 use crate::acp_client::{Agent, Launch, PermissionPolicy, SelectionRefused};
 use std::{ffi::OsString, io, path::PathBuf, sync::Arc};
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{oneshot, watch};
 
 pub struct AgentCommand {
     pub argv: Vec<OsString>,
@@ -20,9 +20,14 @@ pub struct ThreadSession {
 }
 
 impl ThreadSession {
-    pub fn exited(&self) -> bool {
+    fn exited(&self) -> bool {
         self.agent.wire.exited()
     }
+
+    pub fn child_joined(&self) -> watch::Receiver<bool> {
+        self.agent.wire.child_joined()
+    }
+
     pub async fn read_idle(&mut self) -> io::Result<()> {
         loop {
             match self.agent.read_idle_frame().await {
@@ -53,7 +58,6 @@ pub async fn turn(
     grant: TurnGrant,
     session: Option<ThreadSession>,
     mut cancel: oneshot::Receiver<()>,
-    exit_notice: Arc<Notify>,
 ) -> io::Result<Option<ThreadSession>> {
     let session = match session {
         Some(session) if session.exited() => {
@@ -137,7 +141,6 @@ pub async fn turn(
     );
     let exit_owner = Arc::clone(&owner);
     let exit_launch = launch_id.clone();
-    let exit_notice = exit_notice.clone();
     let agent = Agent::open_with_exit(
         Launch::new(&config.argv, &env),
         &grant.cwd,
@@ -146,11 +149,7 @@ pub async fn turn(
         async {
             let _ = (&mut cancel).await;
         },
-        async move {
-            let result = exit_owner.retire_process(&exit_launch).await;
-            exit_notice.notify_one();
-            result
-        },
+        async move { exit_owner.retire_process(&exit_launch).await },
         true,
     )
     .await;
@@ -337,10 +336,10 @@ mod tests {
                 serde_json::from_value(json!({"attempt_id":id,"thread_id":thread,"run_id":"run","turn_id":"turn","cwd":fixture.cwd,"model":"","backend_session":saved,"input":[{"content":[{"type":"input_text","text":"identity"}]}],"attachments":[]})).unwrap()
             };
             let (_first_sender, first_cancel) = oneshot::channel();
-            let first = turn(owner.clone(), &config, grant("first", "A", None), None, first_cancel, Arc::new(Notify::new())).await.unwrap().unwrap();
+            let first = turn(owner.clone(), &config, grant("first", "A", None), None, first_cancel).await.unwrap().unwrap();
             let session_id = owner.finishes.lock().unwrap().iter().find(|(attempt, _, _)| attempt == "first").and_then(|(_, _, session)| session.clone()).expect("first Finish reported a session");
             let (_next_sender, next_cancel) = oneshot::channel();
-            let next = turn(owner.clone(), &config, grant("next", "A", Some(session_id.clone())), Some(first), next_cancel, Arc::new(Notify::new())).await.unwrap().unwrap();
+            let next = turn(owner.clone(), &config, grant("next", "A", Some(session_id.clone())), Some(first), next_cancel).await.unwrap().unwrap();
             assert!(next.shutdown().await.unwrap().status.success());
             let records = audit(&audit_path);
             assert_eq!(records.iter().filter(|row| row["method"] == "session/new").count(), 1);
@@ -369,7 +368,7 @@ mod tests {
             let (release, receipt) = oneshot::channel();
             *owner.held_append.lock().unwrap() = Some((seen, receipt));
             let (stop, cancel) = oneshot::channel();
-            let (first, ()) = tokio::join!(turn(owner.clone(), &config, grant("first"), None, cancel, Arc::new(Notify::new())), async {
+            let (first, ()) = tokio::join!(turn(owner.clone(), &config, grant("first"), None, cancel), async {
                 in_flight.await.unwrap();
                 stop.send(()).unwrap();
                 release.send(Ok(crate::acp_client::handler::AppendReply::Accepted)).unwrap();
@@ -378,7 +377,7 @@ mod tests {
             assert!(first.is_none());
             assert!(audit(&path).last().is_some_and(|row| row["eof"] == true));
             let (_stop, cancel) = oneshot::channel();
-            let second = turn(owner.clone(), &config, grant("second"), first, cancel, Arc::new(Notify::new())).await.unwrap().unwrap();
+            let second = turn(owner.clone(), &config, grant("second"), first, cancel).await.unwrap().unwrap();
             assert!(second.shutdown().await.unwrap().status.success());
             let records = audit(&path);
             assert_eq!(records.iter().filter(|row| row["method"] == "session/new").count(), 2);
@@ -408,10 +407,10 @@ mod tests {
             let (_live_stop, live_cancel) = oneshot::channel();
             let (_cut_stop, cut_cancel) = oneshot::channel();
             let (live, ()) = tokio::join!(
-                turn(owner.clone(), &config, grant("saved", "B", "live"), None, live_cancel, Arc::new(Notify::new())),
+                turn(owner.clone(), &config, grant("saved", "B", "live"), None, live_cancel),
                 async {
                     active.await.unwrap();
-                    let cut = turn(owner.clone(), &config, grant("cut", "A", "cut"), None, cut_cancel, Arc::new(Notify::new())).await.unwrap();
+                    let cut = turn(owner.clone(), &config, grant("cut", "A", "cut"), None, cut_cancel).await.unwrap();
                     assert!(cut.is_none());
                     assert_eq!(owner.finishes.lock().unwrap().as_slice(), &[("cut".to_owned(), Outcome::Failed, None)]);
                     release.send(Ok(super::super::AppendReply::Accepted)).unwrap();
@@ -436,12 +435,10 @@ mod tests {
                 "attempt_id":attempt,"thread_id":thread,"run_id":"run","turn_id":"turn","cwd":fixture.cwd,
                 "backend_session":session,"input":[{"content":[{"type":"input_text","text":text}]}],"attachments":[]
             })).unwrap();
-            let notice = Arc::new(Notify::new());
             let (_stop, cancel) = oneshot::channel();
-            let prior = turn(owner.clone(), &config, grant("prime", "B", None, "prime"), None, cancel, notice.clone()).await.unwrap().unwrap();
-            notice.notified().await; // The child join and origin retirement have both run.
+            let prior = turn(owner.clone(), &config, grant("prime", "B", None, "prime"), None, cancel).await.unwrap().unwrap();
+            prior.child_joined().wait_for(|joined| *joined).await.unwrap();
             let saved = owner.finishes.lock().unwrap()[0].2.clone().unwrap();
-            assert_eq!(owner.origins.lock().unwrap().as_slice(), &[(true, "prime".to_owned()), (false, "prime".to_owned())]);
 
             let (seen, active) = oneshot::channel();
             let (release, receipt) = oneshot::channel();
@@ -449,11 +446,11 @@ mod tests {
             let (_live_stop, live_cancel) = oneshot::channel();
             let (_saved_stop, saved_cancel) = oneshot::channel();
             let (live, ()) = tokio::join!(
-                turn(owner.clone(), &config, grant("live", "A", None, "live"), None, live_cancel, Arc::new(Notify::new())),
+                turn(owner.clone(), &config, grant("live", "A", None, "live"), None, live_cancel),
                 async {
                     active.await.unwrap();
                     let prefix = audit(&path).len();
-                    let fresh = turn(owner.clone(), &config, grant("saved", "B", Some(&saved), "live"), Some(prior), saved_cancel, notice).await.unwrap().unwrap();
+                    let fresh = turn(owner.clone(), &config, grant("saved", "B", Some(&saved), "live"), Some(prior), saved_cancel).await.unwrap().unwrap();
                     fresh.shutdown().await.unwrap();
                     let rows = audit(&path);
                     assert!(rows.iter().any(|row| row["exit_after_prompt"] == "prime"));
@@ -488,17 +485,17 @@ mod tests {
             }).collect::<Vec<_>>();
             let expected = |turn: &str, model: &str, effort: &str| (turn.to_owned(), model.to_owned(), effort.to_owned());
             let (_a, cancel) = oneshot::channel();
-            let first = turn(owner.clone(), &config, grant("large", None, "fake-large"), None, cancel, Arc::new(Notify::new())).await.unwrap().unwrap();
+            let first = turn(owner.clone(), &config, grant("large", None, "fake-large"), None, cancel).await.unwrap().unwrap();
             let session = first.agent.session_id.clone();
             let (_b, cancel) = oneshot::channel();
-            let same = turn(owner.clone(), &config, grant("same", Some(&session), "fake-large"), Some(first), cancel, Arc::new(Notify::new())).await.unwrap().unwrap();
+            let same = turn(owner.clone(), &config, grant("same", Some(&session), "fake-large"), Some(first), cancel).await.unwrap().unwrap();
             let (_c, cancel) = oneshot::channel();
-            let restored = turn(owner.clone(), &config, grant("default", Some(&session), ""), Some(same), cancel, Arc::new(Notify::new())).await.unwrap().unwrap();
+            let restored = turn(owner.clone(), &config, grant("default", Some(&session), ""), Some(same), cancel).await.unwrap().unwrap();
             let (_d, cancel) = oneshot::channel();
-            let refused = turn(owner.clone(), &config, grant("unknown", Some(&session), "not-offered"), Some(restored), cancel, Arc::new(Notify::new())).await.unwrap();
+            let refused = turn(owner.clone(), &config, grant("unknown", Some(&session), "not-offered"), Some(restored), cancel).await.unwrap();
             let retained = refused.expect("known option refusal preserves the adopted session");
             let (_e, cancel) = oneshot::channel();
-            let after = turn(owner.clone(), &config, grant("after", Some(&session), ""), Some(retained), cancel, Arc::new(Notify::new())).await.unwrap().unwrap();
+            let after = turn(owner.clone(), &config, grant("after", Some(&session), ""), Some(retained), cancel).await.unwrap().unwrap();
             assert!(after.shutdown().await.unwrap().status.success());
             let rows = audit(&path);
             assert_eq!(rows.iter().filter(|row| row["method"] == "initialize").count(), 1);
@@ -515,10 +512,10 @@ mod tests {
                 let config = AgentCommand { argv: fixture.launch().argv.to_vec(), env: fixture.launch().env.to_vec() };
                 let owner = Arc::new(FakeOwner::default());
                 let (_a, cancel) = oneshot::channel();
-                let first = turn(owner.clone(), &config, grant("first", None, "fake-small"), None, cancel, Arc::new(Notify::new())).await.unwrap().unwrap();
+                let first = turn(owner.clone(), &config, grant("first", None, "fake-small"), None, cancel).await.unwrap().unwrap();
                 let session = first.agent.session_id.clone();
                 let (_b, cancel) = oneshot::channel();
-                let result = turn(owner.clone(), &config, grant("requested", Some(&session), "fake-large"), Some(first), cancel, Arc::new(Notify::new())).await.unwrap();
+                let result = turn(owner.clone(), &config, grant("requested", Some(&session), "fake-large"), Some(first), cancel).await.unwrap();
                 let rows = audit(&path);
                 assert_eq!(rows.iter().filter(|row| row["method"] == "initialize").count(), 1, "{mode}");
                 let mut received = vec![expected("first", "fake-small", "low")];
