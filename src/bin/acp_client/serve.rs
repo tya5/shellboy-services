@@ -346,8 +346,8 @@ mod tests {
     use super::*;
     use serde_json::json;
     use shellboy_cgi::acp_client::handler::{
-        AppendRefused, AppendReply, CheckReply, CheckReport, FinishReply, Outcome, ProcessOrigin,
-        Update,
+        AppendRefused, AppendReply, CheckReply, CheckReport, FailureReason, FinishReply, Outcome,
+        ProcessOrigin, Update,
     };
     use std::path::Path;
     use tokio::sync::{Mutex, mpsc};
@@ -360,6 +360,7 @@ mod tests {
         ObserverJoined(String),
         PullRefused,
         ProcessRetired(String),
+        TurnFailure(String, FailureReason),
     }
 
     struct Owner {
@@ -367,6 +368,7 @@ mod tests {
         relay: super::super::relay::Client,
         events: mpsc::UnboundedSender<Event>,
         release: Mutex<std::collections::VecDeque<oneshot::Receiver<()>>>,
+        cancel_first: Mutex<Option<oneshot::Receiver<()>>>,
     }
 
     impl HandlerClient for Owner {
@@ -386,11 +388,25 @@ mod tests {
             attempt: &str,
             stop: oneshot::Receiver<()>,
         ) -> io::Result<Option<AttemptEnd>> {
-            let _ = stop.await;
+            let cancelled = if attempt == "cancel-first" {
+                self.cancel_first.lock().await.take()
+            } else {
+                None
+            };
+            let end = match cancelled {
+                Some(cancelled) => tokio::select! {
+                    cancelled = cancelled => cancelled.ok().map(|()| AttemptEnd::Cancelled),
+                    _ = stop => None,
+                },
+                None => {
+                    let _ = stop.await;
+                    None
+                }
+            };
             self.events
                 .send(Event::ObserverJoined(attempt.into()))
                 .unwrap();
-            Ok(None)
+            Ok(end)
         }
         async fn issue_process(&self, grant: &TurnGrant) -> io::Result<(String, ProcessOrigin)> {
             let attempt = grant.attempt_id.as_str();
@@ -424,12 +440,7 @@ mod tests {
                 format!("fixture:{attempt}"),
                 ProcessOrigin {
                     instance_id: "fixture".into(),
-                    thread_id: (if matches!(attempt, "saved" | "drain-idle") {
-                        "B"
-                    } else {
-                        "held"
-                    })
-                    .into(),
+                    thread_id: grant.thread_id.clone(),
                     run_id: "run".into(),
                     turn_id: "turn".into(),
                     execution_id: "execution".into(),
@@ -470,9 +481,14 @@ mod tests {
             attempt: &str,
             outcome: Outcome,
             session: Option<String>,
-            _failure_reason: Option<shellboy_cgi::acp_client::handler::FailureReason>,
+            failure_reason: Option<FailureReason>,
             _observation: shellboy_cgi::acp_client::handler::FinishObservation,
         ) -> io::Result<FinishReply> {
+            if let Some(reason) = failure_reason {
+                self.events
+                    .send(Event::TurnFailure(attempt.into(), reason))
+                    .unwrap();
+            }
             self.events
                 .send(Event::TurnFinished(attempt.into(), outcome, session))
                 .unwrap();
@@ -533,7 +549,7 @@ for line in sys.stdin:
     print(json.dumps(dict(protocol_version=request['protocol_version'],
         operation_id=operation, ok=False, error=dict(code=code, details=details))), flush=True)
 "#).unwrap();
-            let owner = Owner { work: Mutex::new(work), relay, events, release: Mutex::new([hold, hold_successor].into()) };
+            let owner = Owner { work: Mutex::new(work), relay, events, release: Mutex::new([hold, hold_successor].into()), cancel_first: Mutex::default() };
             let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/acp-client/fake_agent.py");
             let scenario = |file: &str, code: i32| {
                 let path = root.path().join(file);
@@ -600,7 +616,7 @@ for line in sys.stdin:
             let (release, hold) = oneshot::channel();
             let root = tempfile::tempdir().unwrap();
             let relay = Client::scripted(root.path(), "import sys; sys.stdin.read()").unwrap();
-            let owner = Arc::new(Owner { work: Mutex::new(work), relay, events, release: Mutex::new([hold].into()) });
+            let owner = Arc::new(Owner { work: Mutex::new(work), relay, events, release: Mutex::new([hold].into()), cancel_first: Mutex::default() });
             let path = root.path().join("scenario.json");
             std::fs::write(&path, json!({"prompts":{
                 "idle":[{"thread_identity":true}],
@@ -653,52 +669,53 @@ for line in sys.stdin:
     async fn idle_child_exit_retires_before_successor_with_stdout_still_open() {
         tokio::time::timeout(Duration::from_secs(20), async {
             let gate = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let (_send, work) = mpsc::unbounded_channel();
+            let (send, work) = mpsc::unbounded_channel();
             let (events, mut seen) = mpsc::unbounded_channel();
             let root = tempfile::tempdir().unwrap();
             let relay = Client::scripted(root.path(), "import sys; sys.stdin.read()").unwrap();
-            let owner = Arc::new(Owner { work: Mutex::new(work), relay, events, release: Mutex::default() });
+            let owner = Arc::new(Owner { work: Mutex::new(work), relay, events, release: Mutex::default(), cancel_first: Mutex::default() });
             let path = root.path().join("scenario.json");
             std::fs::write(&path, json!({"autonomousAfterPrompt":"prime", "loadSession":false,
                 "holdStdoutAfterRefusal":gate.local_addr().unwrap().port(),
                 "prompts":{"prime":[{"thread_identity":true}], "next":[{"thread_identity":true}]}
             }).to_string()).unwrap();
             let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/acp-client/fake_agent.py");
-            let config = Arc::new(AgentCommand {
+            let audit = root.path().join("audit");
+            let config = AgentCommand {
                 argv: vec![
                     std::env::var_os("SHELLBOY_TEST_PYTHON").unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into()),
                     fixture.into(),
                 ],
                 env: std::env::vars_os().filter(|(key, _)| ["PATH", "SystemRoot", "WINDIR"].iter().any(|name| key.eq_ignore_ascii_case(name)))
-                    .chain([("SHELLBOY_FAKE_ACP_SCRIPT".into(), path.into())]).collect(),
-            });
-            let grant = |attempt: &str, prompt: &str, backend_session: Option<String>| {
-                serde_json::from_value::<TurnGrant>(json!({"kind":"turn","thread_id":"B","attempt_id":attempt,"run_id":"run","turn_id":"turn","cwd":root.path(),"backend_session":backend_session,"input":[{"content":[{"type":"input_text","text":prompt}]}],"attachments":[]})).unwrap()
+                    .chain([("SHELLBOY_FAKE_ACP_SCRIPT".into(), path.into()), ("SHELLBOY_FAKE_ACP_AUDIT".into(), audit.clone().into())]).collect(),
             };
-            let (_stop, stopping) = watch::channel(false);
-            let mut jobs = Jobs::new();
-            dispatch(&mut jobs, None, grant("drain-idle", "prime", None), owner.clone(), config.clone(), stopping.clone());
-            let settled = jobs.join_next().await.unwrap().unwrap().unwrap().unwrap();
-            let session = settled.result.unwrap().unwrap();
-            assert_eq!(seen.recv().await.unwrap(), Event::LiveAppend("drain-idle".into()));
-            let Event::TurnFinished(attempt, Outcome::Completed, Some(saved)) = seen.recv().await.unwrap() else { panic!("prime Turn did not finish") };
-            assert_eq!(attempt, "drain-idle");
-            assert_eq!(seen.recv().await.unwrap(), Event::ObserverJoined("drain-idle".into()));
-            let lane = idle(&mut jobs, settled.thread, session, stopping.clone());
-            let (held_stdout, _) = gate.accept().await.unwrap();
-            // No wake, successor, or EOF can complete this idle job.
-            let retired = jobs.join_next().await.unwrap().unwrap().unwrap().unwrap();
-            assert!(retired.result.unwrap().is_none());
-            assert_eq!(seen.recv().await.unwrap(), Event::ProcessRetired("idle".into()));
-            drop(lane);
-
-            dispatch(&mut jobs, None, grant("saved", "next", Some(saved.clone())), owner.clone(), config, stopping);
-            let successor = jobs.join_next().await.unwrap().unwrap().unwrap().unwrap();
-            assert_eq!(seen.recv().await.unwrap(), Event::LiveAppend("saved".into()));
-            assert_eq!(seen.recv().await.unwrap(), Event::TurnFinished("saved".into(), Outcome::Completed, Some(saved)));
-            assert_eq!(seen.recv().await.unwrap(), Event::ObserverJoined("saved".into()));
-            successor.result.unwrap().unwrap().shutdown().await.unwrap();
+            let grant = |attempt: &str, prompt: &str, backend_session: Option<String>| {
+                serde_json::from_value::<Work>(json!({"kind":"turn","thread_id":"B","attempt_id":attempt,"run_id":"run","turn_id":"turn","cwd":root.path(),"backend_session":backend_session,"input":[{"content":[{"type":"input_text","text":prompt}]}],"attachments":[]})).unwrap()
+            };
+            let handler = run_with_session_budget(owner.clone(), config, 1, || {});
+            let drive = async {
+                send.send(grant("drain-idle", "prime", None)).unwrap();
+                assert_eq!(seen.recv().await.unwrap(), Event::LiveAppend("drain-idle".into()));
+                let Event::TurnFinished(attempt, Outcome::Completed, Some(saved)) = seen.recv().await.unwrap() else { panic!("prime Turn did not finish") };
+                assert_eq!(attempt, "drain-idle");
+                assert_eq!(seen.recv().await.unwrap(), Event::ObserverJoined("drain-idle".into()));
+                // The peer only starts the holder after observing refusal of autonomous-permission.
+                let (held_stdout, _) = gate.accept().await.unwrap();
+                assert_eq!(seen.recv().await.unwrap(), Event::ProcessRetired("idle".into()));
+                send.send(grant("saved", "next", Some(saved.clone()))).unwrap();
+                assert_eq!(seen.recv().await.unwrap(), Event::LiveAppend("saved".into()));
+                assert_eq!(seen.recv().await.unwrap(), Event::TurnFinished("saved".into(), Outcome::Completed, Some(saved)));
+                assert_eq!(seen.recv().await.unwrap(), Event::ObserverJoined("saved".into()));
+                send.send(Work::Cancelled).unwrap();
+                held_stdout
+            };
+            let (result, held_stdout) = tokio::join!(handler, drive);
+            assert_eq!(result.unwrap_err().to_string(), "Core retired the ACP handler");
             drop(held_stdout);
+            let rows: Vec<serde_json::Value> = std::fs::read_to_string(audit).unwrap().lines()
+                .map(|line| serde_json::from_str(line).unwrap()).collect();
+            assert_eq!(rows.iter().filter(|row| row["method"] == "session/new").count(), 2);
+            assert!(!rows.iter().any(|row| row["method"] == "session/load"));
             owner.relay.shutdown().await.unwrap();
         }).await.expect("idle child exit watchdog");
     }
@@ -711,7 +728,7 @@ for line in sys.stdin:
                 let (events, mut seen) = mpsc::unbounded_channel();
                 let root = tempfile::tempdir().unwrap();
                 let relay = Client::scripted(root.path(), "import sys; sys.stdin.read()").unwrap();
-                let owner = Arc::new(Owner { work: Mutex::new(work), relay, events, release: Mutex::default() });
+                let owner = Arc::new(Owner { work: Mutex::new(work), relay, events, release: Mutex::default(), cancel_first: Mutex::default() });
                 let path = root.path().join("scenario.json");
                 let audit = root.path().join("agent.jsonl");
                 std::fs::write(&path, json!({"autonomousAfterPrompt":"idle", "mergeAutonomousPrompt":"next", "prompts":{
@@ -760,5 +777,231 @@ for line in sys.stdin:
                 owner.relay.shutdown().await.unwrap();
             }
         }).await.unwrap();
+    }
+
+    struct ServingFixture {
+        root: tempfile::TempDir,
+        owner: Arc<Owner>,
+        send: mpsc::UnboundedSender<Work>,
+        seen: mpsc::UnboundedReceiver<Event>,
+    }
+
+    impl ServingFixture {
+        fn new() -> Self {
+            let (send, work) = mpsc::unbounded_channel();
+            let (events, seen) = mpsc::unbounded_channel();
+            let root = tempfile::tempdir().unwrap();
+            let relay = Client::scripted(root.path(), "import sys; sys.stdin.read()").unwrap();
+            let owner = Arc::new(Owner {
+                work: Mutex::new(work),
+                relay,
+                events,
+                release: Mutex::default(),
+                cancel_first: Mutex::default(),
+            });
+            Self {
+                root,
+                owner,
+                send,
+                seen,
+            }
+        }
+        fn config(&self, scenario: serde_json::Value) -> AgentCommand {
+            let path = self.root.path().join("scenario.json");
+            std::fs::write(&path, scenario.to_string()).unwrap();
+            let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/acp-client/fake_agent.py");
+            AgentCommand {
+                argv: vec![
+                    std::env::var_os("SHELLBOY_TEST_PYTHON")
+                        .unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into()),
+                    fixture.into(),
+                ],
+                env: std::env::vars_os()
+                    .filter(|(key, _)| {
+                        ["PATH", "SystemRoot", "WINDIR"]
+                            .iter()
+                            .any(|name| key.eq_ignore_ascii_case(name))
+                    })
+                    .chain([
+                        ("SHELLBOY_FAKE_ACP_SCRIPT".into(), path.into()),
+                        (
+                            "SHELLBOY_FAKE_ACP_AUDIT".into(),
+                            self.root.path().join("audit").into(),
+                        ),
+                    ])
+                    .collect(),
+            }
+        }
+        fn grant(
+            &self,
+            thread: &str,
+            attempt: &str,
+            prompt: &str,
+            session: Option<&str>,
+            model: Option<&str>,
+        ) {
+            self.send.send(serde_json::from_value(json!({"kind":"turn","thread_id":thread,"attempt_id":attempt,
+                "run_id":"run","turn_id":"turn","cwd":self.root.path(),"backend_session":session,"model":model,
+                "effort":(model == Some("fake-large")).then_some("high"),"input":[{"content":[{"type":"input_text","text":prompt}]}],"attachments":[]})).unwrap()).unwrap();
+        }
+        async fn finish(
+            &mut self,
+            attempt: &str,
+            outcome: Outcome,
+            reason: Option<FailureReason>,
+        ) -> Option<String> {
+            let mut reported_reason = None;
+            loop {
+                match self.seen.recv().await.unwrap() {
+                    Event::LiveAppend(id) | Event::TurnFailure(id, _) if id != attempt => {
+                        panic!("unexpected event from {id}")
+                    }
+                    Event::LiveAppend(_) | Event::ObserverJoined(_) | Event::ProcessRetired(_) => {}
+                    Event::TurnFailure(_, actual) => reported_reason = Some(actual),
+                    Event::TurnFinished(id, actual, session) => {
+                        assert_eq!(
+                            (id.as_str(), actual, reported_reason),
+                            (attempt, outcome, reason)
+                        );
+                        return session;
+                    }
+                    other => panic!("unexpected event {other:?}"),
+                }
+            }
+        }
+        fn audit(&self) -> Vec<serde_json::Value> {
+            std::fs::read_to_string(self.root.path().join("audit"))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        }
+        fn stop(&self) {
+            self.send.send(Work::Cancelled).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_attempt_reaps_the_unadopted_child_before_the_next_grant() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let mut fixture = ServingFixture::new();
+            let config = fixture.config(json!({"prompts":{"first":[{"thread_identity":true},{"quiet":true}],"second":[{"thread_identity":true}]}}));
+            let owner = fixture.owner.clone();
+            let (cancel, cancelled) = oneshot::channel();
+            *owner.cancel_first.lock().await = Some(cancelled);
+            let handler = run_with_session_budget(owner.clone(), config, 1, || {});
+            let drive = async {
+                fixture.grant("A", "cancel-first", "first", None, None);
+                assert_eq!(fixture.seen.recv().await.unwrap(), Event::LiveAppend("cancel-first".into()));
+                cancel.send(()).unwrap();
+                assert_eq!(fixture.finish("cancel-first", Outcome::Cancelled, None).await, None);
+                fixture.grant("A", "second", "second", None, None);
+                assert!(fixture.finish("second", Outcome::Completed, None).await.is_some());
+                fixture.stop();
+            };
+            let (result, ()) = tokio::join!(handler, drive);
+            assert_eq!(result.unwrap_err().to_string(), "Core retired the ACP handler");
+            let rows = fixture.audit();
+            let new: Vec<_> = rows.iter().enumerate().filter_map(|(i, row)| (row["method"] == "session/new").then_some(i)).collect();
+            assert_eq!(new.len(), 2);
+            assert!(rows[new[0]..new[1]].iter().any(|row| row["eof"] == true));
+            assert!(!rows.iter().any(|row| row["method"] == "session/load"));
+            owner.relay.shutdown().await.unwrap();
+        }).await.expect("cancelled attempt watchdog");
+    }
+
+    #[tokio::test]
+    async fn missing_terminal_does_not_replay_or_disturb_another_thread() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let mut fixture = ServingFixture::new();
+            let config = fixture.config(
+                json!({"prompts":{"cut":[{"exit":true}],"live":[{"thread_identity":true}]}}),
+            );
+            let owner = fixture.owner.clone();
+            let (release, hold) = oneshot::channel();
+            owner.release.lock().await.push_back(hold);
+            let handler = run_with_session_budget(owner.clone(), config, 2, || {});
+            let drive = async {
+                fixture.grant("A", "live", "live", None, None);
+                assert_eq!(
+                    fixture.seen.recv().await.unwrap(),
+                    Event::LiveAppend("live".into())
+                );
+                fixture.grant("B", "cut", "cut", None, None);
+                assert_eq!(fixture.finish("cut", Outcome::Failed, None).await, None);
+                release.send(()).unwrap();
+                assert!(
+                    fixture
+                        .finish("live", Outcome::Completed, None)
+                        .await
+                        .is_some()
+                );
+                fixture.stop();
+            };
+            let (result, ()) = tokio::join!(handler, drive);
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "Core retired the ACP handler"
+            );
+            assert_eq!(
+                fixture
+                    .audit()
+                    .iter()
+                    .filter(|row| row["method"] == "session/prompt")
+                    .count(),
+                2
+            );
+            owner.relay.shutdown().await.unwrap();
+        })
+        .await
+        .expect("missing terminal watchdog");
+    }
+
+    #[tokio::test]
+    async fn selection_refusals_preserve_an_adopted_session() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            for mode in ["ordinary", "refuseSelection", "substituteSelection", "invalidateModelOnEffort", "changeSelection"] {
+                let mut fixture = ServingFixture::new();
+                let config = fixture.config(json!({"prompts":{},"selectionWitness":true,"savedSessionId":"fake-session-1",(mode):true}));
+                let owner = fixture.owner.clone();
+                let handler = run_with_session_budget(owner.clone(), config, 1, || {});
+                let drive = async {
+                    let first_model = if mode == "ordinary" { "fake-large" } else { "fake-small" };
+                    fixture.grant("A", "first", "first", None, Some(first_model));
+                    let saved = fixture.finish("first", Outcome::Completed, None).await.unwrap();
+                    if mode == "ordinary" {
+                        fixture.grant("A", "same", "same", Some(&saved), Some("fake-large"));
+                        assert_eq!(fixture.finish("same", Outcome::Completed, None).await.as_deref(), Some(saved.as_str()));
+                    }
+                    let requested = if mode == "ordinary" { "not-offered" } else { "fake-large" };
+                    fixture.grant("A", "requested", "requested", Some(&saved), Some(requested));
+                    if matches!(mode, "ordinary" | "refuseSelection") {
+                        fixture.finish("requested", Outcome::Failed, Some(FailureReason::SelectionRefused)).await;
+                    } else {
+                        assert_eq!(fixture.finish("requested", Outcome::Completed, None).await.as_deref(), Some(saved.as_str()));
+                    }
+                    if mode == "ordinary" {
+                        fixture.grant("A", "default", "default", Some(&saved), None);
+                        assert_eq!(fixture.finish("default", Outcome::Completed, None).await.as_deref(), Some(saved.as_str()));
+                    }
+                    fixture.stop();
+                };
+                let (result, ()) = tokio::join!(handler, drive);
+                assert_eq!(result.unwrap_err().to_string(), "Core retired the ACP handler");
+                let rows = fixture.audit();
+                assert_eq!(rows.iter().filter(|row| row["method"] == "initialize").count(), 1, "{mode}");
+                assert!(!rows.iter().any(|row| row["method"] == "session/load"));
+                let prompts: Vec<_> = rows.iter().filter_map(|row| Some((row["prompt"].as_str()?, row["model"].as_str()?, row["effort"].as_str()?))).collect();
+                let expected = match mode {
+                    "ordinary" => vec![("first", "fake-large", "high"), ("same", "fake-large", "high"), ("default", "fake-small", "low")],
+                    "refuseSelection" => vec![("first", "fake-small", "low")],
+                    "changeSelection" => vec![("first", "fake-small", "low"), ("requested", "fake-large", "high")],
+                    _ => vec![("first", "fake-small", "low"), ("requested", "fake-small", "high")],
+                };
+                assert_eq!(prompts, expected, "{mode}");
+                owner.relay.shutdown().await.unwrap();
+            }
+        }).await.expect("selection watchdog");
     }
 }
