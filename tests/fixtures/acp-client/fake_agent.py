@@ -160,6 +160,10 @@ class Agent:
             request, _ = self.active.pop(session)
             error(request, -32603, "Permission request failed")
 
+    def finish_autonomous(self, session):
+        update(session, {"sessionUpdate": "async_task_state_update", "asyncTaskId": "autonomous-fixture",
+                         "state": "completed"})
+
     def handle(self, frame):
         method = frame.get("method")
         request = frame.get("id")
@@ -169,6 +173,13 @@ class Agent:
             if request == "autonomous-permission":
                 assert frame["error"]["code"] == -32601
                 audit({"autonomous_permission_refused": True})
+                self.finish_autonomous("fake-session-1")
+            elif request == "joined-permission":
+                assert frame["result"]["outcome"]["outcome"] == "cancelled"
+                audit({"joined_permission_answered": True})
+                joined_session, = self.active
+                self.advance(joined_session)
+                self.finish_autonomous(joined_session)
             else:
                 self.permission_reply(frame)
         elif method == "session/cancel":
@@ -289,14 +300,20 @@ class Agent:
                 error(request, -32602, "No script for prompt")
                 return
             self.active[session] = (request, iter(steps))
+            if self.script.get("mergeAutonomousPrompt") == text:
+                emit(id="joined-permission", method="session/request_permission", params={
+                    "sessionId": session,
+                    "toolCall": {"toolCallId": "joined-tool", "title": "Fixture permission"},
+                    "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}],
+                })
+                return
             self.advance(session)
             if self.script.get("autonomousAfterPrompt") == text:
                 update(session, {"sessionUpdate": "async_task_spawned", "asyncTaskId": "autonomous-fixture",
                                  "taskType": "turn", "description": "not a Turn update"})
-                burst(session, 16)
-                emit(id="autonomous-permission", method="session/request_permission", params={"sessionId": session})
-                update(session, {"sessionUpdate": "async_task_state_update", "asyncTaskId": "autonomous-fixture",
-                                 "state": "completed"})
+                if not self.script.get("mergeAutonomousPrompt"):
+                    burst(session, 1)
+                    emit(id="autonomous-permission", method="session/request_permission", params={"sessionId": session})
             if self.script.get("exitAfterPrompt") == text:
                 audit({"exit_after_prompt": text})
                 sys.exit(0)

@@ -865,11 +865,6 @@ impl Agent {
             if self.observe_autonomous(&frame) || self.apply_config_update(&frame)? {
                 continue;
             }
-            // No prompt authority applies while an explicit autonomous turn is open.
-            if self.autonomous_task.is_some() {
-                self.wire.refuse_request(&frame)?;
-                continue;
-            }
             let params = &frame["params"];
             match frame["method"].as_str() {
                 Some("session/update") if params["sessionId"] == self.session_id && running => {

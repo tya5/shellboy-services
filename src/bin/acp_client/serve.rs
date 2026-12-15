@@ -659,7 +659,7 @@ for line in sys.stdin:
                 let owner = Arc::new(Owner { work: Mutex::new(work), relay, events, release: Mutex::default() });
                 let path = root.path().join("scenario.json");
                 let audit = root.path().join("agent.jsonl");
-                std::fs::write(&path, json!({"autonomousAfterPrompt":"idle", "prompts":{
+                std::fs::write(&path, json!({"autonomousAfterPrompt":"idle", "mergeAutonomousPrompt":"next", "prompts":{
                     "idle":[{"thread_identity":true}],
                     "next":[{"thread_identity":true}],
                     "held":[{"thread_identity":true},{"quiet":true}]
@@ -696,7 +696,7 @@ for line in sys.stdin:
                 let audit = std::fs::read_to_string(audit).unwrap();
                 let audit = audit.lines().map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()).collect::<Vec<_>>();
                 assert_eq!(audit.iter().filter(|row| row["method"] == "initialize").count(), 2);
-                assert_eq!(audit.iter().filter(|row| row["autonomous_permission_refused"] == true).count(), 1);
+                assert_eq!(audit.iter().filter(|row| row["joined_permission_answered"] == true).count(), 1);
                 let remaining: Vec<_> = std::iter::from_fn(|| seen.try_recv().ok()).collect();
                 assert!(remaining.contains(&Event::ObserverJoined("drain-held".into())), "{remaining:?}");
                 assert!(remaining.contains(&Event::ProcessRetired("idle".into())), "{remaining:?}");

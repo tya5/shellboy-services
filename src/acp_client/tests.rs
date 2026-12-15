@@ -433,3 +433,37 @@ async fn supervisor_observes_idle_exit_before_shutdown() {
     .await
     .expect("idle exit watchdog");
 }
+
+#[tokio::test]
+async fn idle_autonomous_work_is_drained_without_prompt_authority() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let root = tempfile::tempdir().unwrap();
+        let audit = root.path().join("audit.jsonl");
+        let fixture = Fixture::new("thread-idle").with_audit(&audit).with_script(
+            &root.path().join("scenario.json"),
+            json!({"autonomousAfterPrompt":"first", "prompts":{"first":[]}}),
+        );
+        let mut agent = fixture.open(None, PermissionPolicy::Allow).await;
+        agent.hold_prompt("first".into()).unwrap();
+        assert!(agent.start_next().await.unwrap());
+        assert!(matches!(
+            agent.next_event().await.unwrap(),
+            Event::Finished { .. }
+        ));
+        agent.read_idle_frame().await.unwrap();
+        assert!(agent.autonomous_task.is_some());
+        // Discard the idle text and refuse the request before reading its bookend.
+        for _ in 0..3 {
+            agent.read_idle_frame().await.unwrap();
+        }
+        assert!(agent.autonomous_task.is_none());
+        assert!(agent.shutdown().await.unwrap().status.success());
+        assert!(
+            std::fs::read_to_string(audit)
+                .unwrap()
+                .contains("autonomous_permission_refused")
+        );
+    })
+    .await
+    .unwrap();
+}
