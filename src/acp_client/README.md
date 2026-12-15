@@ -1,21 +1,25 @@
 # Services ACP client boundary
 
-This internal library module implements the agent-facing side. There is no
-`shellboy-acp-client` command or Core IPC integration in this slice. The existing
+This library implements the native-agent side of `shellboy-acp-client`. The
 `shellboy-acp` binary is the opposite protocol endpoint and is unchanged.
 
 The caller owns one `Agent` per Thread. It passes exact argv and the complete
 launch environment (including Thread identity and any owner endpoint or PATH);
 the transport does not supply credentials, mint identity, or start a shell.
-`Agent::open` initializes ACP v1, then creates or explicitly loads one session.
-Load replay is discarded rather than reported as a new prompt's output. An
+`Agent::open` requests ACP v2 and uses the negotiated version. It creates one
+session, or resumes it with v2 `session/resume` or v1 `session/load`. The v2
+resume requests no replay; v1 load replay is not output from a new prompt. An
 unsupported or refused load is an error, not an implicit new session.
 
 The caller may hold follow-ups, but `start_next` does not enqueue a prompt until
 the prior prompt has settled. Cancellation retires a wholly unsent prompt
 locally without contacting the agent. Once writing has started, cancellation
-finishes the frame, sends one cancel, and waits for the matching prompt response.
-In either case, `next_event` reports settlement before releasing the slot. It pumps both pipes,
+finishes the frame and sends one cancel. The v1 prompt response settles the
+prompt. For v2, the response identifies the inserted user message; only its
+matched live output and subsequent foreground idle settle the prompt. The
+handler drains the same wire between grants. It logs unsolicited foreground
+start/end metadata only; no unsolicited content or permission decision is
+forwarded to Core. It pumps both pipes,
 including queued prompt, cancellation, and approval frames, and emits neutral events. In
 ask mode the caller answers the exact approval ID through `answer_permission`.
 Allow mode selects an offered allow option; the transport never executes the
@@ -50,8 +54,10 @@ Offline tests use the scripted Python agent in `tests/fixtures/acp-client`.
 
 `handler::HandlerClient` is the injected owner boundary. Its typed bodies mirror
 Core's step-one operations, not the pending CLI relay envelope. The runtime
-opens or reuses an exact Thread session, and only loads a saved session when
-ACP advertises `loadSession`. The handler key is not a Thread execution origin.
+reuses the same native child and session for later grants with the same Thread
+and cwd. It uses the handler's current claim for appends and Finish, not the
+child's launch origin. Until Core #674, that inherited origin is revoked when
+the issuing attempt retires; later Shellboy CLI calls from the child are refused.
 
 The prompt driver suppresses further output on cancellation. An append that
 already started retains its own receipt while ACP settles; a lost receipt is

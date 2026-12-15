@@ -1,11 +1,11 @@
-//! One native ACP launch per granted Turn; the coordinator owns settlement and routing.
+//! One native ACP session per Thread; the coordinator owns settlement and routing.
 
 use super::{
     CoreRefusal, FailureReason, FinishReply, HandlerClient, Outcome, TurnGrant, drive_prompt,
     refuse_turn, refuse_turn_with_reason,
 };
 use crate::acp_client::{Agent, Launch, PermissionPolicy, SelectionRefused};
-use std::{ffi::OsString, io, sync::Arc};
+use std::{ffi::OsString, io, path::PathBuf, sync::Arc};
 use tokio::sync::{Notify, oneshot};
 
 pub struct AgentCommand {
@@ -16,12 +16,30 @@ pub struct AgentCommand {
 
 pub struct ThreadSession {
     agent: Agent,
+    cwd: PathBuf,
 }
 
 impl ThreadSession {
     pub fn exited(&self) -> bool {
         self.agent.wire.exited()
     }
+    pub async fn read_idle(&mut self) -> io::Result<()> {
+        loop {
+            match self.agent.read_idle_frame().await {
+                Ok(()) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
+                    ) =>
+                {
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     pub async fn shutdown(self) -> io::Result<crate::acp_client::ChildExit> {
         self.agent.shutdown().await
     }
@@ -37,14 +55,31 @@ pub async fn turn(
     mut cancel: oneshot::Receiver<()>,
     exit_notice: Arc<Notify>,
 ) -> io::Result<Option<ThreadSession>> {
-    // A child's environment cannot be renewed for a different attempt.
-    if let Some(session) = session {
-        session.shutdown().await?;
-    }
+    let session = match session {
+        Some(session) if session.exited() => {
+            session.shutdown().await?;
+            None
+        }
+        other => other,
+    };
     let Some(prompt) = text_prompt(&grant) else {
         refuse_turn(&*owner, &grant.attempt_id).await?;
-        return Ok(None);
+        return Ok(session);
     };
+    if let Some(session) = session {
+        if session.cwd != grant.cwd
+            || grant
+                .backend_session
+                .as_ref()
+                .is_some_and(|id| id != &session.agent.session_id)
+        {
+            refuse_turn(&*owner, &grant.attempt_id).await?;
+            return Ok(Some(session));
+        }
+        // The original launch credential stays revoked; only this handler claim
+        // can authorize appends and Finish for the new prompt.
+        return run_prompt(&*owner, grant, session, prompt, false, &mut cancel).await;
+    }
     let reserved = [
         "SHELLBOY_AGENT_HANDLER_TOKEN",
         "SHELLBOY_AGENT_CONNECTION",
@@ -119,8 +154,14 @@ pub async fn turn(
         true,
     )
     .await;
-    let (mut session, startup) = match agent {
-        Ok((agent, startup)) => (ThreadSession { agent }, startup),
+    let (session, startup) = match agent {
+        Ok((agent, startup)) => (
+            ThreadSession {
+                agent,
+                cwd: grant.cwd.clone(),
+            },
+            startup,
+        ),
         Err(error) => {
             let reason = match error
                 .get_ref()
@@ -147,9 +188,28 @@ pub async fn turn(
             with_instructions(grant.instructions.as_ref(), prompt)
         }
     };
+    run_prompt(
+        &*owner,
+        grant,
+        session,
+        prompt,
+        matches!(startup, super::super::SessionStartup::Fresh),
+        &mut cancel,
+    )
+    .await
+}
+
+async fn run_prompt(
+    owner: &impl HandlerClient,
+    grant: TurnGrant,
+    mut session: ThreadSession,
+    prompt: String,
+    fresh: bool,
+    cancel: &mut oneshot::Receiver<()>,
+) -> io::Result<Option<ThreadSession>> {
     let start = tokio::select! {
         biased;
-        _ = &mut cancel => None,
+        _ = &mut *cancel => None,
         result = async {
             session.agent.hold_selected_prompt(prompt, grant.model, grant.effort)?;
             session.agent.start_next().await
@@ -164,7 +224,7 @@ pub async fn turn(
         {
             session.shutdown().await?;
             refuse_turn_with_reason(
-                &*owner,
+                owner,
                 &grant.attempt_id,
                 Some(FailureReason::SelectionRefused),
             )
@@ -173,20 +233,13 @@ pub async fn turn(
         }
         Some(Ok(false) | Err(_)) | None => {
             session.shutdown().await?;
-            refuse_turn(&*owner, &grant.attempt_id).await?;
+            refuse_turn(owner, &grant.attempt_id).await?;
             return Ok(None);
         }
     }
-    let fresh = matches!(startup, super::super::SessionStartup::Fresh);
-    let result = drive_prompt(
-        &*owner,
-        &mut session.agent,
-        &grant.attempt_id,
-        fresh,
-        async {
-            let _ = (&mut cancel).await;
-        },
-    )
+    let result = drive_prompt(owner, &mut session.agent, &grant.attempt_id, fresh, async {
+        let _ = (&mut *cancel).await;
+    })
     .await;
     match result {
         Ok((receipt, outcome))
@@ -205,7 +258,7 @@ pub async fn turn(
                     || cause.is::<crate::acp_client::wire::UnsentPrompt>()
             }) {
                 // No terminal result can adopt this session. Report once after retiring it.
-                refuse_turn(&*owner, &grant.attempt_id).await?;
+                refuse_turn(owner, &grant.attempt_id).await?;
                 Ok(None)
             } else {
                 Err(error)
@@ -257,7 +310,7 @@ mod tests {
     use std::time::Duration;
 
     #[tokio::test]
-    async fn joins_previous_child_before_loading_exact_saved_session() {
+    async fn reuses_the_native_child_and_exact_session_for_the_next_grant() {
         tokio::time::timeout(Duration::from_secs(10), async {
             let root = tempfile::tempdir().unwrap();
             let audit_path = root.path().join("audit");
@@ -280,9 +333,10 @@ mod tests {
             assert!(next.shutdown().await.unwrap().status.success());
             let records = audit(&audit_path);
             assert_eq!(records.iter().filter(|row| row["method"] == "session/new").count(), 1);
-            assert_eq!(records.iter().filter(|row| row["method"] == "session/load").count(), 1);
-            assert!(records.iter().any(|row| row["load_session"] == session_id && row["thread"] == "A"));
-            assert_eq!(&*owner.origins.lock().unwrap(), &[(true, "first".into()), (false, "first".into()), (true, "next".into()), (false, "next".into())]);
+            assert_eq!(records.iter().filter(|row| row["method"] == "initialize").count(), 1);
+            assert!(!records.iter().any(|row| row["method"] == "session/load"));
+            assert_eq!(records.iter().filter(|row| row["method"] == "session/prompt").count(), 2);
+            assert_eq!(owner.origins.lock().unwrap(), &[(true, "first".into()), (false, "first".into())]);
             let finishes = owner.finishes.lock().unwrap();
             assert!(finishes.iter().all(|(_, outcome, _)| *outcome == Outcome::Completed));
         }).await.unwrap();
@@ -348,7 +402,7 @@ mod tests {
                     active.await.unwrap();
                     let cut = turn(owner.clone(), &config, grant("cut", "A", "cut"), None, cut_cancel, Arc::new(Notify::new())).await.unwrap();
                     assert!(cut.is_none());
-                    assert_eq!(&*owner.finishes.lock().unwrap(), &[("cut".into(), Outcome::Failed, None)]);
+                    assert_eq!(owner.finishes.lock().unwrap(), &[("cut".into(), Outcome::Failed, None)]);
                     release.send(Ok(super::super::AppendReply::Accepted)).unwrap();
                 }
             );
@@ -376,7 +430,7 @@ mod tests {
             let prior = turn(owner.clone(), &config, grant("prime", "B", None, "prime"), None, cancel, notice.clone()).await.unwrap().unwrap();
             notice.notified().await; // The child join and origin retirement have both run.
             let saved = owner.finishes.lock().unwrap()[0].2.clone().unwrap();
-            assert_eq!(&*owner.origins.lock().unwrap(), &[(true, "prime".into()), (false, "prime".into())]);
+            assert_eq!(owner.origins.lock().unwrap(), &[(true, "prime".into()), (false, "prime".into())]);
 
             let (seen, active) = oneshot::channel();
             let (release, receipt) = oneshot::channel();
@@ -396,7 +450,7 @@ mod tests {
                     assert!(rows[prefix..].iter().any(|row| row["method"] == "session/new"));
                     assert!(rows[prefix..].iter().any(|row| row["method"] == "session/prompt"));
                     assert!(!rows[prefix..].iter().any(|row| row["method"] == "session/load"));
-                    assert_eq!(&*owner.origins.lock().unwrap(), &[(true, "prime".into()), (false, "prime".into()), (true, "live".into()), (true, "saved".into()), (false, "saved".into())]);
+                    assert_eq!(owner.origins.lock().unwrap(), &[(true, "prime".into()), (false, "prime".into()), (true, "live".into()), (true, "saved".into()), (false, "saved".into())]);
                     assert_eq!(owner.finishes.lock().unwrap()[1], ("saved".into(), Outcome::Completed, Some("fake-session-1".into())));
                     release.send(Ok(super::super::AppendReply::Accepted)).unwrap();
                 }
@@ -433,7 +487,7 @@ mod tests {
             let refused = turn(owner.clone(), &config, grant("unknown", Some(&session), "not-offered"), Some(restored), cancel, Arc::new(Notify::new())).await.unwrap();
             assert!(refused.is_none());
             let rows = audit(&path);
-            assert_eq!(rows.iter().filter(|row| row["method"] == "session/load").count(), 3);
+            assert_eq!(rows.iter().filter(|row| row["method"] == "session/load").count(), 0);
             assert_eq!(prompts(&path), [expected("large", "fake-large", "high"), expected("same", "fake-large", "high"), expected("default", "fake-small", "low")]);
             let outcomes: Vec<_> = owner.finishes.lock().unwrap().iter().map(|(_, outcome, _)| *outcome).collect();
             assert_eq!(outcomes, [Outcome::Completed, Outcome::Completed, Outcome::Completed, Outcome::Failed]);
@@ -451,7 +505,7 @@ mod tests {
                 let (_b, cancel) = oneshot::channel();
                 let result = turn(owner.clone(), &config, grant("requested", Some(&session), "fake-large"), Some(first), cancel, Arc::new(Notify::new())).await.unwrap();
                 let rows = audit(&path);
-                assert_eq!(rows.iter().filter(|row| row["method"] == "initialize").count(), 2, "{mode}");
+                assert_eq!(rows.iter().filter(|row| row["method"] == "initialize").count(), 1, "{mode}");
                 let mut received = vec![expected("first", "fake-small", "low")];
                 let (outcome, reasons) = if mode == "refuseSelection" {
                     assert!(result.is_none());

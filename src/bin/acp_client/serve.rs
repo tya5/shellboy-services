@@ -20,6 +20,7 @@ const SETTLEMENT_LIMIT: Duration = Duration::from_secs(10);
 struct Lane {
     session: Option<ThreadSession>,
     active: Option<String>,
+    idle: Option<oneshot::Sender<bool>>,
     next: Option<Box<TurnGrant>>,
     fenced: Option<io::Error>,
 }
@@ -109,13 +110,17 @@ async fn coordinate(
                     if lane.session.as_ref().is_some_and(ThreadSession::exited) {
                         exited.push(lane.session.take().expect("dead idle session"));
                     }
-                    lane.active.is_some() || lane.session.is_some() || lane.fenced.is_some()
+                    lane.active.is_some() || lane.idle.is_some() || lane.next.is_some() || lane.session.is_some() || lane.fenced.is_some()
                 });
                 shutdown_sessions(exited).await?;
             }
             settled = jobs.join_next(), if !jobs.is_empty() => {
                 if let Some(settled) = settled.expect("nonempty set").map_err(io::Error::other)?? {
-                    let lane = threads.get_mut(&settled.thread).expect("existing Thread lane");
+                    let Some(lane) = threads.get_mut(&settled.thread) else {
+                        shutdown_sessions(settled.result?).await?;
+                        continue;
+                    };
+                    lane.idle = None;
                     let mut session = match settled.result {
                         Err(error) if error.get_ref().is_some_and(|cause|
                             cause.is::<CoreRefusal>() || cause.is::<LaunchReplyUnresolved>()) => {
@@ -136,7 +141,32 @@ async fn coordinate(
                     lane.session = session;
                     if let Some(next) = lane.next.take() {
                         dispatch(jobs, lane, *next, owner.clone(), config.clone(), exit_notice.clone(), stopping.clone());
-                    } else if lane.session.is_none() {
+                    } else if let Some(session) = lane.session.take() {
+                        if refused_pull.is_some() {
+                            session.shutdown().await?;
+                            threads.remove(&settled.thread);
+                            continue;
+                        }
+                        let (wake, requested) = oneshot::channel();
+                        lane.idle = Some(wake);
+                        let mut stopping = stopping.clone();
+                        jobs.spawn(async move {
+                            let mut session = session;
+                            let result = tokio::select! {
+                                biased;
+                                () = stop_requested(&mut stopping) => session.shutdown().await.map(|_| None),
+                                request = requested => match request {
+                                    Ok(true) => Ok(Some(session)),
+                                    _ => session.shutdown().await.map(|_| None),
+                                },
+                                result = session.read_idle() => {
+                                    let cleanup = session.shutdown().await.map(|_| ());
+                                    after_cleanup(result, cleanup).map(|()| None)
+                                }
+                            };
+                            Ok(Some(Settled { thread: settled.thread, result }))
+                        });
+                    } else {
                         threads.remove(&settled.thread);
                     }
                 }
@@ -146,6 +176,11 @@ async fn coordinate(
                     Err(error) if error.get_ref().is_some_and(|cause| cause.is::<CoreRefusal>()) => {
                         // Do not replay or claim more work; already admitted Turns can settle.
                         refused_pull = Some(error);
+                        for lane in threads.values_mut() {
+                            if let Some(wake) = lane.idle.take() {
+                                let _ = wake.send(false);
+                            }
+                        }
                         continue;
                     }
                     result => result?,
@@ -189,6 +224,11 @@ async fn coordinate(
                             if lane.active.as_deref() != Some(&grant.attempt_id) {
                                 refuse_turn(&*owner, &grant.attempt_id).await?;
                             }
+                        } else if let Some(wake) = lane.idle.take() {
+                            lane.next = Some(grant);
+                            let _ = wake.send(true);
+                        } else if lane.next.is_some() && lane.active.is_none() {
+                            return Err(io::Error::other("Overlapping ACP grants during idle handoff"));
                         } else if let Some(active) = &lane.active {
                             // The owner can publish a successor while the prior
                             // finish reply is still travelling back on the wire.
