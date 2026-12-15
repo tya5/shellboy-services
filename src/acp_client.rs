@@ -39,12 +39,6 @@ pub struct Handshake {
     pub capabilities: Value,
 }
 
-impl Handshake {
-    fn supports_resume(&self) -> bool {
-        self.version == 2 || (self.version == 1 && self.capabilities["loadSession"] == true)
-    }
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub enum Auth {
     Unknown,
@@ -95,7 +89,6 @@ impl std::error::Error for StartupFailure {
 pub struct Check {
     pub launchable: bool,
     pub version_ok: bool,
-    pub resume: bool,
     pub capabilities: Option<Value>,
     pub auth: Auth,
     pub auth_label: Option<String>,
@@ -123,7 +116,6 @@ pub async fn check(launch: Launch<'_>, cutoff: impl Future<Output = CheckCutoff>
     let mut check = Check {
         launchable: false,
         version_ok: false,
-        resume: false,
         capabilities: None,
         auth: Auth::Unknown,
         auth_label: None,
@@ -156,8 +148,7 @@ pub async fn check(launch: Launch<'_>, cutoff: impl Future<Output = CheckCutoff>
             result = initialize(&mut wire) => result.ok(),
         };
         if let Some(handshake) = handshake {
-            check.version_ok = matches!(handshake.version, 1 | 2);
-            check.resume = handshake.supports_resume();
+            check.version_ok = handshake.version == 1;
             check.message = if check.version_ok {
                 "Agent handshake complete"
             } else {
@@ -177,11 +168,7 @@ pub async fn check(launch: Launch<'_>, cutoff: impl Future<Output = CheckCutoff>
                     catalog = async { probe_models(&mut wire, scratch.as_ref().map_err(|_| invalid("Cannot open probe folder"))?.path()).await } => {
                         if let Ok((session, models)) = catalog {
                             check.models = models;
-                            cleanup_queued = if handshake.version == 2 {
-                                wire.request("session/close", json!({"sessionId":session})).is_ok()
-                            } else {
-                                queue_probe_cleanup(&mut wire, &handshake.capabilities, session)
-                            };
+                            cleanup_queued = queue_probe_cleanup(&mut wire, &handshake.capabilities, session);
                         }
                     }
                 };
@@ -344,7 +331,9 @@ fn select_option<'a>(options: &'a [Value], category: &str) -> Option<SelectOptio
 async fn initialize(wire: &mut Wire) -> io::Result<Handshake> {
     let id = wire.request(
         "initialize",
-        json!({"protocolVersion":2, "capabilities":{}, "clientCapabilities":{}}),
+        json!({"protocolVersion":1, "clientCapabilities":{
+            "_meta":{"jetbrains":{"air":{"version":1,"capabilities":["asyncTasks"]}}}
+        }}),
     )?;
     loop {
         let frame = wire.receive().await?;
@@ -353,11 +342,7 @@ async fn initialize(wire: &mut Wire) -> io::Result<Handshake> {
             let version = result["protocolVersion"]
                 .as_u64()
                 .ok_or_else(|| invalid("Missing agent protocol version"))?;
-            let capabilities = match result.get(if version == 2 {
-                "capabilities"
-            } else {
-                "agentCapabilities"
-            }) {
+            let capabilities = match result.get("agentCapabilities") {
                 None => json!({}),
                 Some(value) if value.is_object() => value.clone(),
                 _ => return Err(invalid("Invalid agent capabilities")),
@@ -506,28 +491,6 @@ struct Active {
     id: u64,
     phase: PromptPhase,
     approval: Option<PendingApproval>,
-    v2: V2Prompt,
-}
-
-#[derive(Default)]
-struct V2Prompt {
-    accepted: Option<String>,
-    inserted: Option<String>,
-    held: VecDeque<Value>,
-    bytes: usize,
-}
-
-impl V2Prompt {
-    fn owns_output(&self) -> bool {
-        self.accepted.is_some() && self.accepted == self.inserted
-    }
-
-    fn validate_identity(&self) -> io::Result<()> {
-        if self.accepted.is_some() && self.inserted.is_some() && !self.owns_output() {
-            return Err(invalid("ACP prompt insertion identity mismatch"));
-        }
-        Ok(())
-    }
 }
 
 struct HeldPrompt {
@@ -550,7 +513,7 @@ pub struct Agent {
     pending: VecDeque<HeldPrompt>,
     active: Option<Active>,
     approval_serial: u64,
-    foreground_busy: bool,
+    autonomous_task: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -591,13 +554,7 @@ impl Agent {
             () = cancel => Err(io::Error::new(io::ErrorKind::Interrupted, "Agent startup cancelled")),
             result = open_session(&mut wire, session_cwd, saved, fresh_without_resume) => result,
         };
-        let OpenedSession {
-            handshake,
-            session_id,
-            config_options,
-            startup,
-            foreground_busy,
-        } = match startup {
+        let (handshake, session_id, config_options, startup) = match startup {
             Ok(session) => session,
             Err(cause) => {
                 let disposition = wire.shutdown().await;
@@ -618,46 +575,59 @@ impl Agent {
                 pending: VecDeque::new(),
                 active: None,
                 approval_serial: 0,
-                foreground_busy,
+                autonomous_task: None,
             },
             startup,
         ))
     }
 
-    async fn read_idle_frame(&mut self) -> io::Result<()> {
+    pub(crate) async fn read_idle_frame(&mut self) -> io::Result<()> {
         let frame = self.wire.receive().await?;
         self.handle_idle_frame(&frame)
     }
 
     fn handle_idle_frame(&mut self, frame: &Value) -> io::Result<()> {
-        if self.handshake.version == 2
-            && let Some(update) = self.session_update(frame)
-        {
-            self.observe_unprompted(update);
-        }
-        if !self.apply_config_update(frame)? {
+        if !self.observe_autonomous(frame) && !self.apply_config_update(frame)? {
             self.wire.refuse_request(frame)?;
         }
         Ok(())
     }
 
-    fn session_update<'a>(&self, frame: &'a Value) -> Option<&'a Value> {
+    // Claude's ACP v1 AIR extension has one explicit autonomous turn at a time.
+    // Keep the opaque ID only for matching the terminal bookend; log no payload.
+    fn observe_autonomous(&mut self, frame: &Value) -> bool {
         let params = &frame["params"];
-        (frame.get("id").is_none()
-            && frame["method"] == "session/update"
-            && params["sessionId"] == self.session_id)
-            .then_some(&params["update"])
-    }
-
-    fn observe_unprompted(&mut self, update: &Value) {
-        if let Some(busy) = foreground_state(update)
-            && std::mem::replace(&mut self.foreground_busy, busy) != busy
+        if frame.get("id").is_some()
+            || frame["method"] != "session/update"
+            || params["sessionId"] != self.session_id
         {
-            if busy {
-                eprintln!("ACP unsolicited foreground work started");
-            } else {
-                eprintln!("ACP unsolicited foreground work settled");
+            return false;
+        }
+        let update = &params["update"];
+        let id = update["asyncTaskId"].as_str();
+        match update["sessionUpdate"].as_str() {
+            Some("async_task_spawned") if update["taskType"] == "turn" => {
+                if let Some(id) = id
+                    && self.autonomous_task.is_none()
+                {
+                    self.autonomous_task = Some(id.to_owned());
+                    eprintln!("ACP autonomous foreground work started");
+                }
+                true
             }
+            Some("async_task_state_update")
+                if id.is_some() && id == self.autonomous_task.as_deref() =>
+            {
+                if matches!(
+                    update["state"].as_str(),
+                    Some("completed" | "failed" | "cancelled")
+                ) {
+                    self.autonomous_task = None;
+                    eprintln!("ACP autonomous foreground work ended");
+                }
+                true
+            }
+            _ => false,
         }
     }
 
@@ -731,7 +701,7 @@ impl Agent {
             let Some(target) = target else { continue };
             let option = select_option(&self.config_options, category)
                 .filter(|option| option.values.contains(&target))
-                .ok_or_else(|| invalid("Agent does not declare the requested option"))?;
+                .ok_or_else(selection_refused)?;
             if option.current != target {
                 let (id, target) = (option.id.to_owned(), target.to_owned());
                 self.set_option(&id, &target).await?;
@@ -778,9 +748,6 @@ impl Agent {
         };
         self.request_selections(model.as_deref(), effort.as_deref())
             .await?;
-        while self.foreground_busy {
-            self.read_idle_frame().await?;
-        }
         let id = self.wire.request(
             "session/prompt",
             json!({
@@ -791,7 +758,6 @@ impl Agent {
             id,
             phase: PromptPhase::Running,
             approval: None,
-            v2: V2Prompt::default(),
         });
         Ok(true)
     }
@@ -868,22 +834,8 @@ impl Agent {
                 });
             }
             let id = active.id;
-            let v2 = self.handshake.version == 2;
-            let ready = if v2 {
-                let state = &mut self.active.as_mut().expect("active prompt").v2;
-                if state.owns_output() {
-                    state.held.pop_front()
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            let frame = match ready {
-                Some(frame) => frame,
-                None => self.wire.receive_prompt(id).await?,
-            };
-            if let Some(reply) = response(&frame, id) {
+            let frame = self.wire.receive_prompt(id).await?;
+            if let Some(reply) = response(&frame, active.id) {
                 if frame["jsonrpc"] == "2.0"
                     && frame.get("result").is_none()
                     && frame["error"]["code"].as_i64().is_some()
@@ -897,12 +849,6 @@ impl Agent {
                     }));
                 }
                 let reply = reply?;
-                if v2 {
-                    let state = &mut self.active.as_mut().expect("active prompt").v2;
-                    state.accepted = Some(text(reply, "messageId")?.to_owned());
-                    state.validate_identity()?;
-                    continue;
-                }
                 let reason = text(reply, "stopReason")?.to_owned();
                 let usage = AttemptUsage::from_prompt_reply(reply);
                 self.active = None;
@@ -915,17 +861,15 @@ impl Agent {
                     },
                 });
             }
-            if self.apply_config_update(&frame)? {
+            let running = active.phase == PromptPhase::Running;
+            if self.observe_autonomous(&frame) || self.apply_config_update(&frame)? {
                 continue;
             }
-            if v2 {
-                if let Some(event) = self.process_v2_frame(frame)? {
-                    return Ok(event);
-                }
+            // No prompt authority applies while an explicit autonomous turn is open.
+            if self.autonomous_task.is_some() {
+                self.wire.refuse_request(&frame)?;
                 continue;
             }
-            let running =
-                self.active.as_ref().expect("active prompt").phase == PromptPhase::Running;
             let params = &frame["params"];
             match frame["method"].as_str() {
                 Some("session/update") if params["sessionId"] == self.session_id && running => {
@@ -940,86 +884,6 @@ impl Agent {
                 }
                 _ => self.wire.refuse_request(&frame)?,
             }
-        }
-    }
-
-    fn process_v2_frame(&mut self, frame: Value) -> io::Result<Option<Event>> {
-        let update = self.session_update(&frame);
-        let active = self.active.as_mut().expect("active prompt");
-        if let Some(update) = update
-            && matches!(
-                update["sessionUpdate"].as_str(),
-                Some("user_message" | "user_message_chunk")
-            )
-        {
-            let id = text(update, "messageId")?;
-            if active
-                .v2
-                .inserted
-                .as_deref()
-                .is_some_and(|previous| previous != id)
-            {
-                return Err(invalid("Unexpected second ACP prompt insertion"));
-            }
-            active.v2.inserted = Some(id.to_owned());
-            active.v2.validate_identity()?;
-            return Ok(None);
-        }
-        if !active.v2.owns_output() {
-            if active.v2.inserted.is_some() {
-                // The agent can emit output and settle before answering the request.
-                let bytes = serde_json::to_vec(&frame)?.len();
-                active.v2.bytes += bytes;
-                if active.v2.held.len() >= 128 || active.v2.bytes > 1024 * 1024 {
-                    return Err(invalid("ACP prompt acceptance buffer exceeded"));
-                }
-                active.v2.held.push_back(frame);
-            } else {
-                // Before insertion, a state update can describe a pre-insertion
-                // hook or independent work. Neither is attributable to this grant.
-                if let Some(busy) = update.and_then(foreground_state) {
-                    self.foreground_busy = busy;
-                }
-                self.wire.refuse_request(&frame)?;
-            }
-            return Ok(None);
-        }
-        let running = active.phase == PromptPhase::Running;
-        if let Some(update) = update {
-            if let Some(busy) = foreground_state(update) {
-                self.foreground_busy = busy;
-                if !busy {
-                    let held = std::mem::take(&mut active.v2.held);
-                    self.active = None;
-                    for later in held {
-                        self.handle_idle_frame(&later)?;
-                    }
-                    return Ok(Some(Event::Finished {
-                        reason: update["stopReason"]
-                            .as_str()
-                            .unwrap_or("unknown")
-                            .to_owned(),
-                        observation: handler::FinishObservation {
-                            reported_selection: self.reported_selection(),
-                            ..Default::default()
-                        },
-                    }));
-                }
-                return Ok(None);
-            }
-            return if running {
-                map_v2_update(update)
-            } else {
-                Ok(None)
-            };
-        }
-        if frame["method"] == "session/request_permission"
-            && frame["params"]["sessionId"] == self.session_id
-        {
-            self.permission(&frame)
-        } else {
-            self.wire.refuse_request(&frame)?;
-            Ok(None)
         }
     }
 
@@ -1086,25 +950,17 @@ impl Agent {
     }
 }
 
-struct OpenedSession {
-    handshake: Handshake,
-    session_id: String,
-    config_options: Vec<Value>,
-    startup: SessionStartup,
-    foreground_busy: bool,
-}
-
 async fn open_session(
     wire: &mut Wire,
     session_cwd: &str,
     saved: Option<&str>,
     fresh_without_resume: bool,
-) -> io::Result<OpenedSession> {
+) -> io::Result<(Handshake, String, Vec<Value>, SessionStartup)> {
     let handshake = initialize(wire).await?;
-    if !matches!(handshake.version, 1 | 2) {
+    if handshake.version != 1 {
         return Err(invalid("Unsupported agent protocol version"));
     }
-    let saved = if fresh_without_resume && !handshake.supports_resume() {
+    let saved = if fresh_without_resume && handshake.capabilities["loadSession"] != true {
         if saved.is_some() {
             eprintln!(
                 "ACP agent does not advertise loadSession; starting a fresh session for this Turn"
@@ -1116,21 +972,16 @@ async fn open_session(
     };
     let mut params = json!({"cwd":session_cwd, "mcpServers":[]});
     let method = if let Some(saved) = saved {
-        if saved.is_empty() || !handshake.supports_resume() {
+        if saved.is_empty() || handshake.capabilities["loadSession"] != true {
             return Err(invalid("Agent cannot load the saved session"));
         }
         params["sessionId"] = json!(saved);
-        if handshake.version == 2 {
-            "session/resume"
-        } else {
-            "session/load"
-        }
+        "session/load"
     } else {
         "session/new"
     };
     let opened = async {
         let id = wire.request(method, params)?;
-        let mut busy = false;
         loop {
             let frame = wire.receive().await?;
             if let Some(reply) = response(&frame, id) {
@@ -1147,22 +998,9 @@ async fn open_session(
                     Some(Value::Array(options)) => options.clone(),
                     _ => return Err(invalid("Invalid agent config options")),
                 };
-                return Ok(OpenedSession {
-                    handshake,
-                    session_id: session.to_owned(),
-                    config_options: options,
-                    startup,
-                    foreground_busy: busy,
-                });
+                return Ok((handshake, session.to_owned(), options, startup));
             }
             // Saved transcript replay is not output from a new prompt.
-            if handshake.version == 2
-                && frame["method"] == "session/update"
-                && saved.is_some_and(|id| frame["params"]["sessionId"] == id)
-                && let Some(foreground) = foreground_state(&frame["params"]["update"])
-            {
-                busy = foreground;
-            }
             wire.refuse_request(&frame)?;
         }
     }
@@ -1174,39 +1012,6 @@ async fn open_session(
             cause
         }
     })
-}
-
-fn foreground_state(update: &Value) -> Option<bool> {
-    if update["sessionUpdate"] != "state_update" {
-        return None;
-    }
-    match update["state"].as_str()? {
-        "running" | "requires_action" => Some(true),
-        "idle" => Some(false),
-        _ => None,
-    }
-}
-
-fn map_v2_update(update: &Value) -> io::Result<Option<Event>> {
-    match update["sessionUpdate"].as_str() {
-        Some("agent_message") => {
-            let content = update["content"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|block| block["type"] == "text")
-                .filter_map(|block| block["text"].as_str())
-                .collect::<String>();
-            Ok((!content.is_empty()).then_some(Event::TextDelta(content)))
-        }
-        Some("tool_call_update")
-            if update["title"].is_string()
-                && !matches!(update["status"].as_str(), Some("completed" | "failed")) =>
-        {
-            Ok(Some(Event::ToolCall(Tool::parse(update)?)))
-        }
-        _ => map_update(update),
-    }
 }
 
 fn map_update(update: &Value) -> io::Result<Option<Event>> {

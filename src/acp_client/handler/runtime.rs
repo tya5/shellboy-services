@@ -222,14 +222,25 @@ async fn run_prompt(
                 .get_ref()
                 .is_some_and(|cause| cause.is::<SelectionRefused>()) =>
         {
-            session.shutdown().await?;
-            refuse_turn_with_reason(
+            let retained = if fresh {
+                session.shutdown().await?;
+                None
+            } else {
+                Some(session)
+            };
+            if let Err(error) = refuse_turn_with_reason(
                 owner,
                 &grant.attempt_id,
                 Some(FailureReason::SelectionRefused),
             )
-            .await?;
-            return Ok(None);
+            .await
+            {
+                if let Some(session) = retained {
+                    session.shutdown().await?;
+                }
+                return Err(error);
+            }
+            return Ok(retained);
         }
         Some(Ok(false) | Err(_)) | None => {
             session.shutdown().await?;
@@ -336,7 +347,7 @@ mod tests {
             assert_eq!(records.iter().filter(|row| row["method"] == "initialize").count(), 1);
             assert!(!records.iter().any(|row| row["method"] == "session/load"));
             assert_eq!(records.iter().filter(|row| row["method"] == "session/prompt").count(), 2);
-            assert_eq!(owner.origins.lock().unwrap(), &[(true, "first".into()), (false, "first".into())]);
+            assert_eq!(owner.origins.lock().unwrap().as_slice(), &[(true, "first".to_owned()), (false, "first".to_owned())]);
             let finishes = owner.finishes.lock().unwrap();
             assert!(finishes.iter().all(|(_, outcome, _)| *outcome == Outcome::Completed));
         }).await.unwrap();
@@ -402,7 +413,7 @@ mod tests {
                     active.await.unwrap();
                     let cut = turn(owner.clone(), &config, grant("cut", "A", "cut"), None, cut_cancel, Arc::new(Notify::new())).await.unwrap();
                     assert!(cut.is_none());
-                    assert_eq!(owner.finishes.lock().unwrap(), &[("cut".into(), Outcome::Failed, None)]);
+                    assert_eq!(owner.finishes.lock().unwrap().as_slice(), &[("cut".to_owned(), Outcome::Failed, None)]);
                     release.send(Ok(super::super::AppendReply::Accepted)).unwrap();
                 }
             );
@@ -430,7 +441,7 @@ mod tests {
             let prior = turn(owner.clone(), &config, grant("prime", "B", None, "prime"), None, cancel, notice.clone()).await.unwrap().unwrap();
             notice.notified().await; // The child join and origin retirement have both run.
             let saved = owner.finishes.lock().unwrap()[0].2.clone().unwrap();
-            assert_eq!(owner.origins.lock().unwrap(), &[(true, "prime".into()), (false, "prime".into())]);
+            assert_eq!(owner.origins.lock().unwrap().as_slice(), &[(true, "prime".to_owned()), (false, "prime".to_owned())]);
 
             let (seen, active) = oneshot::channel();
             let (release, receipt) = oneshot::channel();
@@ -450,7 +461,7 @@ mod tests {
                     assert!(rows[prefix..].iter().any(|row| row["method"] == "session/new"));
                     assert!(rows[prefix..].iter().any(|row| row["method"] == "session/prompt"));
                     assert!(!rows[prefix..].iter().any(|row| row["method"] == "session/load"));
-                    assert_eq!(owner.origins.lock().unwrap(), &[(true, "prime".into()), (false, "prime".into()), (true, "live".into()), (true, "saved".into()), (false, "saved".into())]);
+                    assert_eq!(owner.origins.lock().unwrap().as_slice(), &[(true, "prime".to_owned()), (false, "prime".to_owned()), (true, "live".to_owned()), (true, "saved".to_owned()), (false, "saved".to_owned())]);
                     assert_eq!(owner.finishes.lock().unwrap()[1], ("saved".into(), Outcome::Completed, Some("fake-session-1".into())));
                     release.send(Ok(super::super::AppendReply::Accepted)).unwrap();
                 }
@@ -485,12 +496,16 @@ mod tests {
             let restored = turn(owner.clone(), &config, grant("default", Some(&session), ""), Some(same), cancel, Arc::new(Notify::new())).await.unwrap().unwrap();
             let (_d, cancel) = oneshot::channel();
             let refused = turn(owner.clone(), &config, grant("unknown", Some(&session), "not-offered"), Some(restored), cancel, Arc::new(Notify::new())).await.unwrap();
-            assert!(refused.is_none());
+            let retained = refused.expect("known option refusal preserves the adopted session");
+            let (_e, cancel) = oneshot::channel();
+            let after = turn(owner.clone(), &config, grant("after", Some(&session), ""), Some(retained), cancel, Arc::new(Notify::new())).await.unwrap().unwrap();
+            assert!(after.shutdown().await.unwrap().status.success());
             let rows = audit(&path);
+            assert_eq!(rows.iter().filter(|row| row["method"] == "initialize").count(), 1);
             assert_eq!(rows.iter().filter(|row| row["method"] == "session/load").count(), 0);
-            assert_eq!(prompts(&path), [expected("large", "fake-large", "high"), expected("same", "fake-large", "high"), expected("default", "fake-small", "low")]);
+            assert_eq!(prompts(&path), [expected("large", "fake-large", "high"), expected("same", "fake-large", "high"), expected("default", "fake-small", "low"), expected("after", "fake-small", "low")]);
             let outcomes: Vec<_> = owner.finishes.lock().unwrap().iter().map(|(_, outcome, _)| *outcome).collect();
-            assert_eq!(outcomes, [Outcome::Completed, Outcome::Completed, Outcome::Completed, Outcome::Failed]);
+            assert_eq!(outcomes, [Outcome::Completed, Outcome::Completed, Outcome::Completed, Outcome::Failed, Outcome::Completed]);
             for mode in ["refuseSelection", "substituteSelection", "invalidateModelOnEffort", "changeSelection"] {
                 let path = root.path().join(format!("settlement-{mode}.audit"));
                 let fixture = Fixture::new("unused").with_audit(&path).with_script(
@@ -508,7 +523,7 @@ mod tests {
                 assert_eq!(rows.iter().filter(|row| row["method"] == "initialize").count(), 1, "{mode}");
                 let mut received = vec![expected("first", "fake-small", "low")];
                 let (outcome, reasons) = if mode == "refuseSelection" {
-                    assert!(result.is_none());
+                    result.expect("explicit refusal preserves the adopted session").shutdown().await.unwrap();
                     (Outcome::Failed, vec![Some(FailureReason::SelectionRefused)])
                 } else {
                     let result = result.unwrap();

@@ -433,29 +433,3 @@ async fn supervisor_observes_idle_exit_before_shutdown() {
     .await
     .expect("idle exit watchdog");
 }
-
-#[tokio::test]
-async fn v2_prompt_settles_after_insertion_and_idle_in_either_reply_order() {
-    let mut fixture = Fixture::new("thread-v2");
-    fixture.argv[1] = fixture.cwd.join("fake_v2.py").into();
-    let mut agent = fixture.open(Some("fixture"), PermissionPolicy::Ask).await;
-    assert_eq!(agent.handshake.version, 2);
-    for serial in 1..=2 {
-        agent.hold_prompt(format!("prompt-{serial}")).unwrap();
-        assert!(agent.start_next().await.unwrap());
-        assert!(
-            matches!(agent.next_event().await.unwrap(), Event::TextDelta(text) if text == format!("prompted-{serial}"))
-        );
-        assert!(
-            matches!(agent.next_event().await.unwrap(), Event::Finished { reason, .. } if reason == "end_turn")
-        );
-        if serial == 1 {
-            agent.read_idle_frame().await.unwrap();
-            assert!(agent.foreground_busy);
-            agent.read_idle_frame().await.unwrap();
-            agent.read_idle_frame().await.unwrap();
-            assert!(!agent.foreground_busy);
-        }
-    }
-    agent.shutdown().await.unwrap();
-}
