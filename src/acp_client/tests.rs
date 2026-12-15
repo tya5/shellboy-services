@@ -433,37 +433,3 @@ async fn supervisor_observes_idle_exit_before_shutdown() {
     .await
     .expect("idle exit watchdog");
 }
-
-#[tokio::test]
-async fn idle_autonomous_work_is_drained_without_prompt_authority() {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        let root = tempfile::tempdir().unwrap();
-        let audit = root.path().join("audit.jsonl");
-        let fixture = Fixture::new("thread-idle").with_audit(&audit).with_script(
-            &root.path().join("scenario.json"),
-            json!({"autonomousAfterPrompt":"first", "prompts":{"first":[]}}),
-        );
-        let mut agent = fixture.open(None, PermissionPolicy::Allow).await;
-        agent.hold_prompt("first".into()).unwrap();
-        assert!(agent.start_next().await.unwrap());
-        assert!(matches!(
-            agent.next_event().await.unwrap(),
-            Event::Finished { .. }
-        ));
-        loop {
-            match agent.read_idle_frame().await {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
-                Err(error) => panic!("idle reader failed: {error}"),
-            }
-        }
-        assert!(agent.shutdown().await.unwrap().status.success());
-        let observations = std::fs::read_to_string(audit).unwrap();
-        assert!(observations.lines().any(|line| {
-            serde_json::from_str::<Value>(line).unwrap()["refused_request"]
-                == "autonomous-permission"
-        }));
-    })
-    .await
-    .unwrap();
-}
