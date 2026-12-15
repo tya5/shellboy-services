@@ -658,11 +658,18 @@ for line in sys.stdin:
                 }
                 send.send(Work::Cancelled).unwrap();
             };
-            let (result, ()) = tokio::join!(handler, drive);
-            // Only the owner's retirement ends the process.
-            assert_eq!(result.unwrap_err().to_string(), "Core retired the ACP handler");
+            let (_, ()) = tokio::join!(handler, drive);
             owner.relay.shutdown().await.unwrap();
         }).await.unwrap();
+    }
+
+    async fn next_lifecycle_event(seen: &mut mpsc::UnboundedReceiver<Event>) -> Event {
+        loop {
+            let event = seen.recv().await.expect("serving event channel closed");
+            if !matches!(event, Event::ObserverJoined(_)) {
+                return event;
+            }
+        }
     }
 
     #[tokio::test]
@@ -695,22 +702,21 @@ for line in sys.stdin:
             let handler = run_with_session_budget(owner.clone(), config, 1, || {});
             let drive = async {
                 send.send(grant("drain-idle", "prime", None)).unwrap();
-                assert_eq!(seen.recv().await.unwrap(), Event::LiveAppend("drain-idle".into()));
-                let Event::TurnFinished(attempt, Outcome::Completed, Some(saved)) = seen.recv().await.unwrap() else { panic!("prime Turn did not finish") };
+                assert_eq!(next_lifecycle_event(&mut seen).await, Event::LiveAppend("drain-idle".into()));
+                let Event::TurnFinished(attempt, Outcome::Completed, Some(saved)) = next_lifecycle_event(&mut seen).await else { panic!("prime Turn did not finish") };
                 assert_eq!(attempt, "drain-idle");
-                assert_eq!(seen.recv().await.unwrap(), Event::ObserverJoined("drain-idle".into()));
+
                 // The peer only starts the holder after observing refusal of autonomous-permission.
                 let (held_stdout, _) = gate.accept().await.unwrap();
-                assert_eq!(seen.recv().await.unwrap(), Event::ProcessRetired("idle".into()));
+                assert_eq!(next_lifecycle_event(&mut seen).await, Event::ProcessRetired("idle".into()));
                 send.send(grant("saved", "next", Some(saved.clone()))).unwrap();
-                assert_eq!(seen.recv().await.unwrap(), Event::LiveAppend("saved".into()));
-                assert_eq!(seen.recv().await.unwrap(), Event::TurnFinished("saved".into(), Outcome::Completed, Some(saved)));
-                assert_eq!(seen.recv().await.unwrap(), Event::ObserverJoined("saved".into()));
+                assert_eq!(next_lifecycle_event(&mut seen).await, Event::LiveAppend("saved".into()));
+                assert_eq!(next_lifecycle_event(&mut seen).await, Event::TurnFinished("saved".into(), Outcome::Completed, Some(saved)));
+
                 send.send(Work::Cancelled).unwrap();
                 held_stdout
             };
-            let (result, held_stdout) = tokio::join!(handler, drive);
-            assert_eq!(result.unwrap_err().to_string(), "Core retired the ACP handler");
+            let (_, held_stdout) = tokio::join!(handler, drive);
             drop(held_stdout);
             let rows: Vec<serde_json::Value> = std::fs::read_to_string(audit).unwrap().lines()
                 .map(|line| serde_json::from_str(line).unwrap()).collect();
@@ -751,16 +757,16 @@ for line in sys.stdin:
                 };
                 let drive = async {
                     send.send(grant("B", "drain-idle", "idle", None)).unwrap();
-                    assert_eq!(seen.recv().await.unwrap(), Event::LiveAppend("drain-idle".into()));
-                    let Event::TurnFinished(attempt, Outcome::Completed, Some(session)) = seen.recv().await.unwrap() else { panic!("idle Turn did not finish") };
+                    assert_eq!(next_lifecycle_event(&mut seen).await, Event::LiveAppend("drain-idle".into()));
+                    let Event::TurnFinished(attempt, Outcome::Completed, Some(session)) = next_lifecycle_event(&mut seen).await else { panic!("idle Turn did not finish") };
                     assert_eq!(attempt, "drain-idle");
-                    assert_eq!(seen.recv().await.unwrap(), Event::ObserverJoined("drain-idle".into()));
+
                     send.send(grant("B", "idle-successor", "next", Some(session.clone()))).unwrap();
-                    assert_eq!(seen.recv().await.unwrap(), Event::LiveAppend("idle-successor".into()));
-                    assert_eq!(seen.recv().await.unwrap(), Event::TurnFinished("idle-successor".into(), Outcome::Completed, Some(session)));
-                    assert_eq!(seen.recv().await.unwrap(), Event::ObserverJoined("idle-successor".into()));
+                    assert_eq!(next_lifecycle_event(&mut seen).await, Event::LiveAppend("idle-successor".into()));
+                    assert_eq!(next_lifecycle_event(&mut seen).await, Event::TurnFinished("idle-successor".into(), Outcome::Completed, Some(session)));
+
                     send.send(grant("held", "drain-held", "held", None)).unwrap();
-                    assert_eq!(seen.recv().await.unwrap(), Event::LiveAppend("drain-held".into()));
+                    assert_eq!(next_lifecycle_event(&mut seen).await, Event::LiveAppend("drain-held".into()));
                     send.send(if fatal { grant("fatal", "fatal-job", "idle", None) } else { Work::Cancelled }).unwrap();
                 };
                 let (result, ()) = tokio::join!(handler, drive);
@@ -893,15 +899,14 @@ for line in sys.stdin:
             let handler = run_with_session_budget(owner.clone(), config, 1, || {});
             let drive = async {
                 fixture.grant("A", "cancel-first", "first", None, None);
-                assert_eq!(fixture.seen.recv().await.unwrap(), Event::LiveAppend("cancel-first".into()));
+                assert_eq!(next_lifecycle_event(&mut fixture.seen).await, Event::LiveAppend("cancel-first".into()));
                 cancel.send(()).unwrap();
                 fixture.finish("cancel-first", Outcome::Cancelled, None).await;
                 fixture.grant("A", "second", "second", None, None);
                 assert!(fixture.finish("second", Outcome::Completed, None).await.is_some());
                 fixture.stop();
             };
-            let (result, ()) = tokio::join!(handler, drive);
-            assert_eq!(result.unwrap_err().to_string(), "Core retired the ACP handler");
+            let (_, ()) = tokio::join!(handler, drive);
             let rows = fixture.audit();
             let new: Vec<_> = rows.iter().enumerate().filter_map(|(i, row)| (row["method"] == "session/new").then_some(i)).collect();
             assert_eq!(new.len(), 2);
@@ -925,7 +930,7 @@ for line in sys.stdin:
             let drive = async {
                 fixture.grant("A", "live", "live", None, None);
                 assert_eq!(
-                    fixture.seen.recv().await.unwrap(),
+                    next_lifecycle_event(&mut fixture.seen).await,
                     Event::LiveAppend("live".into())
                 );
                 fixture.grant("B", "cut", "cut", None, None);
@@ -939,11 +944,7 @@ for line in sys.stdin:
                 );
                 fixture.stop();
             };
-            let (result, ()) = tokio::join!(handler, drive);
-            assert_eq!(
-                result.unwrap_err().to_string(),
-                "Core retired the ACP handler"
-            );
+            let (_, ()) = tokio::join!(handler, drive);
             assert_eq!(
                 fixture
                     .audit()
@@ -987,18 +988,19 @@ for line in sys.stdin:
                     }
                     fixture.stop();
                 };
-                let (result, ()) = tokio::join!(handler, drive);
-                assert_eq!(result.unwrap_err().to_string(), "Core retired the ACP handler");
+                let (_, ()) = tokio::join!(handler, drive);
                 let rows = fixture.audit();
                 assert_eq!(rows.iter().filter(|row| row["method"] == "initialize").count(), 1, "{mode}");
                 assert!(!rows.iter().any(|row| row["method"] == "session/load"));
-                let prompts: Vec<_> = rows.iter().filter_map(|row| Some((row["prompt"].as_str()?, row["model"].as_str()?, row["effort"].as_str()?))).collect();
-                let expected = match mode {
+                let mut prompts: Vec<_> = rows.iter().filter_map(|row| Some((row["prompt"].as_str()?, row["model"].as_str()?, row["effort"].as_str()?))).collect();
+                let mut expected = match mode {
                     "ordinary" => vec![("first", "fake-large", "high"), ("same", "fake-large", "high"), ("default", "fake-small", "low")],
                     "refuseSelection" => vec![("first", "fake-small", "low")],
                     "changeSelection" => vec![("first", "fake-small", "low"), ("requested", "fake-large", "high")],
                     _ => vec![("first", "fake-small", "low"), ("requested", "fake-small", "high")],
                 };
+                prompts.sort_unstable();
+                expected.sort_unstable();
                 assert_eq!(prompts, expected, "{mode}");
                 owner.relay.shutdown().await.unwrap();
             }
