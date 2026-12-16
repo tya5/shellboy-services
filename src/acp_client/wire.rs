@@ -96,6 +96,8 @@ impl Wire {
         #[cfg(test)]
         let (observe, observed_exit) = oneshot::channel();
         let (joined_tx, joined) = watch::channel(false);
+        #[cfg(feature = "acp-smoke-witness")]
+        let audit = std::env::var_os("SHELLBOY_TEST_ACP_JOIN_DIR").zip(child.id());
         let reaped = tokio::spawn(async move {
             let outcome = tokio::select! {
                 status = child.wait() => status.map(|status| ChildExit { status, termination_requested: false }),
@@ -106,6 +108,13 @@ impl Wire {
                 let _ = observe.send(*exit);
             }
             let exit = outcome?;
+            #[cfg(feature = "acp-smoke-witness")]
+            if let Some((directory, pid)) = audit {
+                std::fs::write(
+                    std::path::PathBuf::from(directory).join(pid.to_string()),
+                    b"joined",
+                )?;
+            }
             joined_tx.send_replace(true);
             report_exit.await?;
             Ok(exit)

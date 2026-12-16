@@ -1,4 +1,4 @@
-"""Offline smoke test; pass exact locally built Core and Services binaries."""
+"""Offline smoke test; build Services with --features acp-smoke-witness."""
 from contextlib import contextmanager
 import json
 import os
@@ -67,12 +67,16 @@ def launch_probe(core, protocol):
 
 def smoke(core, handler, root):
     fixture = Path(__file__).resolve().parent
-    audit = root / "audit.jsonl"
+    audit = root / "agent-audit"
+    audit.mkdir()
+    joins = root / "child-joins"
+    joins.mkdir()
     script = root / "fake.json"
     witness = root / "prompt-active"
     cancel_seen = root / "cancel-seen"
     cancel_release = root / "cancel-release"
     scenario = json.loads((fixture / "scenario.json").read_text())
+    scenario["joinWitness"] = str(joins)
     scenario["matchPromptParagraph"] = True
     scenario["quietWitness"] = str(witness)
     scenario["observeCancel"] = True
@@ -104,7 +108,8 @@ def smoke(core, handler, root):
     argv = [sys.executable, "-c",
             "import os,runpy,sys; fd=os.open(sys.argv[1],os.O_WRONLY|os.O_CREAT|os.O_APPEND,0o600); "
             "os.dup2(fd,2); runpy.run_path(sys.argv[2])['launch_probe'](sys.argv[3],123); "
-            "os.execv(sys.argv[4],sys.argv[4:])", str(handler_log), __file__, str(core), *argv]
+            "os.environ['SHELLBOY_TEST_ACP_JOIN_DIR']=sys.argv[4]; "
+            "os.execv(sys.argv[5],sys.argv[5:])", str(handler_log), __file__, str(core), str(joins), *argv]
     config = root / "config.toml"
     config.write_text("default_connection='fixture'\n[connections.fixture]\nkind='agent'\n"
                       f"handler.command={json.dumps(argv)}\n")
@@ -159,7 +164,8 @@ def smoke(core, handler, root):
             assert (usage.get("input_tokens_details") or {}).get("cached_tokens") == cached_tokens, saved
 
     def audit_rows():
-        return [json.loads(line) for line in audit.read_text().splitlines()]
+        return sorted((json.loads(line) for path in audit.glob("*.jsonl")
+                       for line in path.read_text().splitlines()), key=lambda row: row["observed_ns"])
 
     try:
         with running_owner(root, base, config, env) as (owner, original_instance):
@@ -237,10 +243,11 @@ def smoke(core, handler, root):
                     assert not any(row["kind"] == "assistant_response" for row in history(cancelled_thread, run))
                     completed_prompt(cancelled_thread)
                 rows = audit_rows()[prefix:]
-                new_sessions = [i for i, row in enumerate(rows) if row.get("method") == "session/new"]
                 assert not any(row.get("method") == "session/load" for row in rows), rows
-                assert len(new_sessions) == 2, rows
-                assert any(row.get("eof") for row in rows[new_sessions[0]:new_sessions[1]]), rows
+                first, replacement = [row for row in rows if row.get("method") == "session/new"]
+                assert first["pid"] != replacement["pid"], rows
+                assert first["pid"] not in first["joined"], first
+                assert first["pid"] in replacement["joined"], (first, replacement)
             # Delivery commits with the first Turn. The reminder's issuing
             # attempt must let the replacement child reply to that open duty.
             scenario["loadSession"] = True

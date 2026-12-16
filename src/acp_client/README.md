@@ -78,10 +78,12 @@ without replaying the command or forwarding raw frames to logs. There is no
 Core crate dependency. The ACP subprocess gets a filtered environment, not the
 relay key. This task checkpoint targets protocol 100 at Core `896a18e`.
 
-For an offline smoke test on Unix, pass exact built executables to
+For an offline smoke test on Unix, build `shellboy-acp-client` with
+`--features acp-smoke-witness` and pass it and the exact Core binary to
 `python3 tests/fixtures/acp-client/run_core.py CORE_BIN ACP_CLIENT_BIN`.
 This uses a disposable owner and the fake ACP fixture, never a real model or
-external agent. It gates the fake agent's exact cancellation reply, checks
+external agent. It gates the fake agent's exact cancellation reply and checks
+that the replacement sees the supervisor's join record before `session/new`, checks
 Core's capability-based cwd admission, and checks saved session load and
 non-replay on owner restart. A peer that no longer advertises `loadSession`
 leaves the saved Thread in recovery without opening or prompting a substitute

@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 
 SCRIPT_ENV = "SHELLBOY_FAKE_ACP_SCRIPT"
 THREAD_ENV = "SHELLBOY_THREAD_ID"
@@ -329,7 +330,12 @@ class Agent:
 
 def audit(entry):
     if path := os.environ.get(AUDIT_ENV):
-        with open(path, "a", encoding="utf-8") as stream:
+        path = Path(path)
+        if path.is_dir():
+            path = path / f"{os.getpid()}.jsonl"
+            entry = dict(entry, observed_ns=time.monotonic_ns(),
+                         pid=os.getpid())
+        with path.open("a", encoding="utf-8") as stream:
             print(json.dumps(entry), file=stream)
 
 
@@ -348,7 +354,10 @@ if __name__ == "__main__":
         except ValueError:
             error(None, -32700, "Invalid JSON")
             continue
-        audit({"method": frame.get("method")})
+        record = {"method": frame.get("method")}
+        if record["method"] == "session/new" and (joins := script.get("joinWitness")):
+            record["joined"] = sorted(int(path.name) for path in Path(joins).iterdir())
+        audit(record)
         agent.handle(frame)
     audit({"eof": True})
     sys.exit(script.get("exitCode", 0))
