@@ -1,39 +1,33 @@
 # Shellboy Services v0.10.0
 
-Held: pending exact Core pairing and notice qualification.
-
-Changes since [Services v0.9.0][previous], through Services main [`2b7a139`][source].
-
 ## English
 
-- **Reuse an ACP agent across Turns in the same Thread** ([#89][acp]). Each Thread keeps its own ACP v1 process and session, and the client keeps reading while it is idle. If the agent process exits while idle, that Thread discards the dead lane before its next Turn. When the agent merges native work into a prompted cycle, the prompt's Turn owns the output, approvals, and settlement. Purely unprompted activity does not open a Core Turn or publish content to Core. The reused agent can still answer later prompts, but Core revokes the Shellboy CLI origin it inherited when the issuing attempt ends. Agent-side CLI calls that rely on that origin are refused on later Turns. This release does not add ACP v2 support.
-- **Keep a refused append local to its Turn.** When Core definitely rejects an ACP append, the client fails that Turn and continues serving other Threads. ACP tool-result images become placeholders with media type and decoded size instead of base64 in History.
-- **Wait for saved chat replies through Core.** The Slack and Teams chat workers use a blocking `wait --conditions-stdin` call for pending replies. They use the saved Ask outcomes, including after a restart, rather than repeatedly checking each Ask.
-- **List local paths with `shellboy-path-picker`.** The new command takes a bounded JSON request on stdin and returns file and directory metadata, not file bodies. Its result distinguishes complete, truncated, and unavailable listings.
+Changes since Services v0.9.0.
+
+- **Reuse an ACP agent across Turns in the same Thread** ([#89](https://github.com/tya5/shellboy-services/issues/89)). Each Thread keeps its own ACP v1 process and session. If the agent exits while idle, Services retires it before the next Turn and can resume the saved session if the replacement supports `loadSession`. If the agent folds background work into a prompt, its output and approvals belong to that prompt's Turn; background work alone does not start a Core Turn. The reused agent can answer later prompts, but Shellboy CLI calls that rely on its original execution authority are refused once the issuing attempt ends.
+- **Keep a rejected ACP update from interrupting other Threads** ([#87](https://github.com/tya5/shellboy-services/issues/87)). If Core definitively refuses an update, only that Turn fails. Images in tool results appear in History as placeholders with their media type and decoded size, rather than as base64 text.
+- **Keep waiting for Slack and Teams replies across restarts** ([#84](https://github.com/tya5/shellboy-services/issues/84)). The integrations use Core's saved reply outcomes and wait for pending replies instead of polling each request.
+- **List local files and directories with `shellboy-path-picker`** ([#86](https://github.com/tya5/shellboy-services/issues/86)). The command takes a bounded JSON request on standard input and returns metadata, not file contents. It distinguishes complete, truncated, and unavailable listings.
 
 ### Core pairing and verification
 
-Core CLI contract: 1. Minimum Core release: v0.28.0. Pair with [Core v0.28.0][core] (tag commit `e60211c1663c58b6b98d38aeb84f7724bada9e40`, native IPC 123). Update Core and Services together.
+Core CLI contract: 1. Minimum Core release: v0.28.0. Release pairing: Core v0.28.0 (tag commit `e60211c1663c58b6b98d38aeb84f7724bada9e40`, native IPC 123). Update Core and Services together.
 
-[Hosted checks][checks] passed on base `2b7a139` before this release pin on Ubuntu, macOS, and Windows. Binary and recipe archives include `LICENSE` and the same generated `THIRD-PARTY-NOTICES.html`. See [third-party notices](third-party-notices.md) and verify the archives against `SHA256SUMS` before unpacking.
+The release workflow generates `THIRD-PARTY-NOTICES.html` from the locked dependencies and includes it with `LICENSE` in every binary archive and the recipes archive. It checks the packaged notices before writing `SHA256SUMS`. Verify the archives against `SHA256SUMS` before unpacking them.
 
 ## 日本語
 
-[Services v0.9.0][previous] 以降、Services main の [`2b7a139`][source] までの変更点です。
+Services v0.9.0 からの変更点です。
 
-- **同じスレッドの複数のターンで ACP エージェントを再利用します**（[#89][acp]）。スレッドごとに ACP v1 のプロセスとセッションを維持し、待機中も読み取りを続けます。待機中にエージェントが終了した場合は、そのスレッドの次のターンの前に終了済みの接続を破棄します。エージェントが自発的な作業をプロンプトの処理と統合した場合、出力、承認、完了はそのプロンプトのターンに属します。プロンプトのない活動だけでは Core のターンを開始せず、内容も Core に送信しません。再利用されたエージェントは後続のプロンプトにも応答できます。ただし、起動時に引き継いだ Shellboy CLI の実行元権限は、その権限を発行した試行が終了すると Core が失効させます。後続のターンでは、その権限に依存するエージェント側の CLI 呼び出しは拒否されます。ACP v2 には対応しません。
-- **追加が拒否された場合は、そのターンだけを失敗にします。** Core が ACP の追加を明示的に拒否した場合も、他のスレッドの処理は続きます。ツール結果の画像は、履歴に base64 を保存せず、メディア型とデコード後のサイズを含む代替表示になります。
-- **チャットの返答を Core の保存済み状態で待ちます。** Slack と Teams の連携は、未完了の依頼を `wait --conditions-stdin` でまとめて待ちます。再起動後も保存済みの結果を使い、依頼を一件ずつ繰り返し確認しません。
-- **`shellboy-path-picker` でローカルパスを一覧できます。** 標準入力から上限付きの JSON を受け取り、ファイルの内容ではなくファイルとディレクトリのメタデータを返します。一覧の取得結果は、完全・打ち切り・取得不可を区別します。
+- **同じスレッドの複数のターンで ACP エージェントを再利用できます**（[#89](https://github.com/tya5/shellboy-services/issues/89)）。スレッドごとに ACP v1 のプロセスとセッションを維持します。待機中にエージェントが終了した場合は、次のターンの前に終了済みのプロセスを片付けます。後続のエージェントが `loadSession` に対応していれば、保存済みのセッションを再開できます。バックグラウンドの作業がプロンプトの処理に合流した場合、出力と承認はそのプロンプトのターンに属します。バックグラウンドの作業だけでは Core のターンは始まりません。再利用したエージェントは後続のプロンプトにも応答できますが、起動時の実行権限に依存する Shellboy CLI の呼び出しは、その権限を発行した試行の終了後は拒否されます。
+- **ACP の更新が拒否されても、他のスレッドの処理は続きます**（[#87](https://github.com/tya5/shellboy-services/issues/87)）。Core が更新を明示的に拒否した場合は、そのターンだけが失敗します。ツール結果の画像は base64 テキストではなく、メディア型とデコード後のサイズを示す代替表示として履歴に残ります。
+- **再起動後も Slack と Teams の返答を待てます**（[#84](https://github.com/tya5/shellboy-services/issues/84)）。連携は Core に保存された返答結果を使い、依頼を一件ずつ繰り返し確認せずに未完了の返答を待ちます。
+- **`shellboy-path-picker` でローカルのファイルやディレクトリを一覧できます**（[#86](https://github.com/tya5/shellboy-services/issues/86)）。標準入力から上限付きの JSON を受け取り、ファイルの内容ではなくメタデータを返します。取得結果は完全・打ち切り・取得不可を区別します。
 
 ### Core の組み合わせと検証
 
-Core CLI 契約は 1、必要な Core の最小リリースは v0.28.0 です。[Core v0.28.0][core]（タグのコミット `e60211c1663c58b6b98d38aeb84f7724bada9e40`、ネイティブ IPC 123）と組み合わせます。Core と Services は一緒に更新してください。
+Core CLI 契約: 1。必要な Core の最小バージョンは v0.28.0 です。組み合わせる Core v0.28.0 のタグはコミット `e60211c1663c58b6b98d38aeb84f7724bada9e40`（ネイティブ IPC 123）を指します。Core と Services は一緒に更新してください。
 
-リリース用のピンに切り替える前の `2b7a139` の[ホスト検証][checks]は Ubuntu・macOS・Windows で通過しました。各バイナリとレシピのアーカイブには `LICENSE` と同一の生成済み `THIRD-PARTY-NOTICES.html` が含まれます。[サードパーティのライセンス通知](third-party-notices.md)を参照し、展開前に `SHA256SUMS` で照合してください。
+リリース時には、ロックファイルで固定した依存関係から `THIRD-PARTY-NOTICES.html` を生成し、すべてのバイナリアーカイブとレシピアーカイブに `LICENSE` とともに収録します。アーカイブ内の通知文書を確認してから `SHA256SUMS` を作成します。展開前にアーカイブを `SHA256SUMS` で照合してください。
 
-[previous]: https://github.com/tya5/shellboy-services/tree/v0.9.0
-[source]: https://github.com/tya5/shellboy-services/tree/2b7a139e2c4d58413b978c78dd1d3770aa2279a1
-[acp]: https://github.com/tya5/shellboy-services/issues/89
-[checks]: https://github.com/tya5/shellboy-services/actions/runs/49492046326
-[core]: https://github.com/tya5/shellboy/releases/tag/v0.28.0
+**Full Changelog**: https://github.com/tya5/shellboy-services/compare/v0.9.0...v0.10.0
