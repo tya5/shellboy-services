@@ -190,9 +190,6 @@ class Model(http.server.BaseHTTPRequestHandler):
             emit(dict(type='response.output_text.delta', item_id='fixture-answer', output_index=0,
                       content_index=0, delta='detaching'))
             assert allow_detached.wait(25), 'client did not close its active watch'
-        cancellation_case = latest.get('role') == 'user' and any(name in marker for name in (
-            'ACP slow interrupt fixture', 'ACP stop then close fixture', 'ACP queued fixture',
-        ))
         if latest.get('role') == 'user' and 'ACP slow interrupt fixture' in marker:
             emit(dict(type='response.output_text.delta', item_id='fixture-answer', output_index=0,
                       content_index=0, delta='interrupt ready'))
@@ -208,9 +205,9 @@ class Model(http.server.BaseHTTPRequestHandler):
             emit(dict(type='response.output_item.done', output_index=0, item=item))
             emit(dict(type='response.completed', response=dict(id='fixture', output=[item], status='completed')))
         except (BrokenPipeError, ConnectionResetError):
-            # Core can close the model stream before the cancellation gate is released.
-            if not cancellation_case:
-                raise
+            # Core can cancel any in-flight model request. The smoke still
+            # requires the expected Turn outcome and saved output on its main thread.
+            return
 
 
 def is_selector(frame):
