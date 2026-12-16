@@ -94,6 +94,7 @@ if ([IO.Path]::GetExtension($inputDeck) -ine '.pptx') { throw 'Expected a .pptx 
 if (Test-Path -LiteralPath $out) { throw "Output already exists: $out" }
 $copy = Join-Path $scratch ("review-{0}.pptx" -f [guid]::NewGuid())
 [IO.File]::Copy($inputDeck, $copy)
+$wasRunning = $null -ne (Get-Process -Name POWERPNT -ErrorAction SilentlyContinue)
 $app = New-Object -ComObject PowerPoint.Application
 $deck = $null
 try {
@@ -109,13 +110,15 @@ try {
     }
 } finally {
     if ($null -ne $deck) { $deck.Close() }
+    # Quit only an instance this script started and that holds no other deck.
+    if (-not $wasRunning -and $app.Presentations.Count -eq 0) { $app.Quit() }
 }
 ```
 
 COM activation may reuse the user's PowerPoint instance. The snippet closes
-only its copy and deliberately does not call `Quit()`. Quit only if you can
-confirm the instance was started by this export and contains no user work;
-otherwise leave it alone. Never kill PowerPoint processes. If desktop
+only its copy, and quits PowerPoint only when no `POWERPNT` process existed
+before the export and no other presentation is open; otherwise it leaves the
+application running. Never kill PowerPoint processes. If desktop
 PowerPoint is absent or COM is unavailable under local policy, use the
 approved LibreOffice fallback rather than installing Office or bypassing policy.
 
