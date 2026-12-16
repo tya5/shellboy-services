@@ -260,7 +260,8 @@ def smoke(core, handler, root):
                 nodes = [json.loads(line).get("node", {}) for line in destination.read_text().splitlines()]
                 return {node["id"] for node in nodes if node.get("payload_json")
                         and json.loads(node["payload_json"]).get("kind") == "agent_session_started_fresh"}
-            assert not fresh_notice_ids(), "First use must not report lost continuity"
+            first_use = fresh_notice_ids()
+            assert len(first_use) == 1, "Every fresh start records one notice"
             scenario["loadSession"] = False
             script.write_text(json.dumps(scenario))
             prefix = len(audit_rows())
@@ -272,16 +273,18 @@ def smoke(core, handler, root):
             script.write_text(json.dumps(scenario))
             rows = history(continuity, fresh_run)
             fresh_ids = fresh_notice_ids()
-            assert [i for i, row in enumerate(rows) if row["node_id"] in fresh_ids] == [rows.index(fresh_answer) + 1], rows
+            handoff = [i for i, row in enumerate(rows) if row["node_id"] in fresh_ids - first_use]
+            # The session append precedes the first prompt, so its notice precedes the answer.
+            assert len(handoff) == 1 and handoff[0] < rows.index(fresh_answer), rows
             prefix = len(audit_rows())
             completed_prompt(continuity)
             resumed = audit_rows()[prefix:]
-            assert {"load_session": "fake-session-1", "thread": continuity} in resumed, resumed
+            assert loaded(resumed, "fake-session-1", continuity), resumed
             assert not any(row.get("method") == "session/new" for row in resumed), resumed
             assert fresh_notice_ids() == fresh_ids
 
-            # Remove the external file analogue after a successful, saved Turn.
-            scenario["savedSessionId"] = "unavailable-to-the-next-child"
+            # A load failure that is not a typed not-found for this ID is ambiguous.
+            scenario["ambiguousLoad"] = True
             script.write_text(json.dumps(scenario))
             prefix = len(audit_rows())
             cursor = call("events", "wait", "--thread", continuity, "--text", "--timeout-ms", "0")["change_cursor"]
@@ -294,7 +297,7 @@ def smoke(core, handler, root):
                             "--text", "--timeout-ms", str(min(5000, remaining_ms)))
                 cursor = page["change_cursor"]
                 for end in page.get("attempt_ends", []):
-                    if end.get("agent_failure_reason") == "saved_session_load_failed":
+                    if end.get("agent_failure_reason") == "session_resume_failed":
                         attempt = call("usage", "get", "--attempt", end["attempt_id"])
                         if attempt["run_id"] == failed_run:
                             break
@@ -302,13 +305,13 @@ def smoke(core, handler, root):
                     continue
                 break
             failed = call("run", "get", "--run", failed_run)["context"]["recovery_reason"]
-            assert failed["details"]["agent_failure_reason"] == "saved_session_load_failed", failed
+            assert failed["details"]["agent_failure_reason"] == "session_resume_failed", failed
             assert not any(row["kind"] == "assistant_response" for row in history(continuity, failed_run))
             assert fresh_notice_ids() == fresh_ids
             rows = audit_rows()[prefix:]
-            assert {"load_session": "fake-session-1", "thread": continuity} in rows, rows
+            assert loaded(rows, "fake-session-1", continuity), rows
             assert not any(row.get("method") in ("session/new", "session/prompt") for row in rows), rows
-            scenario["savedSessionId"] = "fake-session-1"
+            del scenario["ambiguousLoad"]
 
             reminder_path = root / "reply-reminder-gate"
             scenario["replyReminderGate"] = str(reminder_path)
@@ -353,7 +356,7 @@ def smoke(core, handler, root):
             assert replacement_instance != original_instance
             completed_prompt(thread)
             rows = audit_rows()[old_audit_size:]
-            assert {"load_session": "fake-session-1", "thread": thread} in rows, rows
+            assert loaded(rows, "fake-session-1", thread), rows
             assert not any(row.get("method") == "session/new" for row in rows), rows
             with (fixture_pipe(witness) as active,
                   os.fdopen(os.open(lifetime, os.O_RDONLY | os.O_NONBLOCK), "rb", buffering=0)
@@ -378,7 +381,7 @@ def smoke(core, handler, root):
             assert not any(row["kind"] == "assistant_response" for row in history(thread, interrupted))
             assert audit_rows() == records_before_restart, "Restart implicitly launched or replayed ACP"
 
-            # A no-load agent starts fresh even when Core has a saved session.
+            # A no-load agent hands off to a new session when Core has a saved one.
             call(*edit, refusal="agent_capabilities_unknown")
             report = call("connection", "test", "--connection", "fixture")
             assert report["protocol_supported"] and not report["capabilities"]["resume"], report
@@ -393,6 +396,12 @@ def smoke(core, handler, root):
     finally:
         if sys.exc_info()[0] and handler_log.exists() and (log := handler_log.read_text()):
             print(log, file=sys.stderr)
+
+
+def loaded(rows, session, thread):
+    """A load of the saved session, never carrying the instructions again."""
+    return any(row.get("load_session") == session and row.get("thread") == thread
+               and row.get("system_prompt") is False for row in rows)
 
 
 if __name__ == "__main__":

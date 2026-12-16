@@ -516,10 +516,27 @@ pub struct Agent {
     autonomous_task: Option<String>,
 }
 
+/// What to open for one Thread session.
 #[derive(Clone, Copy)]
+struct SessionRequest<'a> {
+    saved: Option<&'a str>,
+    /// First-session instructions, offered as an ACP `systemPrompt` append
+    /// only when a new session is created and the agent advertises it.
+    instructions: Option<&'a str>,
+    /// Open a replacement when the saved session is definitely unavailable.
+    replace_unavailable: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SessionStartup {
-    Fresh,
     Loaded,
+    /// A new session. `replaced` means the requested saved session was
+    /// definitely unavailable: no `loadSession`, or ACP `-32002` naming it.
+    /// `system_prompt` means the instructions went in the ACP `systemPrompt`.
+    New {
+        replaced: bool,
+        system_prompt: bool,
+    },
 }
 
 impl Agent {
@@ -530,7 +547,12 @@ impl Agent {
         policy: PermissionPolicy,
         cancel: impl Future<Output = ()>,
     ) -> io::Result<Self> {
-        Self::open_with_exit(launch, cwd, saved, policy, cancel, async { Ok(()) }, false)
+        let request = SessionRequest {
+            saved,
+            instructions: None,
+            replace_unavailable: false,
+        };
+        Self::open_with_exit(launch, cwd, request, policy, cancel, async { Ok(()) })
             .await
             .map(|(agent, _)| agent)
     }
@@ -538,11 +560,10 @@ impl Agent {
     async fn open_with_exit(
         launch: Launch<'_>,
         cwd: &Path,
-        saved: Option<&str>,
+        request: SessionRequest<'_>,
         policy: PermissionPolicy,
         cancel: impl Future<Output = ()>,
         report_exit: impl Future<Output = io::Result<()>> + Send + 'static,
-        fresh_without_resume: bool,
     ) -> io::Result<(Self, SessionStartup)> {
         let session_cwd = cwd
             .to_str()
@@ -552,7 +573,7 @@ impl Agent {
         let startup = tokio::select! {
             biased;
             () = cancel => Err(io::Error::new(io::ErrorKind::Interrupted, "Agent startup cancelled")),
-            result = open_session(&mut wire, session_cwd, saved, fresh_without_resume) => result,
+            result = open_session(&mut wire, session_cwd, request) => result,
         };
         let (handshake, session_id, config_options, startup) = match startup {
             Ok(session) => session,
@@ -845,7 +866,6 @@ impl Agent {
                     return Ok(Event::Refused(handler::FinishObservation {
                         usage: None,
                         reported_selection: self.reported_selection(),
-                        session_started_fresh: false,
                     }));
                 }
                 let reply = reply?;
@@ -857,7 +877,6 @@ impl Agent {
                     observation: handler::FinishObservation {
                         usage,
                         reported_selection: self.reported_selection(),
-                        session_started_fresh: false,
                     },
                 });
             }
@@ -948,65 +967,93 @@ impl Agent {
 async fn open_session(
     wire: &mut Wire,
     session_cwd: &str,
-    saved: Option<&str>,
-    fresh_without_resume: bool,
+    SessionRequest {
+        saved,
+        instructions,
+        replace_unavailable,
+    }: SessionRequest<'_>,
 ) -> io::Result<(Handshake, String, Vec<Value>, SessionStartup)> {
     let handshake = initialize(wire).await?;
     if handshake.version != 1 {
         return Err(invalid("Unsupported agent protocol version"));
     }
-    let saved = if fresh_without_resume && handshake.capabilities["loadSession"] != true {
-        if saved.is_some() {
-            eprintln!(
-                "ACP agent does not advertise loadSession; starting a fresh session for this Turn"
-            );
+    let params = json!({"cwd":session_cwd, "mcpServers":[]});
+    let mut replaced = false;
+    if let Some(saved) = saved {
+        if saved.is_empty() {
+            return Err(invalid("Empty saved agent session ID"));
         }
-        None
-    } else {
-        saved
-    };
-    let mut params = json!({"cwd":session_cwd, "mcpServers":[]});
-    let method = if let Some(saved) = saved {
-        if saved.is_empty() || handshake.capabilities["loadSession"] != true {
+        if handshake.capabilities["loadSession"] == true {
+            let mut load = params.clone();
+            load["sessionId"] = json!(saved);
+            // The instructions were given when the session was created; the agent
+            // keeps them with the session, so they are never sent again on load.
+            match open_request(wire, "session/load", load).await {
+                Ok(reply) => {
+                    let options = config_options(&reply)?;
+                    return Ok((handshake, saved.to_owned(), options, SessionStartup::Loaded));
+                }
+                Err(cause)
+                    if replace_unavailable
+                        && wire::AgentRefusal::session_not_found(&cause, saved) =>
+                {
+                    replaced = true;
+                }
+                Err(cause) => {
+                    return Err(io::Error::new(cause.kind(), SavedSessionLoadFailed(cause)));
+                }
+            }
+        } else if replace_unavailable {
+            // The missing capability is the agent's explicit answer: it cannot resume.
+            replaced = true;
+        } else {
             return Err(invalid("Agent cannot load the saved session"));
         }
-        params["sessionId"] = json!(saved);
-        "session/load"
-    } else {
-        "session/new"
-    };
-    let opened = async {
-        let id = wire.request(method, params)?;
-        loop {
-            let frame = wire.receive().await?;
-            if let Some(reply) = response(&frame, id) {
-                let reply = reply?;
-                let (session, startup) = match saved {
-                    Some(id) => (id, SessionStartup::Loaded),
-                    None => (text(reply, "sessionId")?, SessionStartup::Fresh),
-                };
-                if session.is_empty() {
-                    return Err(invalid("Empty agent session ID"));
-                }
-                let options = match reply.get("configOptions") {
-                    None | Some(Value::Null) => Vec::new(),
-                    Some(Value::Array(options)) => options.clone(),
-                    _ => return Err(invalid("Invalid agent config options")),
-                };
-                return Ok((handshake, session.to_owned(), options, startup));
-            }
-            // Saved transcript replay is not output from a new prompt.
-            wire.refuse_request(&frame)?;
-        }
     }
-    .await;
-    opened.map_err(|cause: io::Error| {
-        if saved.is_some() {
-            io::Error::new(cause.kind(), SavedSessionLoadFailed(cause))
-        } else {
-            cause
+    let mut params = params;
+    // ACP v1 session setup, "System prompt": only when advertised, append mode only.
+    let system_prompt = instructions.filter(|text| {
+        !text.is_empty()
+            && handshake.capabilities["sessionCapabilities"]["systemPrompt"].is_object()
+    });
+    if let Some(text) = system_prompt {
+        params["systemPrompt"] = json!({"mode":"append","content":[{"type":"text","text":text}]});
+    }
+    let reply = open_request(wire, "session/new", params).await?;
+    let session = text(&reply, "sessionId")?.to_owned();
+    if session.is_empty() {
+        return Err(invalid("Empty agent session ID"));
+    }
+    let options = config_options(&reply)?;
+    Ok((
+        handshake,
+        session,
+        options,
+        SessionStartup::New {
+            replaced,
+            system_prompt: system_prompt.is_some(),
+        },
+    ))
+}
+
+async fn open_request(wire: &mut Wire, method: &str, params: Value) -> io::Result<Value> {
+    let id = wire.request(method, params)?;
+    loop {
+        let frame = wire.receive().await?;
+        if let Some(reply) = response(&frame, id) {
+            return reply.cloned();
         }
-    })
+        // Saved transcript replay is not output from a new prompt.
+        wire.refuse_request(&frame)?;
+    }
+}
+
+fn config_options(reply: &Value) -> io::Result<Vec<Value>> {
+    match reply.get("configOptions") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(options)) => Ok(options.clone()),
+        _ => Err(invalid("Invalid agent config options")),
+    }
 }
 
 fn map_update(update: &Value) -> io::Result<Option<Event>> {

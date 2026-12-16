@@ -347,7 +347,7 @@ mod tests {
     use serde_json::json;
     use shellboy_cgi::acp_client::handler::{
         AppendRefused, AppendReply, CheckReply, CheckReport, FailureReason, FinishReply, Outcome,
-        ProcessOrigin, Update,
+        ProcessOrigin, SessionStart, Update,
     };
     use std::path::Path;
     use tokio::sync::{Mutex, mpsc};
@@ -369,6 +369,16 @@ mod tests {
         events: mpsc::UnboundedSender<Event>,
         release: Mutex<std::collections::VecDeque<oneshot::Receiver<()>>>,
         cancel_first: Mutex<Option<oneshot::Receiver<()>>>,
+        /// The session each attempt reported before its prompt.
+        sessions: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    }
+
+    /// The grant's session mode for a Thread with or without a saved reference.
+    fn session_mode(saved: Option<&str>) -> serde_json::Value {
+        match saved {
+            Some(id) => json!({"mode":"continue","id":id}),
+            None => json!({"mode":"fresh"}),
+        }
     }
 
     impl HandlerClient for Owner {
@@ -463,8 +473,17 @@ mod tests {
             &self,
             _: Option<&str>,
             attempt: &str,
-            _: Update,
+            update: Update,
         ) -> io::Result<AppendReply> {
+            if let Update::Session { session } = update {
+                let id = match session {
+                    SessionStart::Loaded { id }
+                    | SessionStart::Fresh { id }
+                    | SessionStart::Handoff { id, .. } => id,
+                };
+                self.sessions.lock().unwrap().insert(attempt.into(), id);
+                return Ok(AppendReply::Accepted);
+            }
             self.events.send(Event::LiveAppend(attempt.into())).unwrap();
             if attempt == "refused-append" {
                 return Err(io::Error::other(AppendRefused {
@@ -483,7 +502,6 @@ mod tests {
             _: Option<&str>,
             attempt: &str,
             outcome: Outcome,
-            session: Option<String>,
             failure_reason: Option<FailureReason>,
             _observation: shellboy_cgi::acp_client::handler::FinishObservation,
         ) -> io::Result<FinishReply> {
@@ -492,6 +510,7 @@ mod tests {
                     .send(Event::TurnFailure(attempt.into(), reason))
                     .unwrap();
             }
+            let session = self.sessions.lock().unwrap().get(attempt).cloned();
             self.events
                 .send(Event::TurnFinished(attempt.into(), outcome, session))
                 .unwrap();
@@ -552,7 +571,7 @@ for line in sys.stdin:
     print(json.dumps(dict(protocol_version=request['protocol_version'],
         operation_id=operation, ok=False, error=dict(code=code, details=details))), flush=True)
 "#).unwrap();
-            let owner = Owner { work: Mutex::new(work), relay, events, release: Mutex::new([hold, hold_successor].into()), cancel_first: Mutex::default() };
+            let owner = Owner { work: Mutex::new(work), relay, events, release: Mutex::new([hold, hold_successor].into()), cancel_first: Mutex::default(), sessions: Default::default() };
             let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/acp-client/fake_agent.py");
             let scenario = |file: &str, code: i32| {
                 let path = root.path().join(file);
@@ -571,7 +590,7 @@ for line in sys.stdin:
             let handler = run_with_session_budget(Arc::new(owner), config, 2, || {});
             let drive = async {
                 let grant = |thread: &str, attempt: &str, backend_session: Option<String>| {
-                    serde_json::from_value::<Work>(json!({"kind":"turn","thread_id":thread,"attempt_id":attempt,"run_id":"run","turn_id":"turn","cwd":root.path(),"backend_session":backend_session,"input":[{"content":[{"type":"input_text","text":"prompt"}]}],"attachments":[]})).unwrap()
+                    serde_json::from_value::<Work>(json!({"kind":"turn","thread_id":thread,"attempt_id":attempt,"run_id":"run","turn_id":"turn","cwd":root.path(),"session":session_mode(backend_session.as_deref()),"input":[{"content":[{"type":"input_text","text":"prompt"}]}],"attachments":[]})).unwrap()
                 };
                 send.send(grant("held", "first", None)).unwrap();
                 assert_eq!(seen.recv().await.unwrap(), Event::LiveAppend("first".into()));
@@ -619,7 +638,7 @@ for line in sys.stdin:
             let (release, hold) = oneshot::channel();
             let root = tempfile::tempdir().unwrap();
             let relay = Client::scripted(root.path(), "import sys; sys.stdin.read()").unwrap();
-            let owner = Arc::new(Owner { work: Mutex::new(work), relay, events, release: Mutex::new([hold].into()), cancel_first: Mutex::default() });
+            let owner = Arc::new(Owner { work: Mutex::new(work), relay, events, release: Mutex::new([hold].into()), cancel_first: Mutex::default(), sessions: Default::default() });
             let path = root.path().join("scenario.json");
             std::fs::write(&path, json!({"prompts":{
                 "idle":[{"thread_identity":true}],
@@ -636,7 +655,7 @@ for line in sys.stdin:
             };
             let handler = run_with_session_budget(owner.clone(), config, 3, || {});
             let grant = |thread: &str, attempt: &str, prompt: &str| {
-                serde_json::from_value::<Work>(json!({"kind":"turn","thread_id":thread,"attempt_id":attempt,"run_id":"run","turn_id":"turn","cwd":root.path(),"input":[{"content":[{"type":"input_text","text":prompt}]}],"attachments":[]})).unwrap()
+                serde_json::from_value::<Work>(json!({"kind":"turn","thread_id":thread,"attempt_id":attempt,"run_id":"run","turn_id":"turn","cwd":root.path(),"session":{"mode":"fresh"},"input":[{"content":[{"type":"input_text","text":prompt}]}],"attachments":[]})).unwrap()
             };
             let drive = async {
                 // Thread B's append waits at Core while Thread "held" has its append refused.
@@ -683,7 +702,7 @@ for line in sys.stdin:
             let (events, mut seen) = mpsc::unbounded_channel();
             let root = tempfile::tempdir().unwrap();
             let relay = Client::scripted(root.path(), "import sys; sys.stdin.read()").unwrap();
-            let owner = Arc::new(Owner { work: Mutex::new(work), relay, events, release: Mutex::default(), cancel_first: Mutex::default() });
+            let owner = Arc::new(Owner { work: Mutex::new(work), relay, events, release: Mutex::default(), cancel_first: Mutex::default(), sessions: Default::default() });
             let path = root.path().join("scenario.json");
             std::fs::write(&path, json!({"autonomousAfterPrompt":"prime", "loadSession":false,
                 "holdStdoutAfterRefusal":gate.local_addr().unwrap().port(),
@@ -700,7 +719,7 @@ for line in sys.stdin:
                     .chain([("SHELLBOY_FAKE_ACP_SCRIPT".into(), path.into()), ("SHELLBOY_FAKE_ACP_AUDIT".into(), audit.clone().into())]).collect(),
             };
             let grant = |attempt: &str, prompt: &str, backend_session: Option<String>| {
-                serde_json::from_value::<Work>(json!({"kind":"turn","thread_id":"B","attempt_id":attempt,"run_id":"run","turn_id":"turn","cwd":root.path(),"backend_session":backend_session,"input":[{"content":[{"type":"input_text","text":prompt}]}],"attachments":[]})).unwrap()
+                serde_json::from_value::<Work>(json!({"kind":"turn","thread_id":"B","attempt_id":attempt,"run_id":"run","turn_id":"turn","cwd":root.path(),"session":session_mode(backend_session.as_deref()),"input":[{"content":[{"type":"input_text","text":prompt}]}],"attachments":[]})).unwrap()
             };
             let handler = run_with_session_budget(owner.clone(), config, 1, || {});
             let drive = async {
@@ -737,7 +756,7 @@ for line in sys.stdin:
                 let (events, mut seen) = mpsc::unbounded_channel();
                 let root = tempfile::tempdir().unwrap();
                 let relay = Client::scripted(root.path(), "import sys; sys.stdin.read()").unwrap();
-                let owner = Arc::new(Owner { work: Mutex::new(work), relay, events, release: Mutex::default(), cancel_first: Mutex::default() });
+                let owner = Arc::new(Owner { work: Mutex::new(work), relay, events, release: Mutex::default(), cancel_first: Mutex::default(), sessions: Default::default() });
                 let path = root.path().join("scenario.json");
                 let audit = root.path().join("agents");
                 std::fs::create_dir(&audit).unwrap();
@@ -757,7 +776,7 @@ for line in sys.stdin:
                 };
                 let handler = run_with_session_budget(owner.clone(), config, 3, || {});
                 let grant = |thread: &str, attempt: &str, prompt: &str, backend_session: Option<String>| {
-                    serde_json::from_value::<Work>(json!({"kind":"turn","thread_id":thread,"attempt_id":attempt,"run_id":"run","turn_id":"turn","cwd":root.path(),"backend_session":backend_session,"input":[{"content":[{"type":"input_text","text":prompt}]}],"attachments":[]})).unwrap()
+                    serde_json::from_value::<Work>(json!({"kind":"turn","thread_id":thread,"attempt_id":attempt,"run_id":"run","turn_id":"turn","cwd":root.path(),"session":session_mode(backend_session.as_deref()),"input":[{"content":[{"type":"input_text","text":prompt}]}],"attachments":[]})).unwrap()
                 };
                 let drive = async {
                     send.send(grant("B", "drain-idle", "idle", None)).unwrap();
@@ -811,6 +830,7 @@ for line in sys.stdin:
                 events,
                 release: Mutex::default(),
                 cancel_first: Mutex::default(),
+                sessions: Default::default(),
             });
             Self {
                 root,
@@ -855,7 +875,7 @@ for line in sys.stdin:
             model: Option<&str>,
         ) {
             self.send.send(serde_json::from_value(json!({"kind":"turn","thread_id":thread,"attempt_id":attempt,
-                "run_id":"run","turn_id":"turn","cwd":self.root.path(),"backend_session":session,"model":model,
+                "run_id":"run","turn_id":"turn","cwd":self.root.path(),"session":session_mode(session),"model":model,
                 "effort":(model == Some("fake-large")).then_some("high"),"input":[{"content":[{"type":"input_text","text":prompt}]}],"attachments":[]})).unwrap()).unwrap();
         }
         async fn finish(
@@ -941,7 +961,8 @@ for line in sys.stdin:
                     Event::LiveAppend("live".into())
                 );
                 fixture.grant("B", "cut", "cut", None, None);
-                assert_eq!(fixture.finish("cut", Outcome::Failed, None).await, None);
+                // Core bound the session before the prompt; the cut Turn still fails once.
+                assert!(fixture.finish("cut", Outcome::Failed, None).await.is_some());
                 release.send(()).unwrap();
                 assert!(
                     fixture

@@ -4,7 +4,11 @@ use crate::acp_client::{
     tests::{Fixture, audit},
 };
 use serde_json::json;
-use std::{future::pending, sync::Mutex, time::Duration};
+use std::{
+    future::pending,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::sync::oneshot;
 
 type HeldAppend = (
@@ -15,7 +19,7 @@ type HeldAppend = (
 #[derive(Default)]
 pub(super) struct FakeOwner {
     updates: Mutex<Vec<(String, String, Update)>>,
-    pub(super) finishes: Mutex<Vec<(String, Outcome, Option<String>)>>,
+    pub(super) finishes: Mutex<Vec<(String, Outcome)>>,
     pub(super) failure_reasons: Mutex<Vec<Option<FailureReason>>>,
     checks: Mutex<Vec<(String, CheckReport)>>,
     pub(super) origins: Mutex<Vec<(bool, String)>>,
@@ -25,7 +29,7 @@ pub(super) struct FakeOwner {
 impl HandlerClient for FakeOwner {
     async fn wait(&self, operation: Option<&str>) -> io::Result<Work> {
         assert_eq!(operation, Some("op-wait"));
-        serde_json::from_value(json!({"kind":"turn", "thread_id":"thread", "attempt_id":"exact-attempt", "run_id":"run", "turn_id":"turn", "cwd":"/fixture", "input":[], "attachments":[], "backend_session":"saved-fixture-session"})).map_err(io::Error::other)
+        serde_json::from_value(json!({"kind":"turn", "thread_id":"thread", "attempt_id":"exact-attempt", "run_id":"run", "turn_id":"turn", "cwd":"/fixture", "input":[], "attachments":[], "session":{"mode":"continue","id":"saved-fixture-session"}})).map_err(io::Error::other)
     }
 
     async fn observe_attempt(
@@ -82,7 +86,6 @@ impl HandlerClient for FakeOwner {
         _: Option<&str>,
         attempt: &str,
         outcome: Outcome,
-        session: Option<String>,
         reason: Option<FailureReason>,
         _observation: FinishObservation,
     ) -> io::Result<FinishReply> {
@@ -92,7 +95,7 @@ impl HandlerClient for FakeOwner {
         self.finishes
             .lock()
             .unwrap()
-            .push((attempt.into(), outcome, session));
+            .push((attempt.into(), outcome));
         Ok(if outcome == Outcome::Cancelled {
             FinishReply::Cancelled {
                 attempt_id: attempt.into(),
@@ -115,12 +118,27 @@ impl HandlerClient for FakeOwner {
 
 #[test]
 fn decodes_published_work_tags() {
-    let value = json!({"kind":"turn", "thread_id":"thread", "attempt_id":"attempt", "run_id":"run", "turn_id":"turn", "cwd":"/fixture", "input":[], "attachments":[], "backend_session":"saved"});
+    let value = json!({"kind":"turn", "thread_id":"thread", "attempt_id":"attempt", "run_id":"run", "turn_id":"turn", "cwd":"/fixture", "session":{"mode":"continue","id":"saved"}, "instructions":{"head":{"preamble":"Guide","extra":[{"body":"Layer"}],"local":"Local"},"handoff_line":"Page History"}, "input":[], "attachments":[]});
     let Work::Turn(grant) = serde_json::from_value(value).unwrap() else {
         panic!("not a Turn grant")
     };
     assert_eq!(grant.attempt_id, "attempt");
-    assert_eq!(grant.backend_session.as_deref(), Some("saved"));
+    assert_eq!(grant.session, SessionGrant::Continue { id: "saved".into() });
+    assert_eq!(
+        grant.instructions.text().as_deref(),
+        Some("Guide\n\nLayer\n\nLocal\n\nPage History")
+    );
+    for mode in [json!({"mode":"fresh"}), json!({"mode":"handoff"})] {
+        let value = json!({"kind":"turn", "thread_id":"thread", "attempt_id":"attempt", "run_id":"run", "turn_id":"turn", "cwd":"/fixture", "session":mode, "instructions":{"head":null,"handoff_line":null}, "input":[], "attachments":[]});
+        let Work::Turn(grant) = serde_json::from_value(value).unwrap() else {
+            panic!("not a Turn grant")
+        };
+        assert!(matches!(
+            grant.session,
+            SessionGrant::Fresh | SessionGrant::Handoff
+        ));
+        assert_eq!(grant.instructions.text(), None);
+    }
     assert!(
         matches!(serde_json::from_value(json!({"kind":"check","check_id":"check","stage":"handshake"})).unwrap(), Work::Check { check_id, stage: CheckStage::Handshake } if check_id == "check")
     );
@@ -151,7 +169,7 @@ async fn projects_one_declaration_and_one_terminal_result_per_tool() {
         for (id, name, output) in [("already", "Already done", "initial result"), ("later", "Still running", "later result")] {
             let relevant = updates.iter().map(|(_, _, update)| update).filter(|update| match update {
                 Update::ToolCall { call_id, .. } | Update::ToolResult { call_id, .. } => call_id == id,
-                Update::Text { .. } => false,
+                Update::Text { .. } | Update::Session { .. } => false,
             }).collect::<Vec<_>>();
             assert_eq!(relevant, [
                 &Update::ToolCall { call_id: id.into(), name: name.into(), arguments: "null".into() },
@@ -245,7 +263,7 @@ async fn denies_the_correlated_permission_without_authority() {
                 .into_inner()
                 .unwrap()
                 .iter()
-                .any(|(attempt, outcome, _)| attempt == "permission-attempt"
+                .any(|(attempt, outcome)| attempt == "permission-attempt"
                     && *outcome == Outcome::Cancelled)
         );
     })
@@ -295,7 +313,7 @@ async fn cancels_the_peer_while_an_append_receipt_is_held() {
                 assert!(finishes.is_empty());
             } else {
                 assert_eq!(result.unwrap(), (FinishReply::Cancelled { attempt_id: "quiet-attempt".into() }, Outcome::Cancelled));
-                assert!(finishes.iter().any(|(attempt, outcome, _)| attempt == "quiet-attempt" && *outcome == Outcome::Cancelled));
+                assert!(finishes.iter().any(|(attempt, outcome)| attempt == "quiet-attempt" && *outcome == Outcome::Cancelled));
             }
         }
     }).await.unwrap();
@@ -704,5 +722,233 @@ fn bad_executable_format_is_a_typed_launch_failure() {
     assert_eq!(
         classify_launch_error(&io::Error::from_raw_os_error(code)),
         Some(LaunchFailure::NotExecutable)
+    );
+}
+
+/// One delegated Turn through the runtime against the scripted agent.
+async fn session_turn(script: Value, session: Value) -> (Arc<FakeOwner>, Vec<Value>) {
+    let root = tempfile::tempdir().unwrap();
+    let audit_path = root.path().join("audit.jsonl");
+    let fixture = Fixture::new("session-thread")
+        .with_script(&root.path().join("scenario.json"), script)
+        .with_audit(&audit_path);
+    let grant: TurnGrant = serde_json::from_value(json!({
+        "attempt_id":"session-attempt", "thread_id":"session-thread", "run_id":"run", "turn_id":"turn",
+        "cwd":fixture.cwd, "session":session,
+        "instructions":{"head":{"preamble":"GUIDE-HEAD","extra":[{"body":"LAYER-BODY"}]},"handoff_line":"HANDOFF-LINE"},
+        "input":[{"role":"user","content":[{"type":"input_text","text":"hello"}]}], "attachments":[],
+    }))
+    .unwrap();
+    let owner = Arc::new(FakeOwner::default());
+    let (_keep, cancel) = oneshot::channel();
+    let kept = runtime::turn(Arc::clone(&owner), &fixture.command(), grant, None, cancel)
+        .await
+        .unwrap();
+    if let Some(session) = kept {
+        session.shutdown().await.unwrap();
+    }
+    (owner, audit(&audit_path))
+}
+
+fn session_script(extra: Value) -> Value {
+    let mut script = json!({"auditSessions":true, "matchPromptParagraph":true,
+        "prompts":{"hello":[{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"}}}]}});
+    script
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    script
+}
+
+fn session_updates(owner: &FakeOwner) -> Vec<SessionStart> {
+    owner
+        .updates
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|(_, _, update)| match update {
+            Update::Session { session } => Some(session.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn system_prompt(text: &str) -> Value {
+    json!({"mode":"append","content":[{"type":"text","text":text}]})
+}
+
+fn audited<'a>(rows: &'a [Value], key: &str) -> Vec<&'a Value> {
+    rows.iter().filter_map(|row| row.get(key)).collect()
+}
+
+/// The instructions never reach History: no reported update carries them.
+fn assert_no_instruction_output(owner: &FakeOwner) {
+    for (_, _, update) in owner.updates.lock().unwrap().iter() {
+        let text = serde_json::to_string(update).unwrap();
+        for marker in ["GUIDE-HEAD", "LAYER-BODY", "HANDOFF-LINE"] {
+            assert!(!text.contains(marker), "{text}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn advertised_system_prompt_carries_instructions_outside_the_prompt() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (owner, rows) = session_turn(
+            session_script(json!({"systemPrompt":true})),
+            json!({"mode":"handoff"}),
+        )
+        .await;
+        assert_eq!(
+            audited(&rows, "new_system_prompt"),
+            [&system_prompt("GUIDE-HEAD\n\nLAYER-BODY\n\nHANDOFF-LINE")]
+        );
+        assert_eq!(audited(&rows, "prompt_text"), [&json!("hello")]);
+        assert_eq!(
+            session_updates(&owner),
+            [SessionStart::Handoff {
+                id: "fake-session-1".into(),
+                cause: None
+            }]
+        );
+        // The session observation precedes every output update.
+        assert!(matches!(
+            owner.updates.lock().unwrap()[0].2,
+            Update::Session { .. }
+        ));
+        assert_no_instruction_output(&owner);
+        assert_eq!(
+            *owner.finishes.lock().unwrap(),
+            [("session-attempt".to_string(), Outcome::Completed)]
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn without_the_capability_a_new_session_prompt_carries_the_instructions() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (owner, rows) = session_turn(session_script(json!({})), json!({"mode":"fresh"})).await;
+        assert_eq!(audited(&rows, "new_system_prompt"), [&Value::Null]);
+        assert_eq!(
+            audited(&rows, "prompt_text"),
+            [&json!("GUIDE-HEAD\n\nLAYER-BODY\n\nHANDOFF-LINE\n\nhello")]
+        );
+        assert_eq!(
+            session_updates(&owner),
+            [SessionStart::Fresh {
+                id: "fake-session-1".into()
+            }]
+        );
+        assert_no_instruction_output(&owner);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn loaded_session_gets_no_instructions_again() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let script = session_script(json!({"systemPrompt":true, "savedSessionId":"saved"}));
+        let (owner, rows) = session_turn(script, json!({"mode":"continue","id":"saved"})).await;
+        assert_eq!(audited(&rows, "system_prompt"), [&json!(false)]);
+        assert!(audited(&rows, "new_system_prompt").is_empty());
+        assert_eq!(audited(&rows, "prompt_text"), [&json!("hello")]);
+        assert_eq!(
+            session_updates(&owner),
+            [SessionStart::Loaded { id: "saved".into() }]
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn typed_not_found_or_missing_load_hands_off_in_the_same_turn() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        for extra in [
+            json!({"systemPrompt":true}),
+            json!({"systemPrompt":true, "loadSession":false}),
+        ] {
+            let load = extra["loadSession"] != false;
+            let (owner, rows) = session_turn(
+                session_script(extra),
+                json!({"mode":"continue","id":"gone"}),
+            )
+            .await;
+            assert_eq!(audited(&rows, "load_session").len(), usize::from(load));
+            assert_eq!(
+                audited(&rows, "new_system_prompt"),
+                [&system_prompt("GUIDE-HEAD\n\nLAYER-BODY\n\nHANDOFF-LINE")]
+            );
+            assert_eq!(audited(&rows, "prompt_text"), [&json!("hello")]);
+            assert_eq!(
+                session_updates(&owner),
+                [SessionStart::Handoff {
+                    id: "fake-session-1".into(),
+                    cause: Some(ResumeUnavailable::NotFound)
+                }]
+            );
+            assert_eq!(
+                *owner.finishes.lock().unwrap(),
+                [("session-attempt".to_string(), Outcome::Completed)]
+            );
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn ambiguous_load_failure_neither_replaces_nor_prompts() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let script = session_script(json!({"systemPrompt":true, "ambiguousLoad":true}));
+        let (owner, rows) = session_turn(script, json!({"mode":"continue","id":"saved"})).await;
+        assert_eq!(audited(&rows, "load_session").len(), 1);
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row["method"] == "session/new" || row["method"] == "session/prompt")
+        );
+        assert!(session_updates(&owner).is_empty());
+        assert_eq!(
+            *owner.failure_reasons.lock().unwrap(),
+            [Some(FailureReason::SessionResumeFailed)]
+        );
+        assert_eq!(
+            *owner.finishes.lock().unwrap(),
+            [("session-attempt".to_string(), Outcome::Failed)]
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn session_update_matches_the_core_wire() {
+    let update = Update::Session {
+        session: SessionStart::Handoff {
+            id: "new".into(),
+            cause: Some(ResumeUnavailable::NotFound),
+        },
+    };
+    assert_eq!(
+        serde_json::to_value(&update).unwrap(),
+        json!({"kind":"session","session":{"start":"handoff","id":"new","cause":"not_found"}})
+    );
+    let update = Update::Session {
+        session: SessionStart::Handoff {
+            id: "new".into(),
+            cause: None,
+        },
+    };
+    assert_eq!(
+        serde_json::to_value(&update).unwrap(),
+        json!({"kind":"session","session":{"start":"handoff","id":"new"}})
+    );
+    assert_eq!(
+        serde_json::to_value(FailureReason::SessionResumeFailed).unwrap(),
+        json!("session_resume_failed")
     );
 }

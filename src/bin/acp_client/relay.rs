@@ -18,7 +18,7 @@ use tokio::{
 };
 
 // Keep this in sync with the Core revision pinned for the ACP client.
-const PROTOCOL_VERSION: u32 = 123;
+const PROTOCOL_VERSION: u32 = 125;
 const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Serialize)]
@@ -403,16 +403,13 @@ impl HandlerClient for Client {
         operation: Option<&str>,
         attempt: &str,
         outcome: Outcome,
-        session: Option<String>,
         failure_reason: Option<FailureReason>,
         observation: FinishObservation,
     ) -> io::Result<FinishReply> {
-        let mut args = json!({"handler":self.key,"attempt_id":attempt,"outcome":outcome,"backend_session":session});
+        // Core binds the session at the session append; Finish carries no session fields.
+        let mut args = json!({"handler":self.key,"attempt_id":attempt,"outcome":outcome});
         if let Some(reason) = failure_reason {
             args["failure_reason"] = json!(reason);
-        }
-        if observation.session_started_fresh {
-            args["session_started_fresh"] = json!(true);
         }
         if let Some(usage) = observation.usage {
             args["usage"] = json!(usage);
@@ -594,6 +591,7 @@ for line in sys.stdin:
     assert 'input_tokens' not in usage, args
     assert 'total_tokens' not in usage and 'total_tokens' not in args, args
     assert 'cost' not in usage and 'cost' not in args, args
+    assert 'backend_session' not in args and 'session_started_fresh' not in args, args
     print(json.dumps(dict(ok=True, protocol_version=req['protocol_version'],
         operation_id='fixture.0:'+req['operation_id'], result=dict(kind='reported'))), flush=True)
 "#,
@@ -603,7 +601,6 @@ for line in sys.stdin:
                     None,
                     "attempt-with-usage",
                     Outcome::Completed,
-                    None,
                     None,
                     FinishObservation {
                         usage: observation.usage,
@@ -683,7 +680,7 @@ else:
         operation_id='fixture.0:'+request['operation_id'], result=dict(kind='timeout'))), flush=True)
 "#)?;
             let grant = serde_json::from_value(json!({"attempt_id":"fixture","thread_id":"thread",
-                "run_id":"run","turn_id":"turn","cwd":directory.path(),"input":[],"attachments":[]}))?;
+                "run_id":"run","turn_id":"turn","cwd":directory.path(),"session":{"mode":"fresh"},"input":[],"attachments":[]}))?;
             let error = client.issue_process(&grant).await.err().expect("missing reply");
             let lost = error.get_ref().unwrap().downcast_ref::<LaunchReplyUnresolved>().unwrap();
             let seen: [String; 2] = serde_json::from_slice(&std::fs::read(directory.path().join("seen"))?)?;
@@ -721,11 +718,52 @@ for line in sys.stdin:
             let lost = client.finish_check(None, "check", CheckReport::Reply { received_reply: true }).await.unwrap_err();
             assert_eq!(lost.kind(), io::ErrorKind::UnexpectedEof);
             assert_eq!(client.append(None, "later", Update::Text { delta: "answer".into() }).await?, AppendReply::Accepted);
-            assert_eq!(client.finish(None, "later", Outcome::Completed, None, None, FinishObservation::default()).await?, FinishReply::Reported);
+            assert_eq!(client.finish(None, "later", Outcome::Completed, None, FinishObservation::default()).await?, FinishReply::Reported);
             client.writes.into_inner().retire().await?;
             assert_eq!(std::fs::read_to_string(directory.path().join("seen"))?.lines().filter(|cmd| *cmd == "agent.check.finish").count(), 1);
             Ok(())
         }).await?
+    }
+
+    #[tokio::test]
+    async fn session_append_and_finish_match_the_core_wire() -> io::Result<()> {
+        use shellboy_cgi::acp_client::handler::{ResumeUnavailable, SessionStart};
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let directory = tempfile::tempdir()?;
+            let client = Client::scripted(
+                directory.path(),
+                r#"
+import json, sys
+seen = []
+for line in sys.stdin:
+    req = json.loads(line)
+    args = req['args']
+    seen.append(req['command'])
+    if req['command'] == 'agent.turn.append':
+        assert args['update'] == {'kind': 'session', 'session': {'start': 'handoff', 'id': 'replacement', 'cause': 'not_found'}}, args
+        result = {'kind': 'accepted'}
+    else:
+        assert seen == ['agent.turn.append', 'agent.turn.finish'], seen
+        assert sorted(args) == ['attempt_id', 'handler', 'outcome'], args
+        result = {'kind': 'reported'}
+    print(json.dumps(dict(ok=True, protocol_version=req['protocol_version'],
+        operation_id='fixture.0:'+req['operation_id'], result=result)), flush=True)
+"#,
+            )?;
+            let session = SessionStart::Handoff {
+                id: "replacement".into(),
+                cause: Some(ResumeUnavailable::NotFound),
+            };
+            let appended = client.append(None, "attempt", Update::Session { session }).await;
+            let finished = client
+                .finish(None, "attempt", Outcome::Completed, None, FinishObservation::default())
+                .await;
+            client.shutdown().await?;
+            assert_eq!(appended?, AppendReply::Accepted);
+            assert_eq!(finished?, FinishReply::Reported);
+            Ok(())
+        })
+        .await?
     }
 }
 

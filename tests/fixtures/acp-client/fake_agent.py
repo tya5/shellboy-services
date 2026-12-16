@@ -21,8 +21,11 @@ def result(request, **value):
     emit(id=request, result=value)
 
 
-def error(request, code, message):
-    emit(id=request, error={"code": code, "message": message})
+def error(request, code, message, data=None):
+    body = {"code": code, "message": message}
+    if data is not None:
+        body["data"] = data
+    emit(id=request, error=body)
 
 
 def update(session, content):
@@ -203,6 +206,8 @@ class Agent:
                 air = params["clientCapabilities"]["_meta"]["jetbrains"]["air"]
                 assert air["version"] == 1 and "asyncTasks" in air["capabilities"]
             capabilities = {"loadSession": self.script.get("loadSession", True), "sessionCapabilities": {"delete": {}}}
+            if self.script.get("systemPrompt"):
+                capabilities["sessionCapabilities"]["systemPrompt"] = {}
             if "authStatus" in self.script:
                 capabilities["auth"] = {"status": {}}
             result(request, protocolVersion=1, agentCapabilities=capabilities,
@@ -219,6 +224,8 @@ class Agent:
                 return
             result(request, **self.script["authStatus"])
         elif method == "session/new":
+            if self.script.get("auditSessions"):
+                audit({"new_system_prompt": params.get("systemPrompt")})
             self.serial += 1
             session = "s" * (900 * 1024) if self.script.get("blockCleanupWrite") else f"fake-session-{self.serial}"
             self.sessions[session] = "fake-small"
@@ -239,9 +246,13 @@ class Agent:
                 else:
                     result(request)
         elif method == "session/load":
-            audit({"load_session": session, "thread": os.environ.get(THREAD_ENV)})
-            if not session or (session not in self.sessions and session != self.script.get("savedSessionId")):
-                error(request, -32602, "Unknown saved session")
+            audit({"load_session": session, "thread": os.environ.get(THREAD_ENV),
+                   "system_prompt": "systemPrompt" in params})
+            if self.script.get("ambiguousLoad"):
+                error(request, -32603, "Query closed before response received")
+            elif not session or (session not in self.sessions and session != self.script.get("savedSessionId")):
+                # ACP v1 "Unknown sessions": -32002 naming the requested ID.
+                error(request, -32002, "Resource not found", {"sessionId": session})
             elif session in self.active:
                 error(request, -32602, "Session has an active prompt")
             else:
@@ -285,6 +296,8 @@ class Agent:
                 error(request, -32602, "Expected text prompt")
                 return
             text = "".join(block["text"] for block in blocks)
+            if self.script.get("auditSessions"):
+                audit({"prompt_text": text})
             if gate_path := self.script.get("replyReminderGate"):
                 is_reminder = any(
                     part.startswith("Shellboy event v1: ")

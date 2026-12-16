@@ -8,7 +8,10 @@ launch environment (including Thread identity and any owner endpoint or PATH);
 the transport does not supply credentials, mint identity, or start a shell.
 `Agent::open` initializes ACP v1, then creates or explicitly loads one session.
 Load replay is discarded rather than reported as a new prompt's output. An
-unsupported or refused load is an error, not an implicit new session.
+unsupported or refused load is an error, not an implicit new session. The
+Thread runtime alone may replace a saved session, and only when it is
+definitely unavailable: no `loadSession`, or `-32002` whose `data.sessionId`
+is the requested ID. Agent error replies keep only the code and that ID.
 
 The caller may hold follow-ups, but `start_next` does not enqueue a prompt until
 the prior prompt has settled. Cancellation retires a wholly unsent prompt
@@ -56,9 +59,17 @@ Offline tests use the scripted Python agent in `tests/fixtures/acp-client`.
 ## Core-side handler boundary
 
 `handler::HandlerClient` is the injected owner boundary. Its typed bodies mirror
-Core's step-one operations, not the pending CLI relay envelope. The runtime
-reuses the same native child and session for later grants with the same Thread
-and cwd. It uses the handler's current claim for appends and Finish, not the
+Core's step-one operations, not the pending CLI relay envelope. The grant's
+`session` mode (`continue`, `fresh`, `handoff`) selects load or new. Before the
+first prompt the runtime appends one `session` update (`loaded`, `fresh`, or
+`handoff` with optional `not_found`); a session Core did not accept is retired.
+Finish carries no session fields. The grant's `instructions` (head and optional
+handoff line) go only to a new session: as an ACP `systemPrompt` append when
+the agent advertises `sessionCapabilities.systemPrompt`, otherwise before the
+first prompt's text. They are never sent on load or reported as output. The
+runtime reuses the same native child and session for later grants with the
+same Thread and cwd while Core continues that session; a grant naming another
+or no session retires the live one first. It uses the handler's current claim for appends and Finish, not the
 child's launch origin. Until Core #674, that inherited origin is revoked when
 the issuing attempt retires; later Shellboy CLI calls from the child are refused.
 
@@ -76,7 +87,7 @@ long wait cannot block a write on the other child. Each reply must match the
 protocol and operation ID; malformed or ambiguous replies close the lane,
 without replaying the command or forwarding raw frames to logs. There is no
 Core crate dependency. The ACP subprocess gets a filtered environment, not the
-relay key. This task checkpoint targets protocol 100 at Core `896a18e`.
+relay key. This checkout targets protocol 125 at Core `7f787e6`.
 
 For an offline smoke test on Unix, build `shellboy-acp-client` with
 `--features acp-smoke-witness` and pass it and the exact Core binary to
@@ -86,8 +97,7 @@ external agent. It gates the fake agent's exact cancellation reply and checks
 that the replacement sees the supervisor's join record before `session/new`, checks
 Core's capability-based cwd admission, and checks saved session load and
 non-replay on owner restart. A peer that no longer advertises `loadSession`
-leaves the saved Thread in recovery without opening or prompting a substitute
-session. The abrupt restart witness observes the active
+hands the saved Thread off to a new session in the same Turn. The abrupt restart witness observes the active
 fake process, not every descendant or platform. There is no separate
 capability declaration at connect on this wire. Stage two, scoped origin,
 and approval/usage mapping are not implemented here.
