@@ -1,10 +1,13 @@
 //! One native ACP session per Thread; the coordinator owns settlement and routing.
 
 use super::{
-    CoreRefusal, FailureReason, FinishReply, HandlerClient, Outcome, TurnGrant, drive_prompt,
-    refuse_turn, refuse_turn_with_reason,
+    AppendRefused, CoreRefusal, FailureReason, FinishReply, HandlerClient, Outcome,
+    ResumeUnavailable, SessionGrant, SessionStart, TurnGrant, Update, check_append_attempt,
+    drive_prompt, refuse_turn, refuse_turn_with_reason,
 };
-use crate::acp_client::{Agent, Launch, PermissionPolicy, SelectionRefused};
+use crate::acp_client::{
+    Agent, Launch, PermissionPolicy, SelectionRefused, SessionRequest, SessionStartup,
+};
 use std::{ffi::OsString, io, path::PathBuf, sync::Arc};
 use tokio::sync::{oneshot, watch};
 
@@ -71,18 +74,41 @@ pub async fn turn(
         return Ok(session);
     };
     if let Some(session) = session {
-        if session.cwd != grant.cwd
-            || grant
-                .backend_session
-                .as_ref()
-                .is_some_and(|id| id != &session.agent.session_id)
-        {
+        if session.cwd != grant.cwd {
             refuse_turn(&*owner, &grant.attempt_id).await?;
             return Ok(Some(session));
         }
-        // The original launch credential stays revoked; only this handler claim
-        // can authorize appends and Finish for the new prompt.
-        return run_prompt(&*owner, grant, session, prompt, false, &mut cancel).await;
+        if grant.session
+            == (SessionGrant::Continue {
+                id: session.agent.session_id.clone(),
+            })
+        {
+            let start = SessionStart::Loaded {
+                id: session.agent.session_id.clone(),
+            };
+            match report_session(&*owner, &grant.attempt_id, start).await {
+                Ok(Reported::Accepted) => {}
+                Ok(Reported::Cancelled) => {
+                    refuse_turn(&*owner, &grant.attempt_id).await?;
+                    return Ok(Some(session));
+                }
+                Ok(Reported::Refused) => {
+                    session.shutdown().await?;
+                    refuse_turn(&*owner, &grant.attempt_id).await?;
+                    return Ok(None);
+                }
+                Err(error) => {
+                    session.shutdown().await?;
+                    return Err(error);
+                }
+            }
+            // The original launch credential stays revoked; only this handler claim
+            // can authorize appends and Finish for the new prompt.
+            return run_prompt(&*owner, grant, session, prompt, false, &mut cancel).await;
+        }
+        // Core no longer names this live session for the Thread (for example
+        // after a session reset). Retire it and open what the grant asks for.
+        session.shutdown().await?;
     }
     let reserved = [
         "SHELLBOY_AGENT_HANDLER_TOKEN",
@@ -141,16 +167,24 @@ pub async fn turn(
     );
     let exit_owner = Arc::clone(&owner);
     let exit_launch = launch_id.clone();
+    let instructions = grant.instructions.text();
+    let request = SessionRequest {
+        saved: match &grant.session {
+            SessionGrant::Continue { id } => Some(id.as_str()),
+            SessionGrant::Fresh | SessionGrant::Handoff => None,
+        },
+        instructions: instructions.as_deref(),
+        replace_unavailable: true,
+    };
     let agent = Agent::open_with_exit(
         Launch::new(&config.argv, &env),
         &grant.cwd,
-        grant.backend_session.as_deref(),
+        request,
         PermissionPolicy::Ask,
         async {
             let _ = (&mut cancel).await;
         },
         async move { exit_owner.retire_process(&exit_launch).await },
-        true,
     )
     .await;
     let (session, startup) = match agent {
@@ -171,7 +205,7 @@ pub async fn turn(
                     .cause
                     .get_ref()
                     .is_some_and(|cause| cause.is::<super::super::SavedSessionLoadFailed>())
-                    .then_some(FailureReason::SavedSessionLoadFailed),
+                    .then_some(FailureReason::SessionResumeFailed),
                 None => {
                     owner.retire_process(&launch_id).await?;
                     None
@@ -181,21 +215,79 @@ pub async fn turn(
             return Ok(None);
         }
     };
-    let prompt = match startup {
-        super::super::SessionStartup::Loaded => prompt,
-        super::super::SessionStartup::Fresh => {
-            with_instructions(grant.instructions.as_ref(), prompt)
+    let id = session.agent.session_id.clone();
+    let start = match (startup, &grant.session) {
+        (SessionStartup::Loaded, _) => SessionStart::Loaded { id },
+        (SessionStartup::New { replaced: true, .. }, _) => SessionStart::Handoff {
+            id,
+            cause: Some(ResumeUnavailable::NotFound),
+        },
+        (SessionStartup::New { .. }, SessionGrant::Handoff) => {
+            SessionStart::Handoff { id, cause: None }
         }
+        (SessionStartup::New { .. }, _) => SessionStart::Fresh { id },
     };
-    run_prompt(
-        &*owner,
-        grant,
-        session,
-        prompt,
-        matches!(startup, super::super::SessionStartup::Fresh),
-        &mut cancel,
-    )
-    .await
+    // Core binds the session before the first prompt. A session it did not
+    // bind is retired rather than kept for a later grant.
+    match report_session(&*owner, &grant.attempt_id, start).await {
+        Ok(Reported::Accepted) => {}
+        Ok(Reported::Cancelled | Reported::Refused) => {
+            session.shutdown().await?;
+            refuse_turn(&*owner, &grant.attempt_id).await?;
+            return Ok(None);
+        }
+        Err(error) => {
+            session.shutdown().await?;
+            return Err(error);
+        }
+    }
+    let prompt = match (startup, instructions) {
+        // Without the ACP systemPrompt capability, the first prompt of a new
+        // session carries the instructions instead. A loaded session never does.
+        (
+            SessionStartup::New {
+                system_prompt: false,
+                ..
+            },
+            Some(instructions),
+        ) => format!("{instructions}\n\n{prompt}"),
+        _ => prompt,
+    };
+    let new = matches!(startup, SessionStartup::New { .. });
+    run_prompt(&*owner, grant, session, prompt, new, &mut cancel).await
+}
+
+enum Reported {
+    Accepted,
+    Cancelled,
+    Refused,
+}
+
+/// One session observation per claim. A definite refusal fails only this
+/// Turn; an uncertain append is never resent.
+async fn report_session(
+    owner: &impl HandlerClient,
+    attempt: &str,
+    session: SessionStart,
+) -> io::Result<Reported> {
+    match owner
+        .append(None, attempt, Update::Session { session })
+        .await
+    {
+        Ok(reply) => Ok(if check_append_attempt(reply, attempt)? {
+            Reported::Cancelled
+        } else {
+            Reported::Accepted
+        }),
+        Err(error)
+            if error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<AppendRefused>()) =>
+        {
+            Ok(Reported::Refused)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 async fn run_prompt(
@@ -247,7 +339,7 @@ async fn run_prompt(
             return Ok(None);
         }
     }
-    let result = drive_prompt(owner, &mut session.agent, &grant.attempt_id, fresh, async {
+    let result = drive_prompt(owner, &mut session.agent, &grant.attempt_id, async {
         let _ = (&mut *cancel).await;
     })
     .await;
@@ -275,21 +367,6 @@ async fn run_prompt(
             }
         }
     }
-}
-
-fn with_instructions(instructions: Option<&serde_json::Value>, prompt: String) -> String {
-    let mut parts = Vec::new();
-    if let Some(head) = instructions {
-        parts.extend(head["preamble"].as_str());
-        for key in ["extra", "components"] {
-            if let Some(layers) = head[key].as_array() {
-                parts.extend(layers.iter().filter_map(|layer| layer["body"].as_str()));
-            }
-        }
-        parts.extend(head["local"].as_str());
-    }
-    parts.push(&prompt);
-    parts.join("\n\n")
 }
 
 fn text_prompt(grant: &TurnGrant) -> Option<String> {

@@ -55,13 +55,52 @@ pub struct TurnGrant {
     pub run_id: String,
     pub turn_id: String,
     pub cwd: PathBuf,
-    pub backend_session: Option<String>,
-    pub instructions: Option<Value>,
+    pub session: SessionGrant,
+    #[serde(default)]
+    pub instructions: Instructions,
     pub input: Vec<Value>,
     pub attachments: Vec<Value>,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub max_tokens: Option<u64>,
+}
+
+/// Core's session mode for the claim, derived from the Thread's saved reference.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum SessionGrant {
+    Continue { id: String },
+    Fresh,
+    Handoff,
+}
+
+/// The grant's separate instruction channel. It is delivered only when a new
+/// session is opened, never as prompt input on a loaded session.
+#[derive(Debug, Default, Deserialize)]
+pub struct Instructions {
+    #[serde(default)]
+    pub head: Option<Value>,
+    #[serde(default)]
+    pub handoff_line: Option<String>,
+}
+
+impl Instructions {
+    /// The captured head's layers in order, then the handoff line if any.
+    pub fn text(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(head) = &self.head {
+            parts.extend(head["preamble"].as_str());
+            for key in ["extra", "components"] {
+                if let Some(layers) = head[key].as_array() {
+                    parts.extend(layers.iter().filter_map(|layer| layer["body"].as_str()));
+                }
+            }
+            parts.extend(head["local"].as_str());
+        }
+        parts.extend(self.handoff_line.as_deref());
+        parts.retain(|part| !part.is_empty());
+        (!parts.is_empty()).then(|| parts.join("\n\n"))
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize)]
@@ -145,7 +184,7 @@ impl std::error::Error for AppendRefused {}
 #[serde(rename_all = "snake_case")]
 pub enum FailureReason {
     SelectionRefused,
-    SavedSessionLoadFailed,
+    SessionResumeFailed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -159,7 +198,6 @@ pub struct ReportedSelection {
 #[derive(Clone, Debug, Default)]
 pub struct FinishObservation {
     pub usage: Option<AttemptUsage>,
-    pub session_started_fresh: bool,
     pub reported_selection: Option<ReportedSelection>,
 }
 
@@ -186,7 +224,6 @@ pub trait HandlerClient {
         operation: Option<&str>,
         attempt: &str,
         outcome: Outcome,
-        session: Option<String>,
         failure_reason: Option<FailureReason>,
         observation: FinishObservation,
     ) -> impl Future<Output = io::Result<FinishReply>> + Send;
@@ -203,6 +240,10 @@ pub trait HandlerClient {
 #[derive(Debug, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Update {
+    /// How the handler opened the granted session, before its first prompt.
+    Session {
+        session: SessionStart,
+    },
     Text {
         delta: String,
     },
@@ -215,6 +256,28 @@ pub enum Update {
         call_id: String,
         output: String,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "start", rename_all = "snake_case")]
+pub enum SessionStart {
+    Loaded {
+        id: String,
+    },
+    Fresh {
+        id: String,
+    },
+    Handoff {
+        id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cause: Option<ResumeUnavailable>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResumeUnavailable {
+    NotFound,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -501,7 +564,6 @@ async fn refuse_turn_with_reason(
             None,
             attempt,
             Outcome::Failed,
-            None,
             reason,
             FinishObservation::default(),
         )
@@ -514,7 +576,6 @@ async fn refuse_turn_with_reason(
                     None,
                     attempt,
                     Outcome::Cancelled,
-                    None,
                     None,
                     FinishObservation::default(),
                 )
@@ -570,19 +631,18 @@ pub async fn run_prompt(
     if !agent.start_next().await? {
         return Err(io::Error::other("Agent prompt did not start"));
     }
-    drive_prompt(owner, agent, attempt, false, cancel).await
+    drive_prompt(owner, agent, attempt, cancel).await
 }
 
 async fn drive_prompt(
     owner: &impl HandlerClient,
     agent: &mut Agent,
     attempt: &str,
-    fresh: bool,
     cancel: impl Future<Output = ()>,
 ) -> io::Result<(FinishReply, Outcome)> {
     let mut cancel = std::pin::pin!(cancel);
     let mut tools = ToolProjection::default();
-    let (reason, mut observation) = 'prompt: loop {
+    let (reason, observation) = 'prompt: loop {
         let event = tokio::select! {
             biased;
             () = &mut cancel => {
@@ -649,32 +709,15 @@ async fn drive_prompt(
         "end_turn" => Outcome::Completed,
         _ => Outcome::Failed,
     };
-    observation.session_started_fresh = fresh && outcome == Outcome::Completed;
-    let session = Some(agent.session_id.clone());
     let mut receipt = owner
-        .finish(
-            None,
-            attempt,
-            outcome,
-            session.clone(),
-            None,
-            observation.clone(),
-        )
+        .finish(None, attempt, outcome, None, observation.clone())
         .await?;
     if matches!(&receipt, FinishReply::Cancelled { attempt_id } if attempt_id == attempt)
         && outcome != Outcome::Cancelled
     {
         // The prior receipt explicitly fenced completion, not an ambiguous send.
-        observation.session_started_fresh = false;
         receipt = owner
-            .finish(
-                None,
-                attempt,
-                Outcome::Cancelled,
-                session,
-                None,
-                observation,
-            )
+            .finish(None, attempt, Outcome::Cancelled, None, observation)
             .await?;
     }
     if matches!(&receipt, FinishReply::Cancelled { attempt_id } if attempt_id != attempt) {

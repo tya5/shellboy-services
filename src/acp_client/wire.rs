@@ -379,10 +379,47 @@ async fn failed_termination_request_still_joins_the_natural_exit() {
     .unwrap();
 }
 
+/// An agent's JSON-RPC error reply. Only the code and the ACP `data.sessionId`
+/// are kept; the message is vendor text that is never interpreted.
+#[derive(Debug)]
+pub(super) struct AgentRefusal {
+    pub(super) code: Option<i64>,
+    pub(super) session_id: Option<String>,
+}
+
+impl AgentRefusal {
+    /// ACP `-32002` (Resource not found) naming exactly the requested session.
+    pub(super) fn session_not_found(error: &io::Error, requested: &str) -> bool {
+        error
+            .get_ref()
+            .and_then(|cause| cause.downcast_ref::<Self>())
+            .is_some_and(|refusal| {
+                refusal.code == Some(-32002) && refusal.session_id.as_deref() == Some(requested)
+            })
+    }
+}
+
+impl std::fmt::Display for AgentRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.code {
+            Some(code) => write!(f, "Agent refused request ({code})"),
+            None => f.write_str("Agent refused request"),
+        }
+    }
+}
+
+impl std::error::Error for AgentRefusal {}
+
 pub(super) fn response(frame: &Value, id: u64) -> Option<io::Result<&Value>> {
     (frame.get("method").is_none() && frame["id"].as_u64() == Some(id)).then(|| {
-        if frame.get("error").is_some() {
-            Err(invalid("Agent refused request"))
+        if let Some(error) = frame.get("error") {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                AgentRefusal {
+                    code: error["code"].as_i64(),
+                    session_id: error["data"]["sessionId"].as_str().map(str::to_owned),
+                },
+            ))
         } else {
             frame
                 .get("result")

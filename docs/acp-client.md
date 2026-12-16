@@ -8,9 +8,9 @@ ACP agent to editors such as Zed.
 ## Install and configure
 
 The [Services v0.10.0 release](release-v0.10.0.md) pairs with Core v0.28.0
-(native IPC 123). The [Core pin](../.github/acp-core-pin.txt)
-identifies the Core build tested with this source checkout. Update Core and
-Services together.
+(native IPC 123). This source checkout pairs with Core main commit
+`7f787e6` (native IPC 125), named by the [Core pin](../.github/acp-core-pin.txt);
+it does not work with Core v0.28.0. Update Core and Services together.
 
 From the Services source checkout:
 
@@ -58,10 +58,21 @@ inherited API key over its subscription login.
 - Image content in a tool result is never forwarded as base64. History holds
   a placeholder with the kind, media type and decoded byte size instead.
 - Later Turns reuse the live ACP process and session for the same Thread and
-  working directory. When a replacement process is needed, the handler loads
-  the exact saved session if the agent supports `loadSession`; otherwise it
-  starts a fresh session without replaying History. A failed load is not
-  replaced with a new session, and an uncertain prompt is never replayed.
+  working directory. Core says which session to use: continue a saved one,
+  start fresh, or hand off from earlier History. When a replacement process is
+  needed for a saved session, the handler loads it with `session/load`.
+- If the agent cannot resume that session, the handler hands off to a new one
+  in the same Turn. "Cannot resume" means the agent does not advertise
+  `loadSession`, or it answers the load with ACP `-32002` (Resource not found)
+  and a `data.sessionId` equal to the requested ID. Any other load failure
+  fails the Turn with `session_resume_failed`. No replacement session is
+  opened and no prompt is sent; the person can reset the Thread's agent
+  session to start from its History. An uncertain prompt is never replayed.
+- After opening the session and before its first prompt, the handler reports
+  how it started (`loaded`, `fresh`, or `handoff`, with `not_found` when a
+  saved session was unavailable). Core saves the session reference then and
+  shows a History notice for every fresh start and handoff. Finish carries no
+  session fields.
 - Thread model and effort are requests, not guarantees about what runs. If
   the request differs from the last value the session reported, the client
   waits for the setter reply before prompting. An explicit setter refusal
@@ -70,11 +81,16 @@ inherited API key over its subscription login.
 - Choose the working directory when creating the Thread. An ACP session cannot
   change cwd in place (`cwd_change=false`). The client does not reopen a session
   to work around a refused edit.
-- The client includes the Shellboy Guide and available Thread instructions in
-  the first prompt of a new session, not again on load. They are prompt text,
-  not a provider system-prompt override. A `system_prompt` connection setting
-  is not supported; native agent-specific options, if any, belong to the
-  agent's own configuration. The current client also refuses attachments,
+- Core's first-session instructions (the Shellboy Agent Guide and the Thread's
+  instruction layers, plus the line to page History on a handoff) are given
+  only when the handler creates a new session, never on load. If the agent
+  advertises `sessionCapabilities.systemPrompt`, the handler sends them as the
+  ACP `systemPrompt` in `append` mode on `session/new`, so they are added to
+  the agent's own instructions and are not part of the prompt. It never uses
+  `override`. Otherwise they are placed before the first prompt's text. In
+  both cases they never enter Shellboy History. A `system_prompt` connection
+  setting is not supported; native agent-specific options, if any, belong to
+  the agent's own configuration. The current client also refuses attachments,
   non-text prompt input, and unsupported model, effort, and token settings.
 
 ## Check the connection
@@ -89,8 +105,8 @@ inherited API key over its subscription login.
    runs out of time waiting for auth status, the catalogue is still returned
    with auth unknown. Owner shutdown cancels the check. Resume is
    reported only if the agent advertises
-   `loadSession`. If resume is unavailable, a replacement process starts a
-   fresh session; this does not prevent reuse of a live session. A pass is not proof that the agent can answer.
+   `loadSession`. If resume is unavailable, a replacement process hands off to
+   a new session; this does not prevent reuse of a live session. A pass is not proof that the agent can answer.
 2. **Try a reply** is an explicit `shellboy connection test --connection
    local_agent --try-reply`. It sends one small owner-provided prompt in a new,
    disposable session outside Thread History. It may consume provider quota.

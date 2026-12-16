@@ -56,6 +56,13 @@ impl Fixture {
         }
     }
 
+    pub(super) fn command(&self) -> handler::runtime::AgentCommand {
+        handler::runtime::AgentCommand {
+            argv: self.argv.clone(),
+            env: self.env.clone(),
+        }
+    }
+
     async fn open(&self, saved: Option<&str>, policy: PermissionPolicy) -> Agent {
         Agent::open(self.launch(), &self.cwd, saved, policy, pending())
             .await

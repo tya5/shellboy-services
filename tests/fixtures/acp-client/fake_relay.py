@@ -22,6 +22,8 @@ for line in sys.stdin.buffer:
         "run_id": "run",
         "turn_id": "turn",
         "cwd": paths.pop(operation),
+        "session": {"mode": "fresh"},
+        "instructions": {"head": None, "handoff_line": None},
         "input": [],
         "attachments": [],
     }
