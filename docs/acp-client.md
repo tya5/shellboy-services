@@ -57,12 +57,11 @@ inherited API key over its subscription login.
   or grant permission requests without owner authority.
 - Image content in a tool result is never forwarded as base64. History holds
   a placeholder with the kind, media type and decoded byte size instead.
-- Each delegated Turn launches a native ACP process with that Turn's Core
-  origin, after joining the previous child. Continuity requires `loadSession`:
-  the handler loads the exact saved session when supported. If the agent does
-  not advertise `loadSession`, each Turn starts a fresh session, with no
-  History replay. A failed load is not replaced with a new session, and an
-  uncertain prompt is never replayed.
+- Later Turns reuse the live ACP process and session for the same Thread and
+  working directory. When a replacement process is needed, the handler loads
+  the exact saved session if the agent supports `loadSession`; otherwise it
+  starts a fresh session without replaying History. A failed load is not
+  replaced with a new session, and an uncertain prompt is never replayed.
 - Thread model and effort are requests, not guarantees about what runs. If
   the request differs from the last value the session reported, the client
   waits for the setter reply before prompting. An explicit setter refusal
@@ -90,8 +89,8 @@ inherited API key over its subscription login.
    runs out of time waiting for auth status, the catalogue is still returned
    with auth unknown. Owner shutdown cancels the check. Resume is
    reported only if the agent advertises
-   `loadSession`. If resume is unavailable, Turns start fresh rather than
-   continuing the prior agent session. A pass is not proof that the agent can answer.
+   `loadSession`. If resume is unavailable, a replacement process starts a
+   fresh session; this does not prevent reuse of a live session. A pass is not proof that the agent can answer.
 2. **Try a reply** is an explicit `shellboy connection test --connection
    local_agent --try-reply`. It sends one small owner-provided prompt in a new,
    disposable session outside Thread History. It may consume provider quota.
