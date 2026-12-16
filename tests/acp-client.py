@@ -897,6 +897,7 @@ for line in sys.stdin:
                      json.dumps([dict(type='turn_completed', turn_id=stopped)]))
         assert result['status'] == 'satisfied', result
         assert cli('turn', 'get', '--turn', stopped)['state'] == 'stopped'
+        allow_stop_close.set()
         tx('session/resume', attach, 25)
         resumed = rx()
         assert resumed['id'] == 25 and 'result' in resumed, resumed
@@ -934,6 +935,7 @@ for line in sys.stdin:
                      json.dumps([dict(type='turn_completed', turn_id=slow)]))
         assert result['status'] == 'satisfied', result
         assert cli('turn', 'get', '--turn', slow)['state'] == 'stopped'
+        allow_slow_interrupt.set()
         session = question_session
 
         def open_form(prompt_id):
@@ -1050,6 +1052,8 @@ for line in sys.stdin:
 
         def queued_case(prompt_id, race):
             allow_queue.clear()
+            allow_dequeued.clear()
+            queued_model_started.clear()
             earlier = cli('message', 'send', '--thread', session, '--text', 'ACP queue blocker')['turn_id']
             saved, release_gate = arm(race)
             prompt(prompt_id, 'ACP queued fixture')
@@ -1073,6 +1077,7 @@ for line in sys.stdin:
                 wait_saved('turn_completed', 'turn_id', earlier)
             else:
                 assert cli('turn', 'get', '--turn', exact)['state'] == 'stopped'
+                allow_dequeued.set()
             return exact, message
 
         _, withdrawn = queued_case(43, 'withdrawal')

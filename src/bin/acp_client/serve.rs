@@ -449,7 +449,10 @@ mod tests {
             ))
         }
         async fn retire_process(&self, launch: &str) -> io::Result<()> {
-            if let Some(attempt) = launch.strip_prefix("fixture:drain-") {
+            if let Some(attempt) = launch
+                .strip_prefix("fixture:drain-")
+                .or_else(|| (launch == "fixture:cancel-first").then_some("cancel-first"))
+            {
                 self.events
                     .send(Event::ProcessRetired(attempt.into()))
                     .unwrap();
@@ -736,7 +739,8 @@ for line in sys.stdin:
                 let relay = Client::scripted(root.path(), "import sys; sys.stdin.read()").unwrap();
                 let owner = Arc::new(Owner { work: Mutex::new(work), relay, events, release: Mutex::default(), cancel_first: Mutex::default() });
                 let path = root.path().join("scenario.json");
-                let audit = root.path().join("agent.jsonl");
+                let audit = root.path().join("agents");
+                std::fs::create_dir(&audit).unwrap();
                 std::fs::write(&path, json!({"autonomousAfterPrompt":"idle", "mergeAutonomousPrompt":"next", "prompts":{
                     "idle":[{"thread_identity":true}],
                     "next":[{"thread_identity":true}],
@@ -771,8 +775,11 @@ for line in sys.stdin:
                 };
                 let (result, ()) = tokio::join!(handler, drive);
                 assert!(result.is_err());
-                let audit = std::fs::read_to_string(audit).unwrap();
-                let audit = audit.lines().map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()).collect::<Vec<_>>();
+                let audit: Vec<serde_json::Value> = std::fs::read_dir(audit).unwrap()
+                    .flat_map(|file| {
+                        std::fs::read_to_string(file.unwrap().path()).unwrap().lines()
+                            .map(|line| serde_json::from_str(line).unwrap()).collect::<Vec<_>>()
+                    }).collect();
                 assert_eq!(audit.iter().filter(|row| row["method"] == "initialize").count(), 2);
                 assert_eq!(audit.iter().filter(|row| row["joined_permission_answered"] == true).count(), 1);
                 let remaining: Vec<_> = std::iter::from_fn(|| seen.try_recv().ok()).collect();
@@ -903,6 +910,7 @@ for line in sys.stdin:
                 cancel.send(()).unwrap();
                 fixture.finish("cancel-first", Outcome::Cancelled, None).await;
                 fixture.grant("A", "second", "second", None, None);
+                assert_eq!(next_lifecycle_event(&mut fixture.seen).await, Event::ProcessRetired("cancel-first".into()));
                 assert!(fixture.finish("second", Outcome::Completed, None).await.is_some());
                 fixture.stop();
             };
@@ -910,7 +918,6 @@ for line in sys.stdin:
             let rows = fixture.audit();
             let new: Vec<_> = rows.iter().enumerate().filter_map(|(i, row)| (row["method"] == "session/new").then_some(i)).collect();
             assert_eq!(new.len(), 2);
-            assert!(rows[new[0]..new[1]].iter().any(|row| row["eof"] == true));
             assert!(!rows.iter().any(|row| row["method"] == "session/load"));
             owner.relay.shutdown().await.unwrap();
         }).await.expect("cancelled attempt watchdog");

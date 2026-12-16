@@ -4,6 +4,10 @@ version = "0.10.0"
 edition = "2024"
 license = "MIT"
 
+[features]
+# Opt-in instrumentation for the exact-Core relay smoke, not release binaries.
+acp-smoke-witness = []
+
 [dependencies]
 bytes = "1"
 base64 = "0.22"
