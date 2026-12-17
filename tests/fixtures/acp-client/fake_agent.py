@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import sys
 import time
+import uuid
 
 SCRIPT_ENV = "SHELLBOY_FAKE_ACP_SCRIPT"
 THREAD_ENV = "SHELLBOY_THREAD_ID"
@@ -246,6 +247,13 @@ class Agent:
                 audit({"new_system_prompt": params.get("systemPrompt")})
             self.serial += 1
             session = "s" * (900 * 1024) if self.script.get("blockCleanupWrite") else f"fake-session-{self.serial}"
+            if store := self.script.get("sessionStore"):
+                # ACP v1 session/new returns a unique ID; a persisted session stays
+                # loadable from any later process, as a real resumable agent's does.
+                session = f"fake-session-{uuid.uuid4().hex}"
+                with open(store, "a", encoding="utf-8") as stream:
+                    print(session, file=stream)
+                audit({"new_session": session, "thread": os.environ.get(THREAD_ENV)})
             self.sessions[session] = "fake-small"
             result(request, sessionId=session, configOptions=self.declarations(session))
             if self.script.get("blockCleanupWrite"):
@@ -268,7 +276,8 @@ class Agent:
                    "system_prompt": "systemPrompt" in params})
             if self.script.get("ambiguousLoad"):
                 error(request, -32603, "Query closed before response received")
-            elif not session or (session not in self.sessions and session != self.script.get("savedSessionId")):
+            elif not session or (session not in self.sessions and session != self.script.get("savedSessionId")
+                                 and session not in stored_sessions(self.script)):
                 # ACP v1 "Unknown sessions": -32002 naming the requested ID.
                 error(request, -32002, "Resource not found", {"sessionId": session})
             elif session in self.active:
@@ -359,6 +368,13 @@ class Agent:
                 sys.exit(0)
         else:
             error(request, -32601, "Unknown method")
+
+
+def stored_sessions(script):
+    store = script.get("sessionStore")
+    if not store or not Path(store).exists():
+        return set()
+    return set(Path(store).read_text(encoding="utf-8").split())
 
 
 def audit(entry):
