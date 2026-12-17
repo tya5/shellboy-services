@@ -165,13 +165,143 @@ fn decodes_published_work_tags() {
     );
 }
 
+/// Run recorded claude-agent-acp 0.109.1 update sequences and return the
+/// ToolCall/ToolResult updates Core would receive, in order.
+async fn recorded_tool_updates(updates: Value) -> Vec<Update> {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new("recorded").with_script(
+        &root.path().join("scenario.json"),
+        json!({"prompts":{"recorded":updates}}),
+    );
+    let owner = FakeOwner::default();
+    let mut agent = Agent::open(
+        fixture.launch(),
+        &fixture.cwd,
+        None,
+        PermissionPolicy::Ask,
+        pending(),
+    )
+    .await
+    .unwrap();
+    run_prompt(
+        &owner,
+        &mut agent,
+        "recorded-attempt",
+        "recorded".into(),
+        pending(),
+    )
+    .await
+    .unwrap();
+    assert!(agent.shutdown().await.unwrap().status.success());
+    owner
+        .updates
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .map(|(_, _, update)| update)
+        .filter(|update| matches!(update, Update::ToolCall { .. } | Update::ToolResult { .. }))
+        .collect()
+}
+
+fn call(id: &str, name: &str, arguments: Value) -> Update {
+    Update::ToolCall {
+        call_id: id.into(),
+        name: name.into(),
+        arguments: arguments.to_string(),
+    }
+}
+
+fn result(id: &str, output: &str) -> Update {
+    Update::ToolResult {
+        call_id: id.into(),
+        output: output.into(),
+    }
+}
+
+#[tokio::test]
+async fn recorded_bash_forwards_complete_input_under_the_stable_name() {
+    // tool_call carries the early "Terminal" title and an empty input, a partial
+    // refinement follows while streaming, then the complete input, then the result.
+    let sequence = recorded_tool_updates(json!([
+        {"update":{"sessionUpdate":"tool_call","toolCallId":"toolu_bash","title":"Terminal","kind":"execute","status":"pending","rawInput":{},"_meta":{"claudeCode":{"toolName":"Bash"}}}},
+        {"update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_bash","title":"ls -la","rawInput":{"command":"ls -la"},"_meta":{"claudeCode":{"toolName":"Bash"}}}},
+        {"update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_bash","title":"ls -la","kind":"execute","rawInput":{"command":"ls -la","description":"List files"},"_meta":{"claudeCode":{"toolName":"Bash"}}}},
+        {"update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_bash","status":"completed","rawOutput":"total 0","_meta":{"claudeCode":{"toolName":"Bash"}}}}
+    ])).await;
+    assert_eq!(
+        sequence,
+        [
+            call(
+                "toolu_bash",
+                "Bash",
+                json!({"command":"ls -la","description":"List files"})
+            ),
+            result("toolu_bash", "total 0"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn recorded_read_without_meta_falls_back_to_kind_not_the_spaced_title() {
+    let sequence = recorded_tool_updates(json!([
+        {"update":{"sessionUpdate":"tool_call","toolCallId":"toolu_read","title":"Read File","kind":"read","status":"pending","rawInput":{}}},
+        {"update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_read","title":"Read src/main.rs","rawInput":{"file_path":"/w/src/main.rs"}}},
+        {"update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_read","status":"completed","rawOutput":"fn main() {}"}}
+    ])).await;
+    assert_eq!(
+        sequence,
+        [
+            call("toolu_read", "read", json!({"file_path":"/w/src/main.rs"})),
+            result("toolu_read", "fn main() {}"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn recorded_edit_keeps_the_agent_name_over_kind() {
+    let input = json!({"file_path":"/w/a.txt","old_string":"a","new_string":"b"});
+    let sequence = recorded_tool_updates(json!([
+        {"update":{"sessionUpdate":"tool_call","toolCallId":"toolu_edit","title":"Edit","kind":"edit","status":"pending","rawInput":{},"_meta":{"claudeCode":{"toolName":"Edit"}}}},
+        {"update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_edit","rawInput":{"file_path":"/w/a.txt","old_string":"a"}}},
+        {"update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_edit","rawInput":input,"_meta":{"claudeCode":{"toolName":"Edit"}}}},
+        {"update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_edit","status":"in_progress"}},
+        {"update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_edit","status":"completed","content":"edited"}}
+    ])).await;
+    assert_eq!(
+        sequence,
+        [
+            call("toolu_edit", "Edit", input),
+            result("toolu_edit", "edited")
+        ]
+    );
+}
+
+#[tokio::test]
+async fn recorded_cancelled_call_is_declared_once_with_its_final_status() {
+    let sequence = recorded_tool_updates(json!([
+        {"update":{"sessionUpdate":"tool_call","toolCallId":"toolu_stopped","title":"Terminal","kind":"execute","status":"pending","rawInput":{},"_meta":{"claudeCode":{"toolName":"Bash"}}}},
+        {"update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_stopped","rawInput":{"command":"sleep 100"}}},
+        {"update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_stopped","status":"cancelled","content":"The turn was cancelled"}},
+        {"update":{"sessionUpdate":"tool_call","toolCallId":"toolu_never","title":"Read File","kind":"read","status":"pending","rawInput":{},"_meta":{"claudeCode":{"toolName":"Read"}}}}
+    ])).await;
+    assert_eq!(
+        sequence,
+        [
+            call("toolu_stopped", "Bash", json!({"command":"sleep 100"})),
+            result("toolu_stopped", "The turn was cancelled"),
+            // Never left pending before the turn ended: declared once, not dropped.
+            call("toolu_never", "Read", json!({})),
+        ]
+    );
+}
+
 #[tokio::test]
 async fn projects_one_declaration_and_one_terminal_result_per_tool() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let root = tempfile::tempdir().unwrap();
         let fixture = Fixture::new("tools").with_script(&root.path().join("scenario.json"), json!({
             "prompts":{"tools":[
-                {"update":{"sessionUpdate":"tool_call","toolCallId":"already","title":"Already done","status":"completed","rawOutput":"initial result"}},
+                {"update":{"sessionUpdate":"tool_call","toolCallId":"already","title":"Already done","kind":"other","status":"completed","rawOutput":"initial result"}},
                 {"update":{"sessionUpdate":"tool_call_update","toolCallId":"already","status":"completed","rawOutput":"replacement"}},
                 {"update":{"sessionUpdate":"tool_call","toolCallId":"later","title":"Still running","status":"pending"}},
                 {"update":{"sessionUpdate":"tool_call_update","toolCallId":"later","status":"completed","rawOutput":"later result"}},
@@ -184,7 +314,7 @@ async fn projects_one_declaration_and_one_terminal_result_per_tool() {
         assert!(agent.shutdown().await.unwrap().status.success());
         let updates = owner.updates.into_inner().unwrap();
         assert!(updates.iter().all(|(_, attempt, _)| attempt == "tool-attempt"));
-        for (id, name, output) in [("already", "Already done", "initial result"), ("later", "Still running", "later result")] {
+        for (id, name, output) in [("already", "other", "initial result"), ("later", "other", "later result")] {
             let relevant = updates.iter().map(|(_, _, update)| update).filter(|update| match update {
                 Update::ToolCall { call_id, .. } | Update::ToolResult { call_id, .. } => call_id == id,
                 Update::Text { .. } | Update::Session { .. } => false,

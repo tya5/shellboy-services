@@ -659,15 +659,23 @@ async fn drive_prompt(
             }
             event = agent.next_event() => event.map_err(prompt_response_error)?,
         };
-        let updates = match event {
+        let mut end = None;
+        let updates: Vec<Update> = match event {
             Event::Finished {
                 reason,
                 observation,
-            } => break (reason, observation),
-            Event::Refused(observation) => break ("refused".into(), observation),
-            Event::TextDelta(delta) => [Some(Update::Text { delta }), None],
-            Event::ToolCall(tool) => tools.declare(tool),
-            Event::ToolResult(tool) => [tools.complete(tool), None],
+            } => {
+                end = Some((reason, observation));
+                tools.flush()
+            }
+            Event::Refused(observation) => {
+                end = Some(("refused".into(), observation));
+                tools.flush()
+            }
+            Event::TextDelta(delta) => vec![Update::Text { delta }],
+            Event::ToolCall(tool) | Event::ToolProgress(tool) | Event::ToolResult(tool) => {
+                tools.observe(tool).into_iter().flatten().collect()
+            }
             Event::Approval {
                 id,
                 automated: None,
@@ -679,7 +687,7 @@ async fn drive_prompt(
             }
             _ => continue,
         };
-        for update in updates.into_iter().flatten() {
+        for update in updates {
             let mut append = std::pin::pin!(owner.append(None, attempt, update));
             let receipt = tokio::select! {
                 biased;
@@ -711,6 +719,9 @@ async fn drive_prompt(
             if rejected {
                 break 'prompt ("cancelled".into(), cancel_and_settle(agent).await?);
             }
+        }
+        if let Some(end) = end {
+            break end;
         }
     };
     let outcome = match reason.as_str() {
@@ -758,51 +769,110 @@ async fn cancel_and_settle(agent: &mut Agent) -> io::Result<FinishObservation> {
     }
 }
 
+/// The one owner of per-call state, keyed by ACP `toolCallId`. `tool_call`,
+/// `tool_call_update` and progress reports for one id merge here; Core gets one
+/// declaration and one result per id.
+///
+/// ACP defines `pending` as "input still streaming or awaiting approval", and
+/// the call leaves it only when it runs (`in_progress`) or ends. The call is
+/// therefore declared at the first report with a status other than `pending`,
+/// and its input is whatever the merged reports hold by then. claude-agent-acp
+/// sends its complete input in a status-less `tool_call_update` before that, and
+/// partial inputs while streaming; the latest `rawInput` wins. No timer and no
+/// agent-specific signal is used.
 #[derive(Default)]
-struct ToolProjection(HashMap<String, ToolState>);
+struct ToolProjection {
+    calls: HashMap<String, Call>,
+    order: Vec<String>,
+}
 
-enum ToolState {
-    Declared,
-    Terminal,
+#[derive(Default)]
+struct Call {
+    name: Option<String>,
+    kind: Option<String>,
+    input: Option<Value>,
+    declared: bool,
+    done: bool,
+}
+
+/// Core's History name rule (#298): at most 256 ASCII bytes, no whitespace or
+/// control characters.
+fn stable_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 256 && name.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
 impl ToolProjection {
-    fn declare(&mut self, mut tool: Tool) -> [Option<Update>; 2] {
-        let Entry::Vacant(slot) = self.0.entry(tool.id.clone()) else {
-            return [None, self.complete(tool)];
+    fn observe(&mut self, tool: Tool) -> [Option<Update>; 2] {
+        let call = match self.calls.entry(tool.id.clone()) {
+            Entry::Occupied(slot) => slot.into_mut(),
+            Entry::Vacant(slot) => {
+                self.order.push(tool.id.clone());
+                slot.insert(Call::default())
+            }
         };
-        slot.insert(ToolState::Declared);
-        let call = Update::ToolCall {
-            call_id: tool.id.clone(),
-            name: tool
-                .title
-                .take()
-                .filter(|title| !title.is_empty())
-                .unwrap_or_else(|| "ACP tool".into()),
-            arguments: tool.input.take().unwrap_or(Value::Null).to_string(),
-        };
-        [Some(call), self.complete(tool)]
+        if call.done {
+            return [None, None];
+        }
+        // The agent's own tool name, else ACP `kind`, never the display title.
+        if let Some(name) = tool.name.filter(|name| stable_name(name)) {
+            call.name = Some(name);
+        }
+        if let Some(kind) = tool.kind.filter(|kind| stable_name(kind)) {
+            call.kind = Some(kind);
+        }
+        if let Some(input) = tool.input.filter(|input| !input.is_null()) {
+            call.input = Some(input);
+        }
+        let status = tool.status.as_deref();
+        let terminal = matches!(status, Some("completed" | "failed" | "cancelled"));
+        let declaration = (status.is_some_and(|status| status != "pending") && !call.declared)
+            .then(|| call.declare(&tool.id));
+        if !terminal {
+            return [declaration, None];
+        }
+        call.done = true;
+        [
+            declaration,
+            Some(Update::ToolResult {
+                call_id: tool.id,
+                output: tool.output.or(tool.content).map_or_else(
+                    String::new,
+                    |value| match value {
+                        Value::String(text) => text,
+                        other => omit_images(other).to_string(),
+                    },
+                ),
+            }),
+        ]
     }
 
-    fn complete(&mut self, tool: Tool) -> Option<Update> {
-        if !matches!(tool.status.as_deref(), Some("completed" | "failed")) {
-            return None;
+    /// Calls that never left `pending` (the turn ended first) are still declared
+    /// once, with the input merged so far.
+    fn flush(&mut self) -> Vec<Update> {
+        let mut updates = Vec::new();
+        for id in &self.order {
+            if let Some(call) = self.calls.get_mut(id)
+                && !call.declared
+            {
+                updates.push(call.declare(id));
+            }
         }
-        let state = self.0.get_mut(&tool.id)?;
-        if matches!(*state, ToolState::Terminal) {
-            return None;
+        updates
+    }
+}
+
+impl Call {
+    fn declare(&mut self, id: &str) -> Update {
+        self.declared = true;
+        Update::ToolCall {
+            call_id: id.to_owned(),
+            name: self
+                .name
+                .take()
+                .or_else(|| self.kind.take())
+                .unwrap_or_else(|| "other".into()),
+            arguments: self.input.take().unwrap_or(Value::Null).to_string(),
         }
-        *state = ToolState::Terminal;
-        Some(Update::ToolResult {
-            call_id: tool.id,
-            output: tool
-                .output
-                .or(tool.content)
-                .map_or_else(String::new, |value| match value {
-                    Value::String(text) => text,
-                    other => omit_images(other).to_string(),
-                }),
-        })
     }
 }
 
