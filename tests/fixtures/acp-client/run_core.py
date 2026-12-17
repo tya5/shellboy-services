@@ -217,7 +217,11 @@ def smoke(core, handler, root):
                 completed_prompt(thread)
                 completed_prompt(thread)
             methods = [row.get("method") for row in audit_rows()[start:]]
-            assert methods.count("session/new") == 6 and "session/load" not in methods, methods
+            # Core #721: a process that declared no loadSession is kept between
+            # Turns, so each Thread runs one process for both prompts. The 4
+            # session/new and 4 initialize are the two checks plus two Threads.
+            assert methods.count("session/new") == 4 and methods.count("initialize") == 4, methods
+            assert methods.count("session/prompt") == 6 and "session/load" not in methods, methods
 
             check_usage(first)
 
@@ -237,11 +241,11 @@ def smoke(core, handler, root):
             script.write_text(json.dumps(scenario))
 
 
-            for cancelled_thread in (thread, call("thread", "create")["thread_id"]):
-                prefix = len(audit_rows())
+            def stop_quiet(stopped_thread):
+                """Stops a quiet prompt; Core then retires the Thread's slot."""
                 with (fixture_pipe(witness) as active, fixture_pipe(cancel_seen) as seen,
                       fixture_pipe(cancel_release) as release):
-                    run = send(cancelled_thread, "quiet")
+                    run = send(stopped_thread, "quiet")
                     request = int(await_line(active))
                     call("run", "stop", "--run", run)
                     assert int(await_line(seen)) == request, "Cancel did not reach the exact active prompt"
@@ -250,14 +254,22 @@ def smoke(core, handler, root):
                     release.write(b"settle\n")
                     wait = wait_for_run(run)
                     assert wait["status"] == "satisfied", wait
-                    assert not any(row["kind"] == "assistant_response" for row in history(cancelled_thread, run))
-                    completed_prompt(cancelled_thread)
+                    assert not any(row["kind"] == "assistant_response" for row in history(stopped_thread, run))
+
+            for cancelled_thread in (thread, call("thread", "create")["thread_id"]):
+                prefix = len(audit_rows())
+                stop_quiet(cancelled_thread)
+                completed_prompt(cancelled_thread)
                 rows = audit_rows()[prefix:]
                 assert not any(row.get("method") == "session/load" for row in rows), rows
-                cancelled, replacement = [row for row in rows if row.get("method") == "session/new"]
-                assert cancelled["pid"] != replacement["pid"], rows
-                assert cancelled["pid"] not in cancelled["joined"], cancelled
-                assert cancelled["pid"] in replacement["joined"], (cancelled, replacement)
+                # Core #721: the first Turn of a retained process runs without a
+                # new session. An explicit stop retires the slot, so only the
+                # replacement Turn opens a new process.
+                cancelled_pid, = [row["pid"] for row in rows if row.get("method") == "session/cancel"]
+                replacement = [row for row in rows if row.get("method") == "session/new"][-1]
+                assert cancelled_pid != replacement["pid"], rows
+                assert cancelled_pid in replacement["joined"], rows
+                assert any(row.get("eof") and row["pid"] == cancelled_pid for row in rows), rows
             # Delivery commits with the first Turn. The reminder's issuing
             # attempt must let the replacement child reply to that open duty.
             scenario["loadSession"] = True
@@ -272,6 +284,18 @@ def smoke(core, handler, root):
                         and json.loads(node["payload_json"]).get("kind") == "agent_session_started_fresh"}
             first_use = fresh_notice_ids()
             assert len(first_use) == 1, "Every fresh start records one notice"
+            # Core #721, no connection test: the slot recorded resumable by this
+            # process's own report, so the next Turn gets a new process and loads.
+            first_pid = [row["pid"] for row in audit_rows() if row.get("new_session")
+                         and row.get("thread") == continuity][-1]
+            prefix = len(audit_rows())
+            completed_prompt(continuity)
+            loading = audit_rows()[prefix:]
+            assert loaded(loading, saved_session(continuity), continuity), loading
+            assert not any(row.get("method") == "session/new" for row in loading), loading
+            load_pid, = {row["pid"] for row in loading if row.get("method") == "session/prompt"}
+            assert load_pid != first_pid, loading
+            assert fresh_notice_ids() == first_use
             scenario["loadSession"] = False
             script.write_text(json.dumps(scenario))
             prefix = len(audit_rows())
@@ -286,6 +310,15 @@ def smoke(core, handler, root):
             handoff = [i for i, row in enumerate(rows) if row["node_id"] in fresh_ids - first_use]
             # The session append precedes the first prompt, so its notice precedes the answer.
             assert len(handoff) == 1 and handoff[0] < rows.index(fresh_answer), rows
+            # The handoff process declared no loadSession, so Core keeps it: the
+            # next Turn is a plain prompt on the same process.
+            handoff_pid = [row["pid"] for row in replacement if row.get("method") == "session/new"][-1]
+            prefix = len(audit_rows())
+            completed_prompt(continuity)
+            kept = audit_rows()[prefix:]
+            assert [row.get("method") for row in kept] == ["session/prompt"] and kept[0]["pid"] == handoff_pid, kept
+            # A stop retires the slot; the next Turn loads in a new process that advertises it.
+            stop_quiet(continuity)
             prefix = len(audit_rows())
             completed_prompt(continuity)
             resumed = audit_rows()[prefix:]
