@@ -10,7 +10,8 @@ SCRIPT_ENV = "SHELLBOY_FAKE_ACP_SCRIPT"
 THREAD_ENV = "SHELLBOY_THREAD_ID"
 AUDIT_ENV = "SHELLBOY_FAKE_ACP_AUDIT"
 MODELS = {"fake-small": "Fake Small", "fake-large": "Fake Large"}
-UPDATE_KINDS = {"agent_message_chunk", "user_message_chunk", "tool_call", "tool_call_update", "plan", "usage_update"}
+UPDATE_KINDS = {"agent_message_chunk", "user_message_chunk", "tool_call", "tool_call_update", "plan", "usage_update",
+                "async_task_spawned", "async_task_state_update"}
 
 
 def emit(**frame):
@@ -67,6 +68,11 @@ def read_script(path):
             if step in ({"quiet": True}, {"exit": True}) and index == len(steps) - 1:
                 continue
             raise ValueError("unknown step or nonfinal terminal step")
+    for steps in script.get("afterPrompt", {}).values():
+        for step in steps:
+            if not (set(step) == {"update"} and step["update"]["sessionUpdate"] in UPDATE_KINDS
+                    or set(step) == {"permission"}):
+                raise ValueError("unknown afterPrompt step")
     return script
 
 
@@ -164,6 +170,16 @@ class Agent:
             request, _ = self.active.pop(session)
             error(request, -32603, "Permission request failed")
 
+    def after_prompt(self, session, text):
+        # Frames the agent writes on its own after the prompt result, e.g. a
+        # background task ending and the cycle that follows. The pipe holds them.
+        for index, step in enumerate(self.script.get("afterPrompt", {}).get(text, [])):
+            if "update" in step:
+                update(session, step["update"])
+            else:
+                emit(id=f"after-permission-{index}", method="session/request_permission",
+                     params={**step["permission"], "sessionId": session})
+
     def finish_autonomous(self, session):
         update(session, {"sessionUpdate": "async_task_state_update", "asyncTaskId": "autonomous-fixture",
                          "state": "completed"})
@@ -174,7 +190,9 @@ class Agent:
         params = frame.get("params", {})
         session = params.get("sessionId")
         if method is None:
-            if request == "autonomous-permission":
+            if isinstance(request, str) and request.startswith("after-permission-"):
+                audit({"after_permission": frame.get("result", {}).get("outcome", {}).get("outcome")})
+            elif request == "autonomous-permission":
                 assert frame["error"]["code"] == -32601
                 audit({"refused_request": request})
                 if port := self.script.get("holdStdoutAfterRefusal"):
@@ -334,6 +352,8 @@ class Agent:
                 if not self.script.get("mergeAutonomousPrompt"):
                     burst(session, 1)
                     emit(id="autonomous-permission", method="session/request_permission", params={"sessionId": session})
+            if session not in self.active:
+                self.after_prompt(session, text)
             if self.script.get("exitAfterPrompt") == text:
                 audit({"exit_after_prompt": text})
                 sys.exit(0)

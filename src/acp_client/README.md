@@ -18,14 +18,17 @@ the prior prompt has settled. Cancellation retires a wholly unsent prompt
 locally without contacting the agent. Once writing has started, cancellation
 finishes the frame, sends one cancel, and waits for the matching prompt response.
 Between grants the handler drains the same wire. With Claude's v1 AIR async-task
-extension it logs the explicit autonomous foreground start/end markers, not
-content. It discards idle traffic other than config and lifecycle metadata and
-refuses requests while idle. The idle owner retires the lane on the direct
+extension it tracks background `shell` and `monitor` tasks and the explicit
+autonomous cycle bookends (Core #713), logging no content. A change of pending
+work between Turns goes to Core once; a cycle with no prompt active stops idle
+reading until Core answers `agent.turn.start`, and a `trigger: agent` grant
+then drives that cycle without a prompt. It discards other idle traffic except
+config metadata and refuses requests while idle. The idle owner retires the lane on the direct
 child's exit signal even if a descendant still holds stdout open. The lane
 remains occupied until cleanup joins. The bookends do not gate an active v1 prompt: the
 agent may merge the prompt into that cycle, whose output, permission requests,
-and matching prompt result then belong to the prompted Turn. Forwarding purely
-autonomous work waits for Core #674; this slice does not enable prompted ACP v2. The transport pumps both pipes,
+and matching prompt result then belong to the prompted Turn. This slice does
+not enable prompted ACP v2. The transport pumps both pipes,
 including queued prompt, cancellation, and approval frames, and emits neutral events. In
 ask mode the caller answers the exact approval ID through `answer_permission`.
 Allow mode selects an offered allow option; the transport never executes the
@@ -70,8 +73,10 @@ first prompt's text. They are never sent on load or reported as output. The
 runtime reuses the same native child and session for later grants with the
 same Thread and cwd while Core continues that session; a grant naming another
 or no session retires the live one first. It uses the handler's current claim for appends and Finish, not the
-child's launch origin. Until Core #674, that inherited origin is revoked when
-the issuing attempt retires; later Shellboy CLI calls from the child are refused.
+child's launch origin. Core attributes the child's later Shellboy CLI calls with
+that origin to the Thread's current Turn (Core #713); no new origin is requested.
+Finish carries `background_pending`, and a session with pending background work
+is kept after a cancelled or failed Turn.
 
 The prompt driver suppresses further output on cancellation. An append that
 already started retains its own receipt while ACP settles; a lost receipt is

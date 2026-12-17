@@ -4,7 +4,7 @@ use shellboy_cgi::acp_client::{
     handler::{
         AttemptEnd, CheckStage, CoreRefusal, HandlerClient, TurnGrant, Work, refuse_turn,
         run_check, run_reply_check,
-        runtime::{AgentCommand, ThreadSession, turn},
+        runtime::{AgentCommand, CycleOwner, IdleSignal, ThreadSession, turn},
     },
 };
 use std::{collections::HashMap, io, sync::Arc, time::Duration};
@@ -131,7 +131,7 @@ async fn coordinate(
                         if refused_pull.is_some() {
                             session.shutdown().await?;
                         } else {
-                            let lane = idle(jobs, settled.thread.clone(), session, stopping.clone());
+                            let lane = idle(jobs, settled.thread.clone(), session, owner.clone(), stopping.clone());
                             threads.insert(settled.thread, lane);
                         }
                     }
@@ -241,22 +241,47 @@ fn idle(
     jobs: &mut Jobs,
     thread: String,
     mut session: ThreadSession,
+    owner: Arc<impl HandlerClient + Send + Sync + 'static>,
     mut stopping: watch::Receiver<bool>,
 ) -> Lane {
-    let (wake, requested) = oneshot::channel();
+    let (wake, mut requested) = oneshot::channel();
     let mut child_joined = session.child_joined();
     jobs.spawn(async move {
-        let result = tokio::select! {
-            biased;
-            () = stop_requested(&mut stopping) => Ok(()),
-            _ = child_joined.wait_for(|joined| *joined) => Ok(()),
-            request = requested => {
-                if request.is_ok() {
-                    return Ok(Some(Settled { thread, result: Ok(Some(session)) }));
+        let mut reading = true;
+        let result = loop {
+            let signal = tokio::select! {
+                biased;
+                () = stop_requested(&mut stopping) => break Ok(()),
+                _ = child_joined.wait_for(|joined| *joined) => break Ok(()),
+                request = &mut requested => {
+                    if request.is_ok() {
+                        return Ok(Some(Settled { thread, result: Ok(Some(session)) }));
+                    }
+                    break Ok(());
                 }
-                Ok(())
+                // After Core gave the cycle to a grant, its frames wait in the pipe.
+                signal = session.read_idle(), if reading => signal,
+            };
+            match signal {
+                Ok(IdleSignal::Closed) => break Ok(()),
+                Ok(IdleSignal::Background(pending)) => {
+                    session.report_background(&*owner, pending).await;
+                }
+                Ok(IdleSignal::CycleStarted) => {
+                    let start = tokio::select! {
+                        biased;
+                        () = stop_requested(&mut stopping) => break Ok(()),
+                        _ = child_joined.wait_for(|joined| *joined) => break Ok(()),
+                        start = owner.turn_start() => start,
+                    };
+                    match session.answer_cycle(&*owner, start).await {
+                        Ok(CycleOwner::Grant) => reading = false,
+                        Ok(CycleOwner::Idle) => {}
+                        Err(error) => break Err(error),
+                    }
+                }
+                Err(error) => break Err(error),
             }
-            result = session.read_idle() => result,
         };
         let cleanup = session.shutdown().await.map(|_| ());
         Ok(Some(Settled {
@@ -347,7 +372,7 @@ mod tests {
     use serde_json::json;
     use shellboy_cgi::acp_client::handler::{
         AppendRefused, AppendReply, CheckReply, CheckReport, FailureReason, FinishReply, Outcome,
-        ProcessOrigin, SessionStart, Update,
+        ProcessOrigin, SessionStart, StartRefusal, TurnStart, Update,
     };
     use std::path::Path;
     use tokio::sync::{Mutex, mpsc};
@@ -371,6 +396,23 @@ mod tests {
         cancel_first: Mutex<Option<oneshot::Receiver<()>>>,
         /// The session each attempt reported before its prompt.
         sessions: std::sync::Mutex<std::collections::HashMap<String, String>>,
+        wake: Wake,
+    }
+
+    /// Core #713 calls, kept off the lifecycle event stream.
+    #[derive(Default)]
+    struct Wake {
+        /// Answers to `agent.turn.start`; `no_live_run` once exhausted.
+        starts: std::sync::Mutex<std::collections::VecDeque<TurnStart>>,
+        calls: std::sync::Mutex<Option<mpsc::UnboundedSender<String>>>,
+    }
+
+    impl Wake {
+        fn record(&self, call: String) {
+            if let Some(calls) = &*self.calls.lock().unwrap() {
+                let _ = calls.send(call);
+            }
+        }
     }
 
     /// The grant's session mode for a Thread with or without a saved reference.
@@ -469,6 +511,23 @@ mod tests {
             }
             Ok(())
         }
+        async fn turn_start(&self) -> io::Result<TurnStart> {
+            let start =
+                self.wake
+                    .starts
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or(TurnStart::Refused {
+                        reason: StartRefusal::NoLiveRun,
+                    });
+            self.wake.record(format!("start:{start:?}"));
+            Ok(start)
+        }
+        async fn background_report(&self, pending: bool) -> io::Result<()> {
+            self.wake.record(format!("report:{pending}"));
+            Ok(())
+        }
         async fn append(
             &self,
             _: Option<&str>,
@@ -503,8 +562,12 @@ mod tests {
             attempt: &str,
             outcome: Outcome,
             failure_reason: Option<FailureReason>,
-            _observation: shellboy_cgi::acp_client::handler::FinishObservation,
+            observation: shellboy_cgi::acp_client::handler::FinishObservation,
         ) -> io::Result<FinishReply> {
+            self.wake.record(format!(
+                "finish:{attempt}:{}",
+                observation.background_pending
+            ));
             if let Some(reason) = failure_reason {
                 self.events
                     .send(Event::TurnFailure(attempt.into(), reason))
@@ -571,7 +634,7 @@ for line in sys.stdin:
     print(json.dumps(dict(protocol_version=request['protocol_version'],
         operation_id=operation, ok=False, error=dict(code=code, details=details))), flush=True)
 "#).unwrap();
-            let owner = Owner { work: Mutex::new(work), relay, events, release: Mutex::new([hold, hold_successor].into()), cancel_first: Mutex::default(), sessions: Default::default() };
+            let owner = Owner { work: Mutex::new(work), relay, events, release: Mutex::new([hold, hold_successor].into()), cancel_first: Mutex::default(), sessions: Default::default(), wake: Wake::default() };
             let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/acp-client/fake_agent.py");
             let scenario = |file: &str, code: i32| {
                 let path = root.path().join(file);
@@ -638,7 +701,7 @@ for line in sys.stdin:
             let (release, hold) = oneshot::channel();
             let root = tempfile::tempdir().unwrap();
             let relay = Client::scripted(root.path(), "import sys; sys.stdin.read()").unwrap();
-            let owner = Arc::new(Owner { work: Mutex::new(work), relay, events, release: Mutex::new([hold].into()), cancel_first: Mutex::default(), sessions: Default::default() });
+            let owner = Arc::new(Owner { work: Mutex::new(work), relay, events, release: Mutex::new([hold].into()), cancel_first: Mutex::default(), sessions: Default::default(), wake: Wake::default() });
             let path = root.path().join("scenario.json");
             std::fs::write(&path, json!({"prompts":{
                 "idle":[{"thread_identity":true}],
@@ -702,7 +765,7 @@ for line in sys.stdin:
             let (events, mut seen) = mpsc::unbounded_channel();
             let root = tempfile::tempdir().unwrap();
             let relay = Client::scripted(root.path(), "import sys; sys.stdin.read()").unwrap();
-            let owner = Arc::new(Owner { work: Mutex::new(work), relay, events, release: Mutex::default(), cancel_first: Mutex::default(), sessions: Default::default() });
+            let owner = Arc::new(Owner { work: Mutex::new(work), relay, events, release: Mutex::default(), cancel_first: Mutex::default(), sessions: Default::default(), wake: Wake::default() });
             let path = root.path().join("scenario.json");
             std::fs::write(&path, json!({"autonomousAfterPrompt":"prime", "loadSession":false,
                 "holdStdoutAfterRefusal":gate.local_addr().unwrap().port(),
@@ -756,7 +819,7 @@ for line in sys.stdin:
                 let (events, mut seen) = mpsc::unbounded_channel();
                 let root = tempfile::tempdir().unwrap();
                 let relay = Client::scripted(root.path(), "import sys; sys.stdin.read()").unwrap();
-                let owner = Arc::new(Owner { work: Mutex::new(work), relay, events, release: Mutex::default(), cancel_first: Mutex::default(), sessions: Default::default() });
+                let owner = Arc::new(Owner { work: Mutex::new(work), relay, events, release: Mutex::default(), cancel_first: Mutex::default(), sessions: Default::default(), wake: Wake::default() });
                 let path = root.path().join("scenario.json");
                 let audit = root.path().join("agents");
                 std::fs::create_dir(&audit).unwrap();
@@ -831,6 +894,7 @@ for line in sys.stdin:
                 release: Mutex::default(),
                 cancel_first: Mutex::default(),
                 sessions: Default::default(),
+                wake: Wake::default(),
             });
             Self {
                 root,
@@ -1033,5 +1097,59 @@ for line in sys.stdin:
                 owner.relay.shutdown().await.unwrap();
             }
         }).await.expect("selection watchdog");
+    }
+
+    /// Core #713 through the coordinator: the idle lane asks Core for a Turn,
+    /// leaves the cycle's frames in the pipe, and hands them to the wake grant.
+    #[tokio::test]
+    async fn idle_lane_hands_an_agent_cycle_to_the_wake_grant() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let task = |id: &str, kind: &str| json!({"update":{"sessionUpdate":"async_task_spawned","asyncTaskId":id,"taskType":kind}});
+            let state = |id: &str, state: &str| json!({"update":{"sessionUpdate":"async_task_state_update","asyncTaskId":id,"state":state}});
+            let text = |text: &str| json!({"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}});
+            for woken in [true, false] {
+                let mut fixture = ServingFixture::new();
+                let (calls, mut called) = mpsc::unbounded_channel();
+                *fixture.owner.wake.calls.lock().unwrap() = Some(calls);
+                let after = if woken {
+                    json!([state("bg-1", "completed"), task("cycle-1", "turn"), text("woken"), state("cycle-1", "completed")])
+                } else {
+                    json!([task("mon-1", "monitor"), task("cycle-1", "turn"), state("cycle-1", "completed")])
+                };
+                let first: Vec<_> = if woken { vec![task("bg-1", "shell"), text("started")] } else { vec![text("started")] };
+                let config = fixture.config(json!({"prompts":{"start":first},"afterPrompt":{"start":after}}));
+                if woken {
+                    fixture.owner.wake.starts.lock().unwrap().push_back(TurnStart::Started { run_id: "run".into(), turn_id: "wake".into() });
+                }
+                let owner = fixture.owner.clone();
+                let handler = run_with_session_budget(owner.clone(), config, 1, || {});
+                let drive = async {
+                    fixture.grant("A", "prompted", "start", None, None);
+                    let saved = fixture.finish("prompted", Outcome::Completed, None).await.unwrap();
+                    if woken {
+                        assert_eq!(called.recv().await.unwrap(), "finish:prompted:true");
+                        assert!(called.recv().await.unwrap().starts_with("start:Started"));
+                        fixture.send.send(serde_json::from_value(json!({"kind":"turn","thread_id":"A","attempt_id":"wake",
+                            "run_id":"run","turn_id":"wake","cwd":fixture.root.path(),"session":session_mode(Some(&saved)),
+                            "trigger":"agent","input":[],"attachments":[]})).unwrap()).unwrap();
+                        assert_eq!(next_lifecycle_event(&mut fixture.seen).await, Event::LiveAppend("wake".into()));
+                        // No session update for a wake Turn: the live session continues.
+                        assert_eq!(fixture.finish("wake", Outcome::Completed, None).await, None);
+                        assert_eq!(called.recv().await.unwrap(), "finish:wake:false");
+                    } else {
+                        assert_eq!(called.recv().await.unwrap(), "finish:prompted:false");
+                        assert_eq!(called.recv().await.unwrap(), "report:true");
+                        assert_eq!(called.recv().await.unwrap(), "start:Refused { reason: NoLiveRun }");
+                        assert_eq!(called.recv().await.unwrap(), "report:false");
+                    }
+                    fixture.stop();
+                };
+                let (_, ()) = tokio::join!(handler, drive);
+                let rows = fixture.audit();
+                assert_eq!(rows.iter().filter(|row| row["method"] == "session/prompt").count(), 1, "woken {woken}");
+                assert_eq!(rows.iter().filter(|row| row["method"] == "session/cancel").count(), usize::from(!woken), "woken {woken}");
+                owner.relay.shutdown().await.unwrap();
+            }
+        }).await.expect("wake lane watchdog");
     }
 }

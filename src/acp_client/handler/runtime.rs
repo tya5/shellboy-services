@@ -2,11 +2,11 @@
 
 use super::{
     AppendRefused, CoreRefusal, FailureReason, FinishReply, HandlerClient, Outcome,
-    ResumeUnavailable, SessionGrant, SessionStart, TurnGrant, Update, check_append_attempt,
-    drive_prompt, refuse_turn, refuse_turn_with_reason,
+    ResumeUnavailable, SessionGrant, SessionStart, StartRefusal, Trigger, TurnGrant, TurnStart,
+    Update, check_append_attempt, drive_prompt, refuse_turn, refuse_turn_with_reason,
 };
 use crate::acp_client::{
-    Agent, Launch, PermissionPolicy, SelectionRefused, SessionRequest, SessionStartup,
+    Agent, Autonomous, Launch, PermissionPolicy, SelectionRefused, SessionRequest, SessionStartup,
 };
 use std::{ffi::OsString, io, path::PathBuf, sync::Arc};
 use tokio::sync::{oneshot, watch};
@@ -22,6 +22,26 @@ pub struct ThreadSession {
     cwd: PathBuf,
 }
 
+/// Why idle reading stopped.
+#[derive(Debug, PartialEq, Eq)]
+pub enum IdleSignal {
+    /// The agent closed its output.
+    Closed,
+    /// The agent started a cycle with no prompt active; its frames stay unread.
+    CycleStarted,
+    /// Pending background work changed from what Core last heard.
+    Background(bool),
+}
+
+/// Who reads an agent-started cycle after Core answered.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CycleOwner {
+    /// The next grant: a wake Turn, or the prompted Turn the cycle belongs to.
+    Grant,
+    /// The cycle was cancelled; keep reading between Turns.
+    Idle,
+}
+
 impl ThreadSession {
     fn exited(&self) -> bool {
         self.agent.wire.exited()
@@ -31,19 +51,66 @@ impl ThreadSession {
         self.agent.wire.child_joined()
     }
 
-    pub async fn read_idle(&mut self) -> io::Result<()> {
+    /// Reads between Turns until the agent closes its output or something
+    /// needs Core. Cancellation-safe between frames.
+    pub async fn read_idle(&mut self) -> io::Result<IdleSignal> {
         loop {
             match self.agent.read_idle_frame().await {
-                Ok(()) => {}
+                // No prompt is active: ask Core before reading the cycle's frames.
+                Ok(Some(Autonomous::CycleStarted)) => return Ok(IdleSignal::CycleStarted),
+                Ok(_) => {
+                    if let Some(pending) = self.agent.background_change() {
+                        return Ok(IdleSignal::Background(pending));
+                    }
+                }
                 Err(error)
                     if matches!(
                         error.kind(),
                         io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
                     ) =>
                 {
-                    return Ok(());
+                    return Ok(IdleSignal::Closed);
                 }
                 Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Reports a change of pending background work once. A failed report is
+    /// not repeated; the next finish or report carries the current value.
+    pub async fn report_background(&mut self, owner: &impl HandlerClient, pending: bool) {
+        if let Err(error) = owner.background_report(pending).await {
+            eprintln!("ACP background report failed: {error}");
+        }
+        self.agent.background_reported(pending);
+    }
+
+    /// Applies Core's answer to `agent.turn.start` for the cycle that started.
+    pub async fn answer_cycle(
+        &mut self,
+        owner: &impl HandlerClient,
+        start: io::Result<TurnStart>,
+    ) -> io::Result<CycleOwner> {
+        match start {
+            // The wake grant, or the prompt in flight, reads the cycle's frames.
+            Ok(TurnStart::Started { .. })
+            | Ok(TurnStart::Refused {
+                reason: StartRefusal::TurnActive,
+            }) => Ok(CycleOwner::Grant),
+            Ok(TurnStart::Refused {
+                reason:
+                    StartRefusal::NoLiveRun | StartRefusal::Stopping | StartRefusal::RecoveryWait,
+            }) => {
+                // No Turn can carry the cycle or the work behind it.
+                self.agent.cancel_cycle()?;
+                self.agent.clear_background();
+                self.report_background(owner, false).await;
+                Ok(CycleOwner::Idle)
+            }
+            Err(error) => {
+                eprintln!("ACP agent Turn start failed: {error}");
+                self.agent.cancel_cycle()?;
+                Ok(CycleOwner::Idle)
             }
         }
     }
@@ -62,20 +129,28 @@ pub async fn turn(
     session: Option<ThreadSession>,
     mut cancel: oneshot::Receiver<()>,
 ) -> io::Result<Option<ThreadSession>> {
-    let session = match session {
+    let mut session = match session {
         Some(session) if session.exited() => {
             session.shutdown().await?;
             None
         }
         other => other,
     };
+    if grant.trigger == Trigger::Agent {
+        // Core opened this Turn for the cycle the live session started.
+        let Some(session) = session else {
+            refuse_turn(&*owner, &grant.attempt_id).await?;
+            return Ok(None);
+        };
+        return run_cycle(&*owner, grant, session, &mut cancel).await;
+    }
     let Some(prompt) = text_prompt(&grant) else {
-        refuse_turn(&*owner, &grant.attempt_id).await?;
+        refuse_retained(&*owner, &grant.attempt_id, session.as_mut()).await?;
         return Ok(session);
     };
-    if let Some(session) = session {
+    if let Some(mut session) = session {
         if session.cwd != grant.cwd {
-            refuse_turn(&*owner, &grant.attempt_id).await?;
+            refuse_retained(&*owner, &grant.attempt_id, Some(&mut session)).await?;
             return Ok(Some(session));
         }
         if grant.session
@@ -89,7 +164,7 @@ pub async fn turn(
             match report_session(&*owner, &grant.attempt_id, start).await {
                 Ok(Reported::Accepted) => {}
                 Ok(Reported::Cancelled) => {
-                    refuse_turn(&*owner, &grant.attempt_id).await?;
+                    refuse_retained(&*owner, &grant.attempt_id, Some(&mut session)).await?;
                     return Ok(Some(session));
                 }
                 Ok(Reported::Refused) => {
@@ -210,7 +285,7 @@ pub async fn turn(
                     None
                 }
             };
-            refuse_turn_with_reason(&*owner, &grant.attempt_id, reason).await?;
+            refuse_turn_with_reason(&*owner, &grant.attempt_id, reason, false).await?;
             return Ok(None);
         }
     };
@@ -254,6 +329,16 @@ pub async fn turn(
     };
     let new = matches!(startup, SessionStartup::New { .. });
     run_prompt(&*owner, grant, session, prompt, new, &mut cancel).await
+}
+
+/// Refuses a Turn while keeping the session; its pending work stays reported.
+async fn refuse_retained(
+    owner: &impl HandlerClient,
+    attempt: &str,
+    session: Option<&mut ThreadSession>,
+) -> io::Result<()> {
+    let pending = session.is_some_and(|session| session.agent.pending_at_finish());
+    refuse_turn_with_reason(owner, attempt, None, pending).await
 }
 
 enum Reported {
@@ -312,16 +397,18 @@ async fn run_prompt(
                 .get_ref()
                 .is_some_and(|cause| cause.is::<SelectionRefused>()) =>
         {
-            let retained = if fresh {
+            let (retained, pending) = if fresh {
                 session.shutdown().await?;
-                None
+                (None, false)
             } else {
-                Some(session)
+                let pending = session.agent.pending_at_finish();
+                (Some(session), pending)
             };
             if let Err(error) = refuse_turn_with_reason(
                 owner,
                 &grant.attempt_id,
                 Some(FailureReason::SelectionRefused),
+                pending,
             )
             .await
             {
@@ -342,9 +429,40 @@ async fn run_prompt(
         let _ = (&mut *cancel).await;
     })
     .await;
+    settle(owner, &grant.attempt_id, session, result).await
+}
+
+/// A Turn for a cycle the agent started: no prompt, no session update and no
+/// instructions. The cycle's frames waited in the pipe for this grant.
+async fn run_cycle(
+    owner: &impl HandlerClient,
+    grant: TurnGrant,
+    mut session: ThreadSession,
+    cancel: &mut oneshot::Receiver<()>,
+) -> io::Result<Option<ThreadSession>> {
+    if session.agent.begin_cycle().is_err() {
+        refuse_retained(owner, &grant.attempt_id, Some(&mut session)).await?;
+        return Ok(Some(session));
+    }
+    let result = drive_prompt(owner, &mut session.agent, &grant.attempt_id, async {
+        let _ = (&mut *cancel).await;
+    })
+    .await;
+    settle(owner, &grant.attempt_id, session, result).await
+}
+
+async fn settle(
+    owner: &impl HandlerClient,
+    attempt: &str,
+    session: ThreadSession,
+    result: io::Result<(FinishReply, Outcome)>,
+) -> io::Result<Option<ThreadSession>> {
     match result {
+        // Background work outlives an interrupt or a failed Turn; Core retires
+        // the handler when the Run ends.
         Ok((receipt, outcome))
-            if receipt == FinishReply::Reported && outcome == Outcome::Completed =>
+            if (receipt == FinishReply::Reported && outcome == Outcome::Completed)
+                || session.agent.background_pending() =>
         {
             Ok(Some(session))
         }
@@ -359,7 +477,7 @@ async fn run_prompt(
                     || cause.is::<crate::acp_client::wire::UnsentPrompt>()
             }) {
                 // No terminal result can adopt this session. Report once after retiring it.
-                refuse_turn(owner, &grant.attempt_id).await?;
+                refuse_turn(owner, attempt).await?;
                 Ok(None)
             } else {
                 Err(error)

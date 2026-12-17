@@ -94,6 +94,34 @@ inherited API key over its subscription login.
   the agent's own configuration. The current client also refuses attachments,
   non-text prompt input, and unsupported model, effort, and token settings.
 
+## Background work and agent-started Turns
+
+An agent can end its reply while its own background work still runs. With
+Claude's ACP v1 AIR async-task extension the handler tracks the session's
+`shell` and `monitor` tasks from `async_task_spawned` and
+`async_task_state_update`. A finished task stays counted until the agent's
+next cycle starts, because that cycle is how the agent is told about it.
+
+- Every Turn finish reports `background_pending`. While it is true, Core keeps
+  the Run live and the handler keeps the agent process. Between Turns the
+  handler sends `agent.background.report` only when the value changes.
+- When the agent starts a cycle (`taskType: turn`) with no prompt active, the
+  handler asks Core with `agent.turn.start` and leaves the cycle's output
+  unread until Core answers. If Core opens a Turn, its grant has
+  `trigger: agent`: the handler sends no prompt, session update or
+  instructions, and reports the cycle's text, tools and permission requests
+  like a prompted Turn's. The Turn ends with the cycle; usage is unknown.
+- If a prompted Turn is already on its way (`turn_active`), the cycle's output
+  belongs to that Turn. If the Run has ended, is stopping or waits for
+  recovery, the handler cancels the cycle and reports no pending work.
+- Stop and interrupts work as for any Turn. An interrupt cancels the cycle;
+  background work survives it and stays reported. A process exit ends the
+  work. Claude Code ScheduleWakeup and cron jobs give no pending signal and are
+  not carried across the end of a Turn; use `shellboy schedule` instead.
+
+There is no timer, polling or retry: a failed report or start is not repeated,
+and the next finish or report carries the current value.
+
 ## Check the connection
 
 1. **Check connection** is stage one. With the intended owner running, use
@@ -127,7 +155,7 @@ An agent with its own shell tool can resolve `shellboy` on `PATH` if its native
 sandbox permits it. This is distinct from the private handler relay and does
 not turn the agent's shell into a Shellboy shell execution. Authenticated CLI
 calls as the delegated Thread against the launching owner require a Core-issued
-execution-scoped origin, not merely a Thread ID or a binary on `PATH`. Core issues that origin when the Thread agent process launches. The scoped origin is valid only during the issuing attempt. Core retires it when that attempt settles or is cancelled, even if the same process handles later Turns. Diagnostics receive no origin. This does not establish descendant containment or relax the agent sandbox, and the handler token is never forwarded.
+execution-scoped origin, not merely a Thread ID or a binary on `PATH`. Core issues that origin when the Thread agent process launches and attributes each later call to the Thread's current Turn, including an agent-started one; the handler never asks for a new origin. With no Turn open, only read-only commands are accepted. Core retires the origin when the Run ends or the process exits. Diagnostics receive no origin. This does not establish descendant containment or relax the agent sandbox, and the handler token is never forwarded.
 
 A settled delegated attempt can show `reported_selection` in Core status: the
 last model and effort values reported by that ACP session before its terminal

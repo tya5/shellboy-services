@@ -4,7 +4,7 @@ use shellboy_cgi::acp_client::handler::RelayCleanupUnconfirmed;
 use shellboy_cgi::acp_client::handler::{
     AppendRefused, AppendReply, AttemptEnd, AttemptObservation, CheckReply, CheckReport,
     CoreRefusal, FailureReason, FinishObservation, FinishReply, HandlerClient, Outcome,
-    ProcessOrigin, TurnGrant, Update, Work,
+    ProcessOrigin, TurnGrant, TurnStart, Update, Work,
 };
 use std::{
     ffi::{OsStr, OsString},
@@ -383,6 +383,31 @@ impl HandlerClient for Client {
         Ok(())
     }
 
+    async fn turn_start(&self) -> io::Result<TurnStart> {
+        self.request(
+            &self.writes,
+            None,
+            "agent.turn.start",
+            json!({"handler":self.key}),
+        )
+        .await
+    }
+
+    async fn background_report(&self, pending: bool) -> io::Result<()> {
+        let reply: Value = self
+            .request(
+                &self.writes,
+                None,
+                "agent.background.report",
+                json!({"handler":self.key,"pending":pending}),
+            )
+            .await?;
+        if reply["kind"] != "recorded" || reply["pending"] != pending {
+            return Err(io::Error::other("Invalid background report receipt"));
+        }
+        Ok(())
+    }
+
     async fn append(
         &self,
         operation: Option<&str>,
@@ -417,6 +442,7 @@ impl HandlerClient for Client {
         if let Some(selection) = observation.reported_selection {
             args["reported_selection"] = json!(selection);
         }
+        args["background_pending"] = json!(observation.background_pending);
         self.request(&self.writes, operation, "agent.turn.finish", args)
             .await
     }
@@ -742,10 +768,20 @@ for line in sys.stdin:
     if req['command'] == 'agent.turn.append':
         assert args['update'] == {'kind': 'session', 'session': {'start': 'handoff', 'id': 'replacement', 'cause': 'not_found'}}, args
         result = {'kind': 'accepted'}
-    else:
-        assert seen == ['agent.turn.append', 'agent.turn.finish'], seen
-        assert sorted(args) == ['attempt_id', 'handler', 'outcome'], args
+    elif req['command'] == 'agent.turn.finish':
+        assert sorted(args) == ['attempt_id', 'background_pending', 'handler', 'outcome'], args
+        assert args['background_pending'] is (len(seen) > 2), (seen, args)
         result = {'kind': 'reported'}
+    elif req['command'] == 'agent.turn.start':
+        assert sorted(args) == ['handler'], args
+        result = {'kind': 'refused', 'reason': 'turn_active'}
+    else:
+        assert req['command'] == 'agent.background.report', req
+        assert sorted(args) == ['handler', 'pending'] and args['pending'] is True, args
+        result = {'kind': 'recorded', 'pending': True}
+    if len(seen) == 5:
+        assert seen == ['agent.turn.append', 'agent.turn.finish', 'agent.turn.start',
+                        'agent.background.report', 'agent.turn.finish'], seen
     print(json.dumps(dict(ok=True, protocol_version=req['protocol_version'],
         operation_id='fixture.0:'+req['operation_id'], result=result)), flush=True)
 "#,
@@ -758,9 +794,27 @@ for line in sys.stdin:
             let finished = client
                 .finish(None, "attempt", Outcome::Completed, None, FinishObservation::default())
                 .await;
+            // Core #713 calls and a finish that reports pending work.
+            let started = client.turn_start().await;
+            let reported = client.background_report(true).await;
+            let pending = FinishObservation {
+                background_pending: true,
+                ..FinishObservation::default()
+            };
+            let woken = client
+                .finish(None, "wake", Outcome::Completed, None, pending)
+                .await;
             client.shutdown().await?;
             assert_eq!(appended?, AppendReply::Accepted);
             assert_eq!(finished?, FinishReply::Reported);
+            assert_eq!(
+                started?,
+                TurnStart::Refused {
+                    reason: shellboy_cgi::acp_client::handler::StartRefusal::TurnActive
+                }
+            );
+            reported?;
+            assert_eq!(woken?, FinishReply::Reported);
             Ok(())
         })
         .await?
