@@ -372,6 +372,10 @@ pub enum PermissionPolicy {
 pub struct Tool {
     pub id: String,
     pub title: Option<String>,
+    /// ACP `ToolKind` (`execute`, `read`, `edit`, ...).
+    pub kind: Option<String>,
+    /// The agent's own tool name from `_meta.claudeCode.toolName`, when it gives one.
+    pub name: Option<String>,
     pub status: Option<String>,
     pub content: Option<Value>,
     pub input: Option<Value>,
@@ -383,6 +387,10 @@ impl Tool {
         Ok(Self {
             id: text(payload, "toolCallId")?.to_owned(),
             title: payload["title"].as_str().map(str::to_owned),
+            kind: payload["kind"].as_str().map(str::to_owned),
+            name: payload["_meta"]["claudeCode"]["toolName"]
+                .as_str()
+                .map(str::to_owned),
             status: payload["status"].as_str().map(str::to_owned),
             content: payload.get("content").cloned(),
             input: payload.get("rawInput").cloned(),
@@ -1236,7 +1244,10 @@ fn map_update(update: &Value) -> io::Result<Option<Event>> {
         Some("tool_call") => Some(Event::ToolCall(Tool::parse(update)?)),
         Some("tool_call_update") => {
             let tool = Tool::parse(update)?;
-            if matches!(tool.status.as_deref(), Some("completed" | "failed")) {
+            if matches!(
+                tool.status.as_deref(),
+                Some("completed" | "failed" | "cancelled")
+            ) {
                 Some(Event::ToolResult(tool))
             } else {
                 Some(Event::ToolProgress(tool))
