@@ -23,7 +23,7 @@ for line in sys.stdin.buffer:
         "turn_id": "turn",
         "cwd": paths.pop(operation),
         "session": {"mode": "fresh"},
-        "instructions": {"head": None, "handoff_line": None},
+        "instructions": None,
         "input": [],
         "attachments": [],
     }
