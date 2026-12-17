@@ -76,6 +76,13 @@ jobs:
         run: |
           cargo +"$RUST_TOOLCHAIN" build --locked --bin shellboy-acp --bin shellboy-mcp --bin shellboy-editor
           python3 -B tests/acp-client.py "$CORE_BINARY" target/debug/shellboy-acp target/debug/shellboy-editor target/debug/shellboy-mcp
+      - name: Run ACP client smoke against exact Core
+        if: runner.os == 'Linux' # The smoke needs POSIX FIFOs.
+        env:
+          CORE_BINARY: ${{ steps.core-bin.outputs.path }}
+        run: |
+          cargo +"$RUST_TOOLCHAIN" build --locked --bin shellboy-acp-client --features acp-smoke-witness
+          python3 -B tests/fixtures/acp-client/run_core.py "$CORE_BINARY" target/debug/shellboy-acp-client
       - name: Run Windows scripted editor channel against exact Core
         if: runner.os == 'Windows'
         env:

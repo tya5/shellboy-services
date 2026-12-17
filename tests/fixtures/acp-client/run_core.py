@@ -106,11 +106,15 @@ def smoke(core, handler, root):
             str(fixture / "fake_agent.py"), str(script), str(audit),
             str(fixture / "origin_peer.py"), str(root), str(core)]
     handler_log = root / "handler.stderr"
+    # The Core under test names its own protocol number; the smoke never holds one.
+    protocol = json.loads(subprocess.run([str(core), "protocol", "schema"], text=True, check=True,
+                                         capture_output=True, timeout=30).stdout)["protocol_version"]
     argv = [sys.executable, "-c",
             "import os,runpy,sys; fd=os.open(sys.argv[1],os.O_WRONLY|os.O_CREAT|os.O_APPEND,0o600); "
-            "os.dup2(fd,2); runpy.run_path(sys.argv[2])['launch_probe'](sys.argv[3],126); "
-            "os.environ['SHELLBOY_TEST_ACP_JOIN_DIR']=sys.argv[4]; "
-            "os.execv(sys.argv[5],sys.argv[5:])", str(handler_log), __file__, str(core), str(joins), *argv]
+            "os.dup2(fd,2); runpy.run_path(sys.argv[2])['launch_probe'](sys.argv[3],int(sys.argv[4])); "
+            "os.environ['SHELLBOY_TEST_ACP_JOIN_DIR']=sys.argv[5]; "
+            "os.execv(sys.argv[6],sys.argv[6:])", str(handler_log), __file__, str(core), str(protocol),
+            str(joins), *argv]
     config = root / "config.toml"
     config.write_text("default_connection='fixture'\n[connections.fixture]\nkind='agent'\n"
                       f"handler.command={json.dumps(argv)}\n")

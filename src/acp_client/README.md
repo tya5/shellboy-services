@@ -98,7 +98,9 @@ For an offline smoke test on Unix, build `shellboy-acp-client` with
 `--features acp-smoke-witness` and pass it and the exact Core binary to
 `python3 tests/fixtures/acp-client/run_core.py CORE_BIN ACP_CLIENT_BIN`.
 This uses a disposable owner and the fake ACP fixture, never a real model or
-external agent. It gates the fake agent's exact cancellation reply and checks
+external agent. It takes the protocol number from that Core (`protocol schema`),
+not from a constant, and Linux CI runs it against the Core named by
+[`.github/acp-core-pin.txt`](../../.github/acp-core-pin.txt). It gates the fake agent's exact cancellation reply and checks
 that the replacement sees the supervisor's join record before `session/new`, checks
 Core's capability-based cwd admission, and checks saved session load and
 non-replay on owner restart. A peer that no longer advertises `loadSession`
