@@ -1258,6 +1258,38 @@ async fn interrupted_wake_turn_keeps_pending_work_and_process() {
     .unwrap();
 }
 
+/// The cycle's end state sets the wake Turn's outcome: completed, failed, or
+/// cancelled (a Stop or interrupt, never shown as a failure).
+#[tokio::test]
+async fn wake_turn_outcome_follows_the_cycle_end_state() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        for (state, outcome) in [
+            ("completed", Outcome::Completed),
+            ("failed", Outcome::Failed),
+            ("cancelled", Outcome::Cancelled),
+        ] {
+            let wake = Wake::new(json!({
+                "prompts":{"start":[task("bg-1", "shell"), chunk("started")]},
+                "afterPrompt":{"start":[task("cycle-1", "turn"), chunk("woken"), task_state("cycle-1", state)]},
+            }));
+            let mut session = wake.prompt("prompted", "start", None).await;
+            assert_eq!(session.read_idle().await.unwrap(), runtime::IdleSignal::CycleStarted);
+            let start = TurnStart::Started { run_id: "run".into(), turn_id: "wake".into() };
+            session.answer_cycle(&*wake.owner, Ok(start)).await.unwrap();
+            let (_keep, cancel) = oneshot::channel();
+            let kept = wake.turn(wake.grant("wake", None), Some(session), cancel).await;
+            // The unfinished shell keeps the process whatever the outcome.
+            kept.expect("pending work keeps the process").shutdown().await.unwrap();
+            assert_eq!(wake.owner.finishes.lock().unwrap().last(), Some(&("wake".into(), outcome)), "{state}");
+            assert_eq!(*wake.owner.pending.lock().unwrap(), [true, true], "{state}");
+            assert_eq!(wake.texts("wake"), ["woken"], "{state}");
+            assert_eq!(wake.methods("session/cancel"), 0, "{state}");
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[test]
 fn decodes_turn_trigger_and_start_answers() {
     let grant = |trigger: Option<&str>| {
