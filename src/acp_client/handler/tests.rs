@@ -116,6 +116,22 @@ impl HandlerClient for FakeOwner {
     }
 }
 
+/// Pins the layer order to Core's `leading_items` (Core
+/// src/control/driver/request.rs:242-270): preamble, extra, local, components.
+#[test]
+fn instruction_layers_follow_core_order() {
+    let instructions = Instructions {
+        head: Some(
+            json!({"preamble":"P","extra":[{"body":"E1"},{"body":"E2"}],"local":"L","components":[{"body":"C1"},{"body":"C2"}]}),
+        ),
+        handoff_line: Some("H".into()),
+    };
+    assert_eq!(
+        instructions.text().as_deref(),
+        Some("P\n\nE1\n\nE2\n\nL\n\nC1\n\nC2\n\nH")
+    );
+}
+
 #[test]
 fn decodes_published_work_tags() {
     let value = json!({"kind":"turn", "thread_id":"thread", "attempt_id":"attempt", "run_id":"run", "turn_id":"turn", "cwd":"/fixture", "session":{"mode":"continue","id":"saved"}, "instructions":{"head":{"preamble":"Guide","extra":[{"body":"Layer"}],"local":"Local"},"handoff_line":"Page History"}, "input":[], "attachments":[]});

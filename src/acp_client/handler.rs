@@ -85,17 +85,27 @@ pub struct Instructions {
 }
 
 impl Instructions {
-    /// The captured head's layers in order, then the handoff line if any.
+    /// The captured head's layers in Core's order (preamble, extra, local, components), then the handoff line if any.
     pub fn text(&self) -> Option<String> {
         let mut parts = Vec::new();
         if let Some(head) = &self.head {
             parts.extend(head["preamble"].as_str());
-            for key in ["extra", "components"] {
-                if let Some(layers) = head[key].as_array() {
-                    parts.extend(layers.iter().filter_map(|layer| layer["body"].as_str()));
-                }
-            }
+            let layers = |key: &str| -> Vec<&str> {
+                head[key]
+                    .as_array()
+                    .map(|layers| {
+                        layers
+                            .iter()
+                            .filter_map(|layer| layer["body"].as_str())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            // Core's order: preamble, extra, local, components
+            // (Core src/control/driver/request.rs `leading_items`, lines 242-270).
+            parts.extend(layers("extra"));
             parts.extend(head["local"].as_str());
+            parts.extend(layers("components"));
         }
         parts.extend(self.handoff_line.as_deref());
         parts.retain(|part| !part.is_empty());
