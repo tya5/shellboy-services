@@ -430,11 +430,29 @@ impl AttemptUsage {
                 .as_u64()
                 .filter(|count| i64::try_from(*count).is_ok())
         };
+        let (read, write) = (count("cachedReadTokens"), count("cachedWriteTokens"));
+        // Core's input_tokens includes cached and cache-creation tokens. The
+        // reply's own totalTokens says which meaning this agent used; no
+        // other signal decides, and an unproven input stays unknown.
+        let input_tokens = (|| {
+            let (input, output) = (count("inputTokens")?, count("outputTokens")?);
+            let total = count("totalTokens")?;
+            let cached = read.unwrap_or(0).checked_add(write.unwrap_or(0))?;
+            let base = input.checked_add(output)?;
+            let counted = if total == base.checked_add(cached)? {
+                input.checked_add(cached)?
+            } else if total == base {
+                input
+            } else {
+                return None;
+            };
+            i64::try_from(counted).is_ok().then_some(counted)
+        })();
         let usage = Self {
-            input_tokens: count("inputTokens"),
+            input_tokens,
             output_tokens: count("outputTokens"),
-            cached_tokens: count("cachedReadTokens"),
-            cache_creation_tokens: count("cachedWriteTokens"),
+            cached_tokens: read,
+            cache_creation_tokens: write,
         };
         (usage != Self::default()).then_some(usage)
     }

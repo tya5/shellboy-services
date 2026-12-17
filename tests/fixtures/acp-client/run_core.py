@@ -155,7 +155,7 @@ def smoke(core, handler, root):
 
     def check_usage(thread):
         for prompt, input_tokens, output_tokens, cached_tokens in (
-            ("usage reported", 17, 5, 0),
+            ("usage reported", 20, 5, 0),
             ("usage partial", None, 2, 0),
             ("usage unreported", None, None, None),
         ):

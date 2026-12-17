@@ -440,3 +440,43 @@ async fn supervisor_observes_idle_exit_before_shutdown() {
     .await
     .expect("idle exit watchdog");
 }
+
+#[test]
+fn input_tokens_follow_the_reply_total() {
+    let input = |usage: Value| {
+        AttemptUsage::from_prompt_reply(&json!({"stopReason":"end_turn","usage":usage}))
+            .and_then(|usage| usage.input_tokens)
+    };
+    // Uncached-only input: the total counts the cache, so input includes it.
+    assert_eq!(
+        input(
+            json!({"inputTokens":4,"outputTokens":6,"cachedReadTokens":1000,"cachedWriteTokens":30,"totalTokens":1040})
+        ),
+        Some(1034)
+    );
+    // Input already includes the cache: the total is input plus output.
+    assert_eq!(
+        input(
+            json!({"inputTokens":1034,"outputTokens":6,"cachedReadTokens":1000,"cachedWriteTokens":30,"totalTokens":1040})
+        ),
+        Some(1034)
+    );
+    // No cache counters: both readings agree.
+    assert_eq!(
+        input(json!({"inputTokens":7,"outputTokens":3,"totalTokens":10})),
+        Some(7)
+    );
+    // Neither reading matches, or no total: input stays unknown, the rest is kept.
+    assert_eq!(
+        input(json!({"inputTokens":7,"outputTokens":3,"totalTokens":99})),
+        None
+    );
+    assert_eq!(input(json!({"inputTokens":7,"outputTokens":3})), None);
+    let kept = AttemptUsage::from_prompt_reply(&json!({"usage":{
+        "inputTokens":7,"outputTokens":3,"cachedReadTokens":5,"totalTokens":99}}))
+    .unwrap();
+    assert_eq!(
+        (kept.input_tokens, kept.output_tokens, kept.cached_tokens),
+        (None, Some(3), Some(5))
+    );
+}
