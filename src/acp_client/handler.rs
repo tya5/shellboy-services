@@ -65,6 +65,42 @@ pub struct TurnGrant {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub max_tokens: Option<u64>,
+    /// `agent` for a Turn Core opened from this handler's `agent.turn.start`.
+    #[serde(default)]
+    pub trigger: Trigger,
+}
+
+/// What opened the Turn (Core #713). An `agent` grant carries no prompt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Trigger {
+    #[default]
+    Input,
+    Agent,
+}
+
+/// Core's answer to `agent.turn.start` for a cycle the agent started on its own.
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TurnStart {
+    /// The grant for this Turn arrives on the outstanding `agent.turn.wait`.
+    Started {
+        run_id: String,
+        turn_id: String,
+    },
+    Refused {
+        reason: StartRefusal,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartRefusal {
+    /// The prompt in flight owns the cycle.
+    TurnActive,
+    NoLiveRun,
+    Stopping,
+    RecoveryWait,
 }
 
 /// Core's session mode for the claim, derived from the Thread's saved reference.
@@ -172,6 +208,8 @@ pub struct ReportedSelection {
 pub struct FinishObservation {
     pub usage: Option<AttemptUsage>,
     pub reported_selection: Option<ReportedSelection>,
+    /// The agent still has background work that can start a cycle (Core #713).
+    pub background_pending: bool,
 }
 
 pub trait HandlerClient {
@@ -186,6 +224,10 @@ pub trait HandlerClient {
         grant: &TurnGrant,
     ) -> impl Future<Output = io::Result<(String, ProcessOrigin)>> + Send;
     fn retire_process(&self, launch: &str) -> impl Future<Output = io::Result<()>> + Send;
+    /// Asks for a Turn for a cycle the agent started with no prompt active.
+    fn turn_start(&self) -> impl Future<Output = io::Result<TurnStart>> + Send;
+    /// Reports a change of pending background work while no Turn is claimed.
+    fn background_report(&self, pending: bool) -> impl Future<Output = io::Result<()>> + Send;
     fn append(
         &self,
         operation: Option<&str>,
@@ -524,34 +566,28 @@ async fn report_reply_check(
 }
 
 pub async fn refuse_turn(owner: &impl HandlerClient, attempt: &str) -> io::Result<()> {
-    refuse_turn_with_reason(owner, attempt, None).await
+    refuse_turn_with_reason(owner, attempt, None, false).await
 }
 
+/// `background_pending` is the retained session's, or false with no live agent.
 async fn refuse_turn_with_reason(
     owner: &impl HandlerClient,
     attempt: &str,
     reason: Option<FailureReason>,
+    background_pending: bool,
 ) -> io::Result<()> {
+    let observation = FinishObservation {
+        background_pending,
+        ..FinishObservation::default()
+    };
     match owner
-        .finish(
-            None,
-            attempt,
-            Outcome::Failed,
-            reason,
-            FinishObservation::default(),
-        )
+        .finish(None, attempt, Outcome::Failed, reason, observation.clone())
         .await?
     {
         FinishReply::Reported => Ok(()),
         FinishReply::Cancelled { attempt_id } if attempt_id == attempt => {
             match owner
-                .finish(
-                    None,
-                    attempt,
-                    Outcome::Cancelled,
-                    None,
-                    FinishObservation::default(),
-                )
+                .finish(None, attempt, Outcome::Cancelled, None, observation)
                 .await?
             {
                 FinishReply::Cancelled { attempt_id } if attempt_id == attempt => Ok(()),

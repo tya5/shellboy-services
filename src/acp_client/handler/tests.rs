@@ -24,6 +24,10 @@ pub(super) struct FakeOwner {
     checks: Mutex<Vec<(String, CheckReport)>>,
     pub(super) origins: Mutex<Vec<(bool, String)>>,
     pub(super) held_append: Mutex<Option<HeldAppend>>,
+    /// `background_pending` of each finish, in order.
+    pub(super) pending: Mutex<Vec<bool>>,
+    /// Each `agent.background.report` value, in order.
+    pub(super) reports: Mutex<Vec<bool>>,
 }
 
 impl HandlerClient for FakeOwner {
@@ -62,6 +66,13 @@ impl HandlerClient for FakeOwner {
             .push((false, launch.strip_prefix("fixture:").unwrap().into()));
         Ok(())
     }
+    async fn turn_start(&self) -> io::Result<TurnStart> {
+        Err(io::Error::other("The runtime tests answer cycles directly"))
+    }
+    async fn background_report(&self, pending: bool) -> io::Result<()> {
+        self.reports.lock().unwrap().push(pending);
+        Ok(())
+    }
     async fn append(
         &self,
         operation: Option<&str>,
@@ -87,8 +98,12 @@ impl HandlerClient for FakeOwner {
         attempt: &str,
         outcome: Outcome,
         reason: Option<FailureReason>,
-        _observation: FinishObservation,
+        observation: FinishObservation,
     ) -> io::Result<FinishReply> {
+        self.pending
+            .lock()
+            .unwrap()
+            .push(observation.background_pending);
         if reason.is_some() {
             self.failure_reasons.lock().unwrap().push(reason);
         }
@@ -953,5 +968,330 @@ fn session_update_matches_the_core_wire() {
     assert_eq!(
         serde_json::to_value(FailureReason::SessionResumeFailed).unwrap(),
         json!("session_resume_failed")
+    );
+}
+
+// Core #713: agent-started Turns. Each test names the Services contract rule it covers.
+
+fn chunk(text: &str) -> Value {
+    json!({"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}})
+}
+
+fn task(id: &str, kind: &str) -> Value {
+    json!({"update":{"sessionUpdate":"async_task_spawned","asyncTaskId":id,"taskType":kind}})
+}
+
+fn task_state(id: &str, state: &str) -> Value {
+    json!({"update":{"sessionUpdate":"async_task_state_update","asyncTaskId":id,"state":state}})
+}
+
+struct Wake {
+    _root: tempfile::TempDir,
+    audit: std::path::PathBuf,
+    fixture: Fixture,
+    owner: Arc<FakeOwner>,
+}
+
+impl Wake {
+    fn new(script: Value) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let audit = root.path().join("audit.jsonl");
+        let fixture = Fixture::new("wake-thread")
+            .with_script(&root.path().join("scenario.json"), script)
+            .with_audit(&audit);
+        Self {
+            _root: root,
+            audit,
+            fixture,
+            owner: Arc::new(FakeOwner::default()),
+        }
+    }
+
+    fn grant(&self, attempt: &str, prompt: Option<&str>) -> TurnGrant {
+        let session = match self.session_id() {
+            Some(id) => json!({"mode":"continue","id":id}),
+            None => json!({"mode":"fresh"}),
+        };
+        let (input, trigger) = match prompt {
+            Some(text) => (
+                json!([{"content":[{"type":"input_text","text":text}]}]),
+                "input",
+            ),
+            None => (json!([]), "agent"),
+        };
+        serde_json::from_value(json!({
+            "attempt_id":attempt, "thread_id":"wake-thread", "run_id":"run", "turn_id":"turn",
+            "cwd":self.fixture.cwd, "session":session, "instructions":null,
+            "input":input, "attachments":[], "trigger":trigger,
+        }))
+        .unwrap()
+    }
+
+    fn session_id(&self) -> Option<String> {
+        session_updates(&self.owner)
+            .first()
+            .map(|start| match start {
+                SessionStart::Loaded { id }
+                | SessionStart::Fresh { id }
+                | SessionStart::Handoff { id, .. } => id.clone(),
+            })
+    }
+
+    async fn turn(
+        &self,
+        grant: TurnGrant,
+        session: Option<runtime::ThreadSession>,
+        cancel: oneshot::Receiver<()>,
+    ) -> Option<runtime::ThreadSession> {
+        runtime::turn(
+            Arc::clone(&self.owner),
+            &self.fixture.command(),
+            grant,
+            session,
+            cancel,
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn prompt(
+        &self,
+        attempt: &str,
+        text: &str,
+        session: Option<runtime::ThreadSession>,
+    ) -> runtime::ThreadSession {
+        let (_keep, cancel) = oneshot::channel();
+        self.turn(self.grant(attempt, Some(text)), session, cancel)
+            .await
+            .expect("session kept")
+    }
+
+    fn texts(&self, attempt: &str) -> Vec<String> {
+        self.owner
+            .updates
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, id, _)| id == attempt)
+            .filter_map(|(_, _, update)| match update {
+                Update::Text { delta } => Some(delta.clone()),
+                Update::Session { .. } => None,
+                other => panic!("unexpected update {other:?}"),
+            })
+            .collect()
+    }
+
+    fn methods(&self, method: &str) -> usize {
+        audit(&self.audit)
+            .iter()
+            .filter(|row| row["method"] == method)
+            .count()
+    }
+}
+
+/// Rules 1-3, 5 (`started`) and 9: a finished task stays pending until the
+/// agent's own cycle, which runs as a wake Turn without a prompt.
+#[tokio::test]
+async fn wake_turn_maps_the_agent_cycle_without_a_prompt() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let wake = Wake::new(json!({
+            "prompts":{"start":[task("bg-1", "shell"), task_state("bg-1", "completed"), chunk("started")]},
+            "afterPrompt":{"start":[
+                task("cycle-1", "turn"),
+                {"permission":{"toolCall":{"toolCallId":"wake-tool","title":"Fixture"},
+                    "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}},
+                chunk("woken"), task_state("cycle-1", "completed"),
+            ]},
+        }));
+        let mut session = wake.prompt("prompted", "start", None).await;
+        // Ended after the prompt's cycle started: still pending at its finish.
+        assert_eq!(*wake.owner.pending.lock().unwrap(), [true]);
+        assert_eq!(session.read_idle().await.unwrap(), runtime::IdleSignal::CycleStarted);
+        let start = TurnStart::Started { run_id: "run".into(), turn_id: "wake".into() };
+        assert_eq!(session.answer_cycle(&*wake.owner, Ok(start)).await.unwrap(), runtime::CycleOwner::Grant);
+        let (_keep, cancel) = oneshot::channel();
+        let kept = wake.turn(wake.grant("wake", None), Some(session), cancel).await;
+        kept.expect("completed wake keeps the session").shutdown().await.unwrap();
+
+        assert_eq!(*wake.owner.finishes.lock().unwrap(), [("prompted".into(), Outcome::Completed), ("wake".into(), Outcome::Completed)]);
+        // The cycle consumed the finished task.
+        assert_eq!(*wake.owner.pending.lock().unwrap(), [true, false]);
+        // No session update, prompt or instructions for the wake Turn.
+        assert_eq!(wake.texts("wake"), ["woken"]);
+        assert_eq!(wake.methods("session/prompt"), 1);
+        // The permission went to the Turn's owner path (denied without authority).
+        assert_eq!(audited(&audit(&wake.audit), "after_permission"), [&json!("cancelled")]);
+        // The launch origin is reused; no new origin for the wake Turn.
+        assert_eq!(wake.owner.origins.lock().unwrap().iter().filter(|(issued, _)| *issued).count(), 1);
+        assert!(wake.owner.reports.lock().unwrap().is_empty());
+    })
+    .await
+    .unwrap();
+}
+
+/// Rule 4 and rule 5's refusals and other errors.
+#[tokio::test]
+async fn refused_or_failed_start_cancels_the_cycle() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        for answer in ["no_live_run", "stopping", "recovery_wait", "error"] {
+            let wake = Wake::new(json!({
+                "prompts":{"start":[chunk("ok")], "again":[chunk("again")]},
+                "afterPrompt":{"start":[
+                    task("mon-1", "monitor"), task("sh-2", "shell"), task_state("sh-2", "completed"),
+                    task("cycle-1", "turn"), task_state("cycle-1", "completed"),
+                ]},
+            }));
+            let mut session = wake.prompt("prompted", "start", None).await;
+            // Between Turns a change is reported once; a task end alone is not a change.
+            assert_eq!(session.read_idle().await.unwrap(), runtime::IdleSignal::Background(true));
+            session.report_background(&*wake.owner, true).await;
+            assert_eq!(session.read_idle().await.unwrap(), runtime::IdleSignal::CycleStarted);
+            let start = match answer {
+                "error" => Err(io::Error::other("lost start reply")),
+                reason => Ok(serde_json::from_value(json!({"kind":"refused","reason":reason})).unwrap()),
+            };
+            assert_eq!(session.answer_cycle(&*wake.owner, start).await.unwrap(), runtime::CycleOwner::Idle, "{answer}");
+            let session = wake.prompt("again", "again", Some(session)).await;
+            session.shutdown().await.unwrap();
+
+            assert_eq!(wake.methods("session/cancel"), 1, "{answer}");
+            assert_eq!(wake.texts("again"), ["again"], "{answer}");
+            if answer == "error" {
+                // The set is kept; the next finish carries the unfinished monitor.
+                assert_eq!(*wake.owner.reports.lock().unwrap(), [true]);
+                assert_eq!(*wake.owner.pending.lock().unwrap(), [false, true]);
+            } else {
+                assert_eq!(*wake.owner.reports.lock().unwrap(), [true, false], "{answer}");
+                assert_eq!(*wake.owner.pending.lock().unwrap(), [false, false], "{answer}");
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// Rule 5 `turn_active`: the cycle's frames belong to the prompted Turn, and
+/// the tasks it consumed are gone before that Turn's finish.
+#[tokio::test]
+async fn turn_active_cycle_belongs_to_the_prompted_turn() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let wake = Wake::new(json!({
+            "prompts":{
+                "start":[task("bg-1", "shell"), chunk("started")],
+                "next":[chunk("merged"), task_state("cycle-1", "completed")],
+            },
+            "afterPrompt":{"start":[task_state("bg-1", "completed"), task("cycle-1", "turn")]},
+        }));
+        let mut session = wake.prompt("prompted", "start", None).await;
+        assert_eq!(
+            session.read_idle().await.unwrap(),
+            runtime::IdleSignal::CycleStarted
+        );
+        let start = TurnStart::Refused {
+            reason: StartRefusal::TurnActive,
+        };
+        assert_eq!(
+            session.answer_cycle(&*wake.owner, Ok(start)).await.unwrap(),
+            runtime::CycleOwner::Grant
+        );
+        let session = wake.prompt("next", "next", Some(session)).await;
+        session.shutdown().await.unwrap();
+
+        assert_eq!(wake.texts("next"), ["merged"]);
+        assert_eq!(*wake.owner.pending.lock().unwrap(), [true, false]);
+        assert_eq!(wake.methods("session/cancel"), 0);
+        assert!(wake.owner.reports.lock().unwrap().is_empty());
+    })
+    .await
+    .unwrap();
+}
+
+/// Rules 6 and 7: an interrupted wake Turn cancels the cycle, finishes
+/// cancelled with the work still pending, and keeps the process.
+#[tokio::test]
+async fn interrupted_wake_turn_keeps_pending_work_and_process() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let wake = Wake::new(json!({
+            "prompts":{"start":[task("bg-1", "shell"), chunk("started")], "again":[chunk("again")]},
+            "afterPrompt":{"start":[task("cycle-1", "turn"), chunk("partial")]},
+        }));
+        let mut session = wake.prompt("prompted", "start", None).await;
+        assert_eq!(
+            session.read_idle().await.unwrap(),
+            runtime::IdleSignal::CycleStarted
+        );
+        let start = TurnStart::Started {
+            run_id: "run".into(),
+            turn_id: "wake".into(),
+        };
+        session.answer_cycle(&*wake.owner, Ok(start)).await.unwrap();
+        let (observed, append_in_flight) = oneshot::channel();
+        let (release, receipt) = oneshot::channel();
+        *wake.owner.held_append.lock().unwrap() = Some((observed, receipt));
+        let (stop, cancel) = oneshot::channel();
+        let drive = wake.turn(wake.grant("wake", None), Some(session), cancel);
+        let interrupt = async {
+            append_in_flight.await.unwrap();
+            stop.send(()).unwrap();
+            release.send(Ok(AppendReply::Accepted)).unwrap();
+        };
+        let (kept, ()) = tokio::join!(drive, interrupt);
+        // The same process takes the next prompt; the queued cancel goes first.
+        let session = wake.prompt("again", "again", kept).await;
+        session.shutdown().await.unwrap();
+
+        assert_eq!(wake.texts("wake"), ["partial"]);
+        assert_eq!(
+            *wake.owner.finishes.lock().unwrap(),
+            [
+                ("prompted".into(), Outcome::Completed),
+                ("wake".into(), Outcome::Cancelled),
+                ("again".into(), Outcome::Completed)
+            ]
+        );
+        assert_eq!(*wake.owner.pending.lock().unwrap(), [true, true, true]);
+        assert_eq!(wake.methods("initialize"), 1);
+        assert_eq!(wake.methods("session/cancel"), 1);
+        assert_eq!(wake.methods("session/prompt"), 2);
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn decodes_turn_trigger_and_start_answers() {
+    let grant = |trigger: Option<&str>| {
+        let mut value = json!({"attempt_id":"a", "thread_id":"t", "run_id":"r", "turn_id":"u", "cwd":"/fixture",
+            "session":{"mode":"fresh"}, "instructions":null, "input":[], "attachments":[]});
+        if let Some(trigger) = trigger {
+            value["trigger"] = json!(trigger);
+        }
+        serde_json::from_value::<TurnGrant>(value).unwrap().trigger
+    };
+    assert_eq!(grant(Some("input")), Trigger::Input);
+    assert_eq!(grant(Some("agent")), Trigger::Agent);
+    assert_eq!(grant(None), Trigger::Input);
+    assert_eq!(
+        serde_json::from_value::<TurnStart>(json!({"kind":"started","run_id":"r","turn_id":"u"}))
+            .unwrap(),
+        TurnStart::Started {
+            run_id: "r".into(),
+            turn_id: "u".into()
+        }
+    );
+    for (reason, expected) in [
+        ("turn_active", StartRefusal::TurnActive),
+        ("no_live_run", StartRefusal::NoLiveRun),
+        ("stopping", StartRefusal::Stopping),
+        ("recovery_wait", StartRefusal::RecoveryWait),
+    ] {
+        assert_eq!(
+            serde_json::from_value::<TurnStart>(json!({"kind":"refused","reason":reason})).unwrap(),
+            TurnStart::Refused { reason: expected }
+        );
+    }
+    // An unknown reason is not guessed; it is the "any other error" path.
+    assert!(
+        serde_json::from_value::<TurnStart>(json!({"kind":"refused","reason":"later"})).is_err()
     );
 }

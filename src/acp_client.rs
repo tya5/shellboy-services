@@ -7,7 +7,12 @@ mod tests;
 mod wire;
 
 use serde_json::{Value, json};
-use std::{collections::VecDeque, ffi::OsString, io, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    ffi::OsString,
+    io,
+    path::Path,
+};
 use wire::{SendDisposition, Wire, invalid, response};
 
 const MAX_PENDING: usize = 16;
@@ -488,9 +493,54 @@ enum PromptCancellation {
 }
 
 struct Active {
-    id: u64,
+    /// The prompt request, or `None` for a cycle the agent started on its own.
+    id: Option<u64>,
     phase: PromptPhase,
     approval: Option<PendingApproval>,
+}
+
+/// What an AIR async-task frame changed (Core #713).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Autonomous {
+    /// A background `shell` or `monitor` task was added or marked finished.
+    Background,
+    /// The agent started a `taskType: turn` cycle.
+    CycleStarted,
+    /// The agent's cycle ended with this state.
+    CycleEnded(String),
+}
+
+/// Background `shell` and `monitor` tasks the agent reported (Core #713).
+/// A finished task stays until a cycle that started after it ended consumes it.
+#[derive(Default)]
+struct Background {
+    /// Task ID to whether the agent reported it finished.
+    tasks: BTreeMap<String, bool>,
+    /// Finished tasks present when the current cycle started.
+    consumed: BTreeSet<String>,
+    /// The non-empty-ness Core last heard, through a finish or a report.
+    reported: bool,
+}
+
+impl Background {
+    fn consume_finished(&mut self) {
+        let finished = self
+            .tasks
+            .iter()
+            .filter(|(_, finished)| **finished)
+            .map(|(id, _)| id.clone());
+        self.consumed.extend(finished);
+    }
+
+    fn remove_consumed(&mut self) {
+        for id in std::mem::take(&mut self.consumed) {
+            self.tasks.remove(&id);
+        }
+    }
+
+    fn pending(&self) -> bool {
+        !self.tasks.is_empty()
+    }
 }
 
 struct HeldPrompt {
@@ -514,6 +564,7 @@ pub struct Agent {
     active: Option<Active>,
     approval_serial: u64,
     autonomous_task: Option<String>,
+    background: Background,
 }
 
 /// What to open for one Thread session.
@@ -597,59 +648,138 @@ impl Agent {
                 active: None,
                 approval_serial: 0,
                 autonomous_task: None,
+                background: Background::default(),
             },
             startup,
         ))
     }
 
-    pub(crate) async fn read_idle_frame(&mut self) -> io::Result<()> {
+    /// Reads one frame between Turns and returns what an AIR async-task frame changed.
+    pub(crate) async fn read_idle_frame(&mut self) -> io::Result<Option<Autonomous>> {
         let frame = self.wire.receive().await?;
         self.handle_idle_frame(&frame)
     }
 
-    fn handle_idle_frame(&mut self, frame: &Value) -> io::Result<()> {
-        if !self.observe_autonomous(frame) && !self.apply_config_update(frame)? {
+    fn handle_idle_frame(&mut self, frame: &Value) -> io::Result<Option<Autonomous>> {
+        if let Some(observed) = self.observe_autonomous(frame) {
+            return Ok(observed);
+        }
+        if !self.apply_config_update(frame)? {
             self.wire.refuse_request(frame)?;
         }
-        Ok(())
+        Ok(None)
     }
 
-    // Claude's ACP v1 AIR extension has one explicit autonomous turn at a time.
-    // Keep the opaque ID only for matching the terminal bookend; log no payload.
-    fn observe_autonomous(&mut self, frame: &Value) -> bool {
+    // Claude's ACP v1 AIR extension has one explicit autonomous turn at a time;
+    // `shell` and `monitor` tasks are the agent's background work (Core #713).
+    // Keep opaque IDs only for matching terminal states; log no payload.
+    // `None`: not an async-task frame. `Some(None)`: one that changed nothing.
+    fn observe_autonomous(&mut self, frame: &Value) -> Option<Option<Autonomous>> {
         let params = &frame["params"];
+        let update = &params["update"];
+        let kind = update["sessionUpdate"].as_str();
         if frame.get("id").is_some()
             || frame["method"] != "session/update"
             || params["sessionId"] != self.session_id
+            || !matches!(kind, Some("async_task_spawned" | "async_task_state_update"))
         {
-            return false;
+            return None;
         }
-        let update = &params["update"];
-        let id = update["asyncTaskId"].as_str();
-        match update["sessionUpdate"].as_str() {
-            Some("async_task_spawned") if update["taskType"] == "turn" => {
-                if let Some(id) = id
-                    && self.autonomous_task.is_none()
-                {
+        let Some(id) = update["asyncTaskId"].as_str() else {
+            return Some(None);
+        };
+        let state = update["state"].as_str();
+        Some(match kind {
+            Some("async_task_spawned") => match update["taskType"].as_str() {
+                Some("turn") if self.autonomous_task.is_none() => {
                     self.autonomous_task = Some(id.to_owned());
+                    // Finished tasks present now are the ones this cycle was told about.
+                    self.background.consume_finished();
                     eprintln!("ACP autonomous foreground work started");
+                    Some(Autonomous::CycleStarted)
                 }
-                true
-            }
-            Some("async_task_state_update")
-                if id.is_some() && id == self.autonomous_task.as_deref() =>
-            {
-                if matches!(
-                    update["state"].as_str(),
-                    Some("completed" | "failed" | "cancelled")
-                ) {
+                Some("shell" | "monitor") => {
+                    self.background.tasks.entry(id.to_owned()).or_insert(false);
+                    Some(Autonomous::Background)
+                }
+                _ => None,
+            },
+            _ if self.autonomous_task.as_deref() == Some(id) => match state {
+                Some(state @ ("completed" | "failed" | "cancelled")) => {
                     self.autonomous_task = None;
+                    self.background.remove_consumed();
                     eprintln!("ACP autonomous foreground work ended");
+                    Some(Autonomous::CycleEnded(state.to_owned()))
                 }
-                true
-            }
-            _ => false,
+                _ => None,
+            },
+            _ => match self.background.tasks.get_mut(id) {
+                Some(finished)
+                    if !*finished && matches!(state, Some("completed" | "failed" | "stopped")) =>
+                {
+                    *finished = true;
+                    Some(Autonomous::Background)
+                }
+                _ => None,
+            },
+        })
+    }
+
+    /// Whether the agent has background work that can start a cycle of its own.
+    pub(crate) fn background_pending(&self) -> bool {
+        self.background.pending()
+    }
+
+    /// The value to report between Turns when it differs from what Core last heard.
+    pub(crate) fn background_change(&self) -> Option<bool> {
+        let pending = self.background.pending();
+        (pending != self.background.reported).then_some(pending)
+    }
+
+    /// Core has been told `pending`, or the report is not repeated.
+    pub(crate) fn background_reported(&mut self, pending: bool) {
+        self.background.reported = pending;
+    }
+
+    /// Core refused a cycle with no Run to carry it: the work is not carried.
+    pub(crate) fn clear_background(&mut self) {
+        self.background = Background::default();
+    }
+
+    /// The `background_pending` for a finish without a cycle of its own.
+    pub(crate) fn pending_at_finish(&mut self) -> bool {
+        let pending = self.background.pending();
+        self.background.reported = pending;
+        pending
+    }
+
+    /// Finish facts for the cycle that is ending. Tasks that were already
+    /// finished when it started were delivered to it, so they are removed first.
+    fn finish_observation(&mut self, usage: Option<AttemptUsage>) -> handler::FinishObservation {
+        self.background.remove_consumed();
+        handler::FinishObservation {
+            usage,
+            reported_selection: self.reported_selection(),
+            background_pending: self.pending_at_finish(),
         }
+    }
+
+    /// Cancels a cycle that no Turn will carry. No prompt is active.
+    pub(crate) fn cancel_cycle(&mut self) -> io::Result<()> {
+        self.wire.send(json!({"jsonrpc":"2.0", "method":"session/cancel", "params":{"sessionId":self.session_id}}))
+    }
+
+    /// Drives the agent-started cycle as a Turn without sending a prompt.
+    pub(crate) fn begin_cycle(&mut self) -> io::Result<()> {
+        if self.active.is_some() || self.autonomous_task.is_none() {
+            return Err(invalid("No agent-started cycle to drive"));
+        }
+        self.active = Some(Active {
+            id: None,
+            phase: PromptPhase::Running,
+            approval: None,
+        });
+        Ok(())
     }
 
     pub async fn shutdown(self) -> io::Result<ChildExit> {
@@ -775,8 +905,10 @@ impl Agent {
                 "sessionId":self.session_id, "prompt":[{"type":"text", "text":text}]
             }),
         )?;
+        // The prompt's cycle is told about every task finished before it.
+        self.background.consume_finished();
         self.active = Some(Active {
-            id,
+            id: Some(id),
             phase: PromptPhase::Running,
             approval: None,
         });
@@ -796,10 +928,9 @@ impl Agent {
             PromptPhase::Cancelling => return Ok(PromptCancellation::MayHaveRun),
             PromptPhase::Running => {}
         }
-        if matches!(
-            self.wire.retire_unsent(active.id),
-            SendDisposition::UnsentRetired
-        ) {
+        if let Some(id) = active.id
+            && matches!(self.wire.retire_unsent(id), SendDisposition::UnsentRetired)
+        {
             active.phase = PromptPhase::CancelledBeforeSend;
             return Ok(PromptCancellation::NotSent);
         }
@@ -847,26 +978,35 @@ impl Agent {
                 .active
                 .as_ref()
                 .ok_or_else(|| invalid("No active prompt"))?;
-            if active.phase == PromptPhase::CancelledBeforeSend {
+            // A cancelled agent-started cycle has no prompt response to wait for;
+            // its remaining frames are read between Turns.
+            if active.phase == PromptPhase::CancelledBeforeSend
+                || (active.id.is_none() && active.phase == PromptPhase::Cancelling)
+            {
                 self.active = None;
+                // Nothing ran to report a selection for.
                 return Ok(Event::Finished {
                     reason: "cancelled".into(),
-                    observation: handler::FinishObservation::default(),
+                    observation: handler::FinishObservation {
+                        reported_selection: None,
+                        ..self.finish_observation(None)
+                    },
                 });
             }
             let id = active.id;
-            let frame = self.wire.receive_prompt(id).await?;
-            if let Some(reply) = response(&frame, active.id) {
+            let running = active.phase == PromptPhase::Running;
+            let frame = match id {
+                Some(id) => self.wire.receive_prompt(id).await?,
+                None => self.wire.receive().await?,
+            };
+            if let Some(reply) = id.and_then(|id| response(&frame, id)) {
                 if frame["jsonrpc"] == "2.0"
                     && frame.get("result").is_none()
                     && frame["error"]["code"].as_i64().is_some()
                     && frame["error"]["message"].is_string()
                 {
                     self.active = None;
-                    return Ok(Event::Refused(handler::FinishObservation {
-                        usage: None,
-                        reported_selection: self.reported_selection(),
-                    }));
+                    return Ok(Event::Refused(self.finish_observation(None)));
                 }
                 let reply = reply?;
                 let reason = text(reply, "stopReason")?.to_owned();
@@ -874,14 +1014,27 @@ impl Agent {
                 self.active = None;
                 return Ok(Event::Finished {
                     reason,
-                    observation: handler::FinishObservation {
-                        usage,
-                        reported_selection: self.reported_selection(),
-                    },
+                    observation: self.finish_observation(usage),
                 });
             }
-            let running = active.phase == PromptPhase::Running;
-            if self.observe_autonomous(&frame) || self.apply_config_update(&frame)? {
+            match self.observe_autonomous(&frame) {
+                // The agent-started cycle ends with its task; usage is unknown.
+                Some(Some(Autonomous::CycleEnded(state))) if id.is_none() => {
+                    self.active = None;
+                    let reason = if state == "completed" {
+                        "end_turn".to_owned()
+                    } else {
+                        format!("cycle_{state}")
+                    };
+                    return Ok(Event::Finished {
+                        reason,
+                        observation: self.finish_observation(None),
+                    });
+                }
+                Some(_) => continue,
+                None => {}
+            }
+            if self.apply_config_update(&frame)? {
                 continue;
             }
             let params = &frame["params"];

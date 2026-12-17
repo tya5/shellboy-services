@@ -23,6 +23,13 @@ commands; it emits scripted protocol facts only.
   without any further output until `session/cancel` returns `cancelled` on the
   original prompt. Use only the `quiet` action for a wholly silent prompt.
 
+- An `update` may also be an AIR `async_task_spawned` or
+  `async_task_state_update` payload (`taskType` `shell`, `monitor` or `turn`).
+  `afterPrompt` maps a prompt text to `update` and `permission` steps written
+  right after that prompt's result, as an agent does when a background task
+  ends and it starts a cycle of its own. They wait in the pipe until read.
+  Replies to those permission requests are audited as `after_permission`.
+
 - `burstAfterNew: true` emits 128 large user updates before reading another
   request. A `burst` prompt action emits 1 to 128 large agent text updates
   before resuming the script. These exercise full pipes without timing guesses.
