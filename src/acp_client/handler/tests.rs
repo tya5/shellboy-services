@@ -1087,14 +1087,7 @@ async fn session_report_carries_the_capabilities_its_initialize_advertised() {
             .await;
             assert_eq!(
                 session_capabilities(&owner),
-                [json!({
-                    "cwd_change": false,
-                    "resume": load,
-                    "rewind": false,
-                    "branch": false,
-                    "model_options": false,
-                    "mid_turn_input": false
-                })]
+                [json!({"load_session": load})]
             );
         }
     })
@@ -1187,29 +1180,26 @@ fn session_update_matches_the_core_wire() {
             id: "new".into(),
             cause: Some(ResumeUnavailable::NotFound),
         },
-        capabilities: Capabilities {
-            resume: true,
-            ..Capabilities::default()
-        },
+        capabilities: SessionCapabilities { load_session: true },
     };
     assert_eq!(
         serde_json::to_value(&update).unwrap(),
         json!({"kind":"session","session":{"start":"handoff","id":"new","cause":"not_found"},
-            "capabilities":{"cwd_change":false,"resume":true,"rewind":false,"branch":false,
-                "model_options":false,"mid_turn_input":false}})
+            "capabilities":{"load_session":true}})
     );
     let update = Update::Session {
         session: SessionStart::Handoff {
             id: "new".into(),
             cause: None,
         },
-        capabilities: Capabilities::default(),
+        capabilities: SessionCapabilities {
+            load_session: false,
+        },
     };
     assert_eq!(
         serde_json::to_value(&update).unwrap(),
         json!({"kind":"session","session":{"start":"handoff","id":"new"},
-            "capabilities":{"cwd_change":false,"resume":false,"rewind":false,"branch":false,
-                "model_options":false,"mid_turn_input":false}})
+            "capabilities":{"load_session":false}})
     );
     assert_eq!(
         serde_json::to_value(FailureReason::SessionResumeFailed).unwrap(),

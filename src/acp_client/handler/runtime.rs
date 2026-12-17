@@ -1,9 +1,10 @@
 //! One native ACP session per Thread; the coordinator owns settlement and routing.
 
 use super::{
-    AppendRefused, Capabilities, CoreRefusal, FailureReason, FinishReply, HandlerClient, Outcome,
-    ResumeUnavailable, SessionGrant, SessionStart, StartRefusal, Trigger, TurnGrant, TurnStart,
-    Update, check_append_attempt, drive_prompt, refuse_turn, refuse_turn_with_reason,
+    AppendRefused, CoreRefusal, FailureReason, FinishReply, HandlerClient, Outcome,
+    ResumeUnavailable, SessionCapabilities, SessionGrant, SessionStart, StartRefusal, Trigger,
+    TurnGrant, TurnStart, Update, check_append_attempt, drive_prompt, refuse_turn,
+    refuse_turn_with_reason,
 };
 use crate::acp_client::{
     Agent, Autonomous, Launch, PermissionPolicy, SelectionRefused, SessionRequest, SessionStartup,
@@ -195,11 +196,7 @@ async fn turn_grant(
             let start = SessionStart::Loaded {
                 id: session.agent.session_id.clone(),
             };
-            let capabilities = super::handshake_capabilities(
-                true,
-                Some(&session.agent.handshake.capabilities),
-                Vec::new(),
-            );
+            let capabilities = super::session_capabilities(&session.agent.handshake.capabilities);
             match report_session(&*owner, &grant.attempt_id, start, capabilities).await {
                 Ok(Reported::Accepted) => {}
                 Ok(Reported::Cancelled) => {
@@ -344,11 +341,7 @@ async fn turn_grant(
     };
     // Core binds the session before the first prompt. A session it did not
     // bind is retired rather than kept for a later grant.
-    let capabilities = super::handshake_capabilities(
-        true,
-        Some(&session.agent.handshake.capabilities),
-        Vec::new(),
-    );
+    let capabilities = super::session_capabilities(&session.agent.handshake.capabilities);
     match report_session(&*owner, &grant.attempt_id, start, capabilities).await {
         Ok(Reported::Accepted) => {}
         Ok(Reported::Cancelled | Reported::Refused) => {
@@ -399,7 +392,7 @@ async fn report_session(
     owner: &impl HandlerClient,
     attempt: &str,
     session: SessionStart,
-    capabilities: Capabilities,
+    capabilities: SessionCapabilities,
 ) -> io::Result<Reported> {
     match owner
         .append(

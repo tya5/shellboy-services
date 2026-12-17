@@ -259,7 +259,7 @@ pub enum Update {
     Session {
         session: SessionStart,
         /// What the new process's own initialize declared (Core #721).
-        capabilities: Capabilities,
+        capabilities: SessionCapabilities,
     },
     Text {
         delta: String,
@@ -342,6 +342,12 @@ pub enum AuthState {
     NotSignedIn,
 }
 
+/// The initialize facts of the process that opened a session; nothing else.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct SessionCapabilities {
+    pub load_session: bool,
+}
+
 #[derive(Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Capabilities {
     pub cwd_change: bool,
@@ -401,19 +407,32 @@ fn relay_cleanup_unconfirmed(error: &io::Error) -> bool {
         .is_some_and(|cause| cause.is::<RelayCleanupUnconfirmed>())
 }
 
-/// The one builder of the capabilities Core records for a handler: the
-/// connection check and every Turn's session report both use it.
+/// ACP `agentCapabilities.loadSession`, read once for both reports: the
+/// connection check's `resume` and every session report's `load_session`.
+fn declares_load_session(agent: Option<&serde_json::Value>) -> bool {
+    agent.and_then(|caps| caps["loadSession"].as_bool()) == Some(true)
+}
+
+/// The connection check's capabilities, with the catalogue session's models.
 pub(super) fn handshake_capabilities(
     version_ok: bool,
     agent: Option<&serde_json::Value>,
     models: Vec<String>,
 ) -> Capabilities {
     Capabilities {
-        resume: version_ok && agent.and_then(|caps| caps["loadSession"].as_bool()) == Some(true),
+        resume: version_ok && declares_load_session(agent),
         // Turns apply the Thread's model through the agent's own option.
         model_options: !models.is_empty(),
         models,
         ..Capabilities::default()
+    }
+}
+
+/// The session report's capabilities: only what this process's own
+/// initialize declared, never a placeholder for check-only facts.
+pub(super) fn session_capabilities(agent: &serde_json::Value) -> SessionCapabilities {
+    SessionCapabilities {
+        load_session: declares_load_session(Some(agent)),
     }
 }
 
