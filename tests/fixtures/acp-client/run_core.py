@@ -107,7 +107,7 @@ def smoke(core, handler, root):
     handler_log = root / "handler.stderr"
     argv = [sys.executable, "-c",
             "import os,runpy,sys; fd=os.open(sys.argv[1],os.O_WRONLY|os.O_CREAT|os.O_APPEND,0o600); "
-            "os.dup2(fd,2); runpy.run_path(sys.argv[2])['launch_probe'](sys.argv[3],123); "
+            "os.dup2(fd,2); runpy.run_path(sys.argv[2])['launch_probe'](sys.argv[3],126); "
             "os.environ['SHELLBOY_TEST_ACP_JOIN_DIR']=sys.argv[4]; "
             "os.execv(sys.argv[5],sys.argv[5:])", str(handler_log), __file__, str(core), str(joins), *argv]
     config = root / "config.toml"
