@@ -53,11 +53,12 @@ inherited API key over its subscription login.
 
 - Text input and streamed assistant text use ordinary Shellboy History. ACP
   tool calls and results are reported as tool facts, not Shellboy shell
-  executions. A call is forwarded once, with its merged complete input, under
-  the agent's tool name (`_meta.claudeCode.toolName`, else the ACP `kind`) and
-  not the display title; it is declared when it starts running or ends, so a
-  long call appears in History when it starts or finishes, not while its input
-  streams. The handler does not provide ACP filesystem or terminal tools
+  executions. A call is forwarded once, with its complete
+  input, under the agent's tool name (`_meta.claudeCode.toolName`, else the
+  ACP `kind`) and not the display title. It is declared at its first
+  non-null `rawInput`, which AIR sends only when complete, so a running call is
+  visible while it runs. Edit and Write text arrives as ACP `diff` blocks and
+  is stored as `diff` (`path`, `oldText`, `newText`) in the arguments. The handler does not provide ACP filesystem or terminal tools
   or grant permission requests without owner authority.
 - Image content in a tool result is never forwarded as base64. History holds
   a placeholder with the kind, media type and decoded byte size instead.
