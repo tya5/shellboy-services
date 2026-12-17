@@ -565,6 +565,9 @@ pub struct Agent {
     approval_serial: u64,
     autonomous_task: Option<String>,
     background: Background,
+    /// Core gave the running cycle to the next grant, which has not yet
+    /// carried it: no wake cycle began and no prompt reached the agent.
+    cycle_handed: bool,
 }
 
 /// What to open for one Thread session.
@@ -649,6 +652,7 @@ impl Agent {
                 approval_serial: 0,
                 autonomous_task: None,
                 background: Background::default(),
+                cycle_handed: false,
             },
             startup,
         ))
@@ -769,11 +773,22 @@ impl Agent {
         self.wire.send(json!({"jsonrpc":"2.0", "method":"session/cancel", "params":{"sessionId":self.session_id}}))
     }
 
+    /// Core gave the running cycle to the next grant (`started` or `turn_active`).
+    pub(crate) fn hand_cycle(&mut self) {
+        self.cycle_handed = true;
+    }
+
+    /// Takes back a handed cycle that is still running with no Turn carrying it.
+    pub(crate) fn take_unowned_cycle(&mut self) -> bool {
+        std::mem::take(&mut self.cycle_handed) && self.autonomous_task.is_some()
+    }
+
     /// Drives the agent-started cycle as a Turn without sending a prompt.
     pub(crate) fn begin_cycle(&mut self) -> io::Result<()> {
         if self.active.is_some() || self.autonomous_task.is_none() {
             return Err(invalid("No agent-started cycle to drive"));
         }
+        self.cycle_handed = false;
         self.active = Some(Active {
             id: None,
             phase: PromptPhase::Running,
@@ -1000,6 +1015,8 @@ impl Agent {
                 None => self.wire.receive().await?,
             };
             if let Some(reply) = id.and_then(|id| response(&frame, id)) {
+                // The prompt reached the agent, so it carried any handed cycle.
+                self.cycle_handed = false;
                 if frame["jsonrpc"] == "2.0"
                     && frame.get("result").is_none()
                     && frame["error"]["code"].as_i64().is_some()

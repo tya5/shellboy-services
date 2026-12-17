@@ -1290,6 +1290,132 @@ async fn wake_turn_outcome_follows_the_cycle_end_state() {
     .unwrap();
 }
 
+fn handed_cycle_script() -> Value {
+    json!({
+        "prompts":{"start":[task("bg-1", "shell"), chunk("started")], "again":[chunk("again")]},
+        "afterPrompt":{"start":[task_state("bg-1", "completed"), task("cycle-1", "turn"), chunk("woken"), task_state("cycle-1", "completed")]},
+    })
+}
+
+async fn hand_to_prompted_turn(wake: &Wake) -> runtime::ThreadSession {
+    let mut session = wake.prompt("prompted", "start", None).await;
+    assert_eq!(
+        session.read_idle().await.unwrap(),
+        runtime::IdleSignal::CycleStarted
+    );
+    let start = TurnStart::Refused {
+        reason: StartRefusal::TurnActive,
+    };
+    assert_eq!(
+        session.answer_cycle(&*wake.owner, Ok(start)).await.unwrap(),
+        runtime::CycleOwner::Grant
+    );
+    session
+}
+
+/// A `turn_active` cycle whose Turn is refused before its prompt is sent runs
+/// with no prompt in flight: rule 5 again, so it still appears as a wake Turn.
+#[tokio::test]
+async fn refused_turn_returns_its_handed_cycle_to_core() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let wake = Wake::new(handed_cycle_script());
+        let session = hand_to_prompted_turn(&wake).await;
+        let mut refused = wake.grant("attached", Some("again"));
+        refused.attachments.push(json!({"kind":"image"}));
+        let (_keep, cancel) = oneshot::channel();
+        let mut session = wake
+            .turn(refused, Some(session), cancel)
+            .await
+            .expect("refusal keeps the session");
+        assert_eq!(
+            session.read_idle().await.unwrap(),
+            runtime::IdleSignal::CycleStarted
+        );
+        let start = TurnStart::Started {
+            run_id: "run".into(),
+            turn_id: "wake".into(),
+        };
+        assert_eq!(
+            session.answer_cycle(&*wake.owner, Ok(start)).await.unwrap(),
+            runtime::CycleOwner::Grant
+        );
+        let (_keep, cancel) = oneshot::channel();
+        let kept = wake
+            .turn(wake.grant("wake", None), Some(session), cancel)
+            .await;
+        kept.expect("completed wake keeps the session")
+            .shutdown()
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *wake.owner.finishes.lock().unwrap(),
+            [
+                ("prompted".into(), Outcome::Completed),
+                ("attached".into(), Outcome::Failed),
+                ("wake".into(), Outcome::Completed),
+            ]
+        );
+        assert_eq!(wake.texts("wake"), ["woken"]);
+        assert_eq!(*wake.owner.pending.lock().unwrap(), [true, true, false]);
+        assert_eq!(wake.methods("session/cancel"), 0);
+        assert_eq!(wake.methods("session/prompt"), 1);
+    })
+    .await
+    .unwrap();
+}
+
+/// Rule 6 for a `turn_active` cycle whose Turn is interrupted before its
+/// prompt is sent: through Core's cancelled answer, or through the interrupt
+/// signal with the Turn refused. The cycle is cancelled; the set is kept.
+#[tokio::test]
+async fn interrupted_turn_cancels_its_handed_cycle() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        for core_answer in [true, false] {
+            let wake = Wake::new(handed_cycle_script());
+            let session = hand_to_prompted_turn(&wake).await;
+            let (stop, cancel) = oneshot::channel();
+            let (observed, _seen) = oneshot::channel();
+            let grant = if core_answer {
+                let (release, receipt) = oneshot::channel();
+                release
+                    .send(Ok(AppendReply::Cancelled {
+                        attempt_id: Some("interrupted".into()),
+                    }))
+                    .unwrap();
+                *wake.owner.held_append.lock().unwrap() = Some((observed, receipt));
+                wake.grant("interrupted", Some("again"))
+            } else {
+                stop.send(()).unwrap();
+                let mut refused = wake.grant("interrupted", Some("again"));
+                refused.attachments.push(json!({"kind":"image"}));
+                refused
+            };
+            let session = wake
+                .turn(grant, Some(session), cancel)
+                .await
+                .expect("pending work keeps the session");
+            // The next prompt writes the queued cancel first.
+            let session = wake.prompt("again", "again", Some(session)).await;
+            session.shutdown().await.unwrap();
+
+            assert_eq!(
+                wake.methods("session/cancel"),
+                1,
+                "core answer {core_answer}"
+            );
+            assert_eq!(
+                wake.owner.pending.lock().unwrap()[..2],
+                [true, true],
+                "core answer {core_answer}"
+            );
+            assert!(wake.owner.reports.lock().unwrap().is_empty());
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[test]
 fn decodes_turn_trigger_and_start_answers() {
     let grant = |trigger: Option<&str>| {

@@ -115,7 +115,10 @@ next cycle starts, because that cycle is how the agent is told about it.
   never shown as a failure). Usage is unknown.
 - If a prompted Turn is already on its way (`turn_active`), the cycle's output
   belongs to that Turn, and the handler reads nothing until that grant
-  arrives. That Turn is live, so the person sees Stop meanwhile. If the Run has ended, is stopping or waits for
+  arrives. That Turn is live, so the person sees Stop meanwhile.
+  If that Turn ends before its prompt reaches the agent, an interrupt or Stop
+  cancels the cycle and keeps the pending work; any other end (a refusal) asks
+  Core for a Turn again, so the follow-up still appears in a wake Turn. If the Run has ended, is stopping or waits for
   recovery, the handler cancels the cycle and reports no pending work.
 - Stop and interrupts work as for any Turn. An interrupt cancels the cycle;
   background work survives it and stays reported. A process exit ends the

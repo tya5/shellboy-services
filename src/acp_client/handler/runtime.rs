@@ -54,6 +54,11 @@ impl ThreadSession {
     /// Reads between Turns until the agent closes its output or something
     /// needs Core. Cancellation-safe between frames.
     pub async fn read_idle(&mut self) -> io::Result<IdleSignal> {
+        // A handed cycle whose Turn ended before its prompt reached the agent
+        // is running with no prompt in flight: ask Core again (rule 5).
+        if self.agent.take_unowned_cycle() {
+            return Ok(IdleSignal::CycleStarted);
+        }
         loop {
             match self.agent.read_idle_frame().await {
                 // No prompt is active: ask Core before reading the cycle's frames.
@@ -96,7 +101,10 @@ impl ThreadSession {
             Ok(TurnStart::Started { .. })
             | Ok(TurnStart::Refused {
                 reason: StartRefusal::TurnActive,
-            }) => Ok(CycleOwner::Grant),
+            }) => {
+                self.agent.hand_cycle();
+                Ok(CycleOwner::Grant)
+            }
             Ok(TurnStart::Refused {
                 reason:
                     StartRefusal::NoLiveRun | StartRefusal::Stopping | StartRefusal::RecoveryWait,
@@ -115,6 +123,14 @@ impl ThreadSession {
         }
     }
 
+    /// Cancels a handed cycle that no prompt carried, keeping the pending set.
+    fn cancel_unowned_cycle(&mut self) -> io::Result<()> {
+        if self.agent.take_unowned_cycle() {
+            self.agent.cancel_cycle()?;
+        }
+        Ok(())
+    }
+
     pub async fn shutdown(self) -> io::Result<crate::acp_client::ChildExit> {
         self.agent.shutdown().await
     }
@@ -129,6 +145,24 @@ pub async fn turn(
     session: Option<ThreadSession>,
     mut cancel: oneshot::Receiver<()>,
 ) -> io::Result<Option<ThreadSession>> {
+    let mut kept = turn_grant(owner, config, grant, session, &mut cancel).await?;
+    // A cycle handed to this Turn whose prompt never reached the agent: an
+    // interrupt cancels it (rule 6) and keeps the set; otherwise the idle lane
+    // asks Core for it again.
+    let interrupted = !matches!(cancel.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+    if interrupted && let Some(session) = kept.as_mut() {
+        session.cancel_unowned_cycle()?;
+    }
+    Ok(kept)
+}
+
+async fn turn_grant(
+    owner: Arc<impl HandlerClient + Send + Sync + 'static>,
+    config: &AgentCommand,
+    grant: TurnGrant,
+    session: Option<ThreadSession>,
+    cancel: &mut oneshot::Receiver<()>,
+) -> io::Result<Option<ThreadSession>> {
     let mut session = match session {
         Some(session) if session.exited() => {
             session.shutdown().await?;
@@ -142,7 +176,7 @@ pub async fn turn(
             refuse_turn(&*owner, &grant.attempt_id).await?;
             return Ok(None);
         };
-        return run_cycle(&*owner, grant, session, &mut cancel).await;
+        return run_cycle(&*owner, grant, session, cancel).await;
     }
     let Some(prompt) = text_prompt(&grant) else {
         refuse_retained(&*owner, &grant.attempt_id, session.as_mut()).await?;
@@ -164,6 +198,8 @@ pub async fn turn(
             match report_session(&*owner, &grant.attempt_id, start).await {
                 Ok(Reported::Accepted) => {}
                 Ok(Reported::Cancelled) => {
+                    // Core observed an interrupt before the prompt was sent.
+                    session.cancel_unowned_cycle()?;
                     refuse_retained(&*owner, &grant.attempt_id, Some(&mut session)).await?;
                     return Ok(Some(session));
                 }
@@ -179,7 +215,7 @@ pub async fn turn(
             }
             // The original launch credential stays revoked; only this handler claim
             // can authorize appends and Finish for the new prompt.
-            return run_prompt(&*owner, grant, session, prompt, false, &mut cancel).await;
+            return run_prompt(&*owner, grant, session, prompt, false, cancel).await;
         }
         // Core no longer names this live session for the Thread (for example
         // after a session reset). Retire it and open what the grant asks for.
@@ -256,7 +292,7 @@ pub async fn turn(
         request,
         PermissionPolicy::Ask,
         async {
-            let _ = (&mut cancel).await;
+            let _ = (&mut *cancel).await;
         },
         async move { exit_owner.retire_process(&exit_launch).await },
     )
@@ -328,7 +364,7 @@ pub async fn turn(
         _ => prompt,
     };
     let new = matches!(startup, SessionStartup::New { .. });
-    run_prompt(&*owner, grant, session, prompt, new, &mut cancel).await
+    run_prompt(&*owner, grant, session, prompt, new, cancel).await
 }
 
 /// Refuses a Turn while keeping the session; its pending work stays reported.
