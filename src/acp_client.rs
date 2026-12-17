@@ -1021,10 +1021,12 @@ impl Agent {
                 // The agent-started cycle ends with its task; usage is unknown.
                 Some(Some(Autonomous::CycleEnded(state))) if id.is_none() => {
                     self.active = None;
-                    let reason = if state == "completed" {
-                        "end_turn".to_owned()
-                    } else {
-                        format!("cycle_{state}")
+                    // A cancelled cycle follows a Stop or interrupt: outcome
+                    // cancelled, as for an interrupted Turn, never failed.
+                    let reason = match state.as_str() {
+                        "completed" => "end_turn".to_owned(),
+                        "cancelled" => "cancelled".to_owned(),
+                        other => format!("cycle_{other}"),
                     };
                     return Ok(Event::Finished {
                         reason,

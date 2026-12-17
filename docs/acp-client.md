@@ -110,9 +110,12 @@ next cycle starts, because that cycle is how the agent is told about it.
   unread until Core answers. If Core opens a Turn, its grant has
   `trigger: agent`: the handler sends no prompt, session update or
   instructions, and reports the cycle's text, tools and permission requests
-  like a prompted Turn's. The Turn ends with the cycle; usage is unknown.
+  like a prompted Turn's. The Turn ends with the cycle: `completed` finishes
+  completed, `failed` failed, and `cancelled` cancelled (a Stop or interrupt,
+  never shown as a failure). Usage is unknown.
 - If a prompted Turn is already on its way (`turn_active`), the cycle's output
-  belongs to that Turn. If the Run has ended, is stopping or waits for
+  belongs to that Turn, and the handler reads nothing until that grant
+  arrives. That Turn is live, so the person sees Stop meanwhile. If the Run has ended, is stopping or waits for
   recovery, the handler cancels the cycle and reports no pending work.
 - Stop and interrupts work as for any Turn. An interrupt cancels the cycle;
   background work survives it and stays reported. A process exit ends the
