@@ -81,7 +81,8 @@ def smoke(core, handler, root):
     scenario["quietWitness"] = str(witness)
     scenario["observeCancel"] = True
     scenario["cancelGate"] = dict(seen=str(cancel_seen), release=str(cancel_release))
-    scenario["savedSessionId"] = "fake-session-1"
+    # Unique session IDs that any later process can load, as a resumable agent's.
+    scenario["sessionStore"] = str(root / "agent-sessions")
     scenario["loadSession"] = False
     scenario["prompts"].update({
         "usage reported": [{"thread_identity": True}, {"finish_usage": dict(
@@ -167,6 +168,11 @@ def smoke(core, handler, root):
         return sorted((json.loads(line) for path in audit.glob("*.jsonl")
                        for line in path.read_text().splitlines()), key=lambda row: row["observed_ns"])
 
+    def saved_session(thread):
+        """The last session opened for the Thread: the one Core saved."""
+        return [row["new_session"] for row in audit_rows() if "new_session" in row
+                and row.get("thread") == thread][-1]
+
     try:
         with running_owner(root, base, config, env) as (owner, original_instance):
             first = call("thread", "create")["thread_id"]
@@ -244,10 +250,10 @@ def smoke(core, handler, root):
                     completed_prompt(cancelled_thread)
                 rows = audit_rows()[prefix:]
                 assert not any(row.get("method") == "session/load" for row in rows), rows
-                first, replacement = [row for row in rows if row.get("method") == "session/new"]
-                assert first["pid"] != replacement["pid"], rows
-                assert first["pid"] not in first["joined"], first
-                assert first["pid"] in replacement["joined"], (first, replacement)
+                cancelled, replacement = [row for row in rows if row.get("method") == "session/new"]
+                assert cancelled["pid"] != replacement["pid"], rows
+                assert cancelled["pid"] not in cancelled["joined"], cancelled
+                assert cancelled["pid"] in replacement["joined"], (cancelled, replacement)
             # Delivery commits with the first Turn. The reminder's issuing
             # attempt must let the replacement child reply to that open duty.
             scenario["loadSession"] = True
@@ -279,7 +285,7 @@ def smoke(core, handler, root):
             prefix = len(audit_rows())
             completed_prompt(continuity)
             resumed = audit_rows()[prefix:]
-            assert loaded(resumed, "fake-session-1", continuity), resumed
+            assert loaded(resumed, saved_session(continuity), continuity), resumed
             assert not any(row.get("method") == "session/new" for row in resumed), resumed
             assert fresh_notice_ids() == fresh_ids
 
@@ -309,7 +315,7 @@ def smoke(core, handler, root):
             assert not any(row["kind"] == "assistant_response" for row in history(continuity, failed_run))
             assert fresh_notice_ids() == fresh_ids
             rows = audit_rows()[prefix:]
-            assert loaded(rows, "fake-session-1", continuity), rows
+            assert loaded(rows, saved_session(continuity), continuity), rows
             assert not any(row.get("method") in ("session/new", "session/prompt") for row in rows), rows
             del scenario["ambiguousLoad"]
 
@@ -356,7 +362,7 @@ def smoke(core, handler, root):
             assert replacement_instance != original_instance
             completed_prompt(thread)
             rows = audit_rows()[old_audit_size:]
-            assert loaded(rows, "fake-session-1", thread), rows
+            assert loaded(rows, saved_session(thread), thread), rows
             assert not any(row.get("method") == "session/new" for row in rows), rows
             with (fixture_pipe(witness) as active,
                   os.fdopen(os.open(lifetime, os.O_RDONLY | os.O_NONBLOCK), "rb", buffering=0)

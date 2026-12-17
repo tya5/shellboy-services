@@ -13,6 +13,10 @@ commands; it emits scripted protocol facts only.
   an allowed value while idle.
 - `savedSessionId` optionally makes a synthetic session loadable in a fresh
   process. `replay` is the sequence of updates sent before a load response.
+- `sessionStore` names a file shared by every process of the scenario. With
+  it, `session/new` returns a unique ID (ACP v1 requires one), records it there
+  and audits it as `new_session` with the Thread, and `session/load` accepts
+  any recorded ID, as a resumable agent that persists sessions does.
 - `prompts` maps exact concatenated text blocks to sequences of actions. An
   `update` emits its supplied text, tool-call, tool-call-update, or plan
   payload. A `permission` sends the supplied `toolCall` and `options` as an
