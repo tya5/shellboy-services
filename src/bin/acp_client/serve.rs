@@ -534,7 +534,7 @@ mod tests {
             attempt: &str,
             update: Update,
         ) -> io::Result<AppendReply> {
-            if let Update::Session { session } = update {
+            if let Update::Session { session, .. } = update {
                 let id = match session {
                     SessionStart::Loaded { id }
                     | SessionStart::Fresh { id }

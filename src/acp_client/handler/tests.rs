@@ -981,7 +981,22 @@ fn session_updates(owner: &FakeOwner) -> Vec<SessionStart> {
         .unwrap()
         .iter()
         .filter_map(|(_, _, update)| match update {
-            Update::Session { session } => Some(session.clone()),
+            Update::Session { session, .. } => Some(session.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn session_capabilities(owner: &FakeOwner) -> Vec<Value> {
+    owner
+        .updates
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|(_, _, update)| match update {
+            Update::Session { capabilities, .. } => {
+                Some(serde_json::to_value(capabilities).unwrap())
+            }
             _ => None,
         })
         .collect()
@@ -1056,6 +1071,32 @@ async fn without_the_capability_a_new_session_prompt_carries_the_instructions() 
             }]
         );
         assert_no_instruction_output(&owner);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn session_report_carries_the_capabilities_its_initialize_advertised() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        for load in [true, false] {
+            let (owner, _) = session_turn(
+                session_script(json!({"loadSession":load})),
+                json!({"mode":"fresh"}),
+            )
+            .await;
+            assert_eq!(
+                session_capabilities(&owner),
+                [json!({
+                    "cwd_change": false,
+                    "resume": load,
+                    "rewind": false,
+                    "branch": false,
+                    "model_options": false,
+                    "mid_turn_input": false
+                })]
+            );
+        }
     })
     .await
     .unwrap();
@@ -1146,20 +1187,29 @@ fn session_update_matches_the_core_wire() {
             id: "new".into(),
             cause: Some(ResumeUnavailable::NotFound),
         },
+        capabilities: Capabilities {
+            resume: true,
+            ..Capabilities::default()
+        },
     };
     assert_eq!(
         serde_json::to_value(&update).unwrap(),
-        json!({"kind":"session","session":{"start":"handoff","id":"new","cause":"not_found"}})
+        json!({"kind":"session","session":{"start":"handoff","id":"new","cause":"not_found"},
+            "capabilities":{"cwd_change":false,"resume":true,"rewind":false,"branch":false,
+                "model_options":false,"mid_turn_input":false}})
     );
     let update = Update::Session {
         session: SessionStart::Handoff {
             id: "new".into(),
             cause: None,
         },
+        capabilities: Capabilities::default(),
     };
     assert_eq!(
         serde_json::to_value(&update).unwrap(),
-        json!({"kind":"session","session":{"start":"handoff","id":"new"}})
+        json!({"kind":"session","session":{"start":"handoff","id":"new"},
+            "capabilities":{"cwd_change":false,"resume":false,"rewind":false,"branch":false,
+                "model_options":false,"mid_turn_input":false}})
     );
     assert_eq!(
         serde_json::to_value(FailureReason::SessionResumeFailed).unwrap(),

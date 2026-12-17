@@ -1,7 +1,7 @@
 //! One native ACP session per Thread; the coordinator owns settlement and routing.
 
 use super::{
-    AppendRefused, CoreRefusal, FailureReason, FinishReply, HandlerClient, Outcome,
+    AppendRefused, Capabilities, CoreRefusal, FailureReason, FinishReply, HandlerClient, Outcome,
     ResumeUnavailable, SessionGrant, SessionStart, StartRefusal, Trigger, TurnGrant, TurnStart,
     Update, check_append_attempt, drive_prompt, refuse_turn, refuse_turn_with_reason,
 };
@@ -195,7 +195,12 @@ async fn turn_grant(
             let start = SessionStart::Loaded {
                 id: session.agent.session_id.clone(),
             };
-            match report_session(&*owner, &grant.attempt_id, start).await {
+            let capabilities = super::handshake_capabilities(
+                true,
+                Some(&session.agent.handshake.capabilities),
+                Vec::new(),
+            );
+            match report_session(&*owner, &grant.attempt_id, start, capabilities).await {
                 Ok(Reported::Accepted) => {}
                 Ok(Reported::Cancelled) => {
                     // Core observed an interrupt before the prompt was sent.
@@ -339,7 +344,12 @@ async fn turn_grant(
     };
     // Core binds the session before the first prompt. A session it did not
     // bind is retired rather than kept for a later grant.
-    match report_session(&*owner, &grant.attempt_id, start).await {
+    let capabilities = super::handshake_capabilities(
+        true,
+        Some(&session.agent.handshake.capabilities),
+        Vec::new(),
+    );
+    match report_session(&*owner, &grant.attempt_id, start, capabilities).await {
         Ok(Reported::Accepted) => {}
         Ok(Reported::Cancelled | Reported::Refused) => {
             session.shutdown().await?;
@@ -389,9 +399,17 @@ async fn report_session(
     owner: &impl HandlerClient,
     attempt: &str,
     session: SessionStart,
+    capabilities: Capabilities,
 ) -> io::Result<Reported> {
     match owner
-        .append(None, attempt, Update::Session { session })
+        .append(
+            None,
+            attempt,
+            Update::Session {
+                session,
+                capabilities,
+            },
+        )
         .await
     {
         Ok(reply) => Ok(if check_append_attempt(reply, attempt)? {

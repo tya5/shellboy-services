@@ -258,6 +258,8 @@ pub enum Update {
     /// How the handler opened the granted session, before its first prompt.
     Session {
         session: SessionStart,
+        /// What the new process's own initialize declared (Core #721).
+        capabilities: Capabilities,
     },
     Text {
         delta: String,
@@ -399,6 +401,22 @@ fn relay_cleanup_unconfirmed(error: &io::Error) -> bool {
         .is_some_and(|cause| cause.is::<RelayCleanupUnconfirmed>())
 }
 
+/// The one builder of the capabilities Core records for a handler: the
+/// connection check and every Turn's session report both use it.
+pub(super) fn handshake_capabilities(
+    version_ok: bool,
+    agent: Option<&serde_json::Value>,
+    models: Vec<String>,
+) -> Capabilities {
+    Capabilities {
+        resume: version_ok && agent.and_then(|caps| caps["loadSession"].as_bool()) == Some(true),
+        // Turns apply the Thread's model through the agent's own option.
+        model_options: !models.is_empty(),
+        models,
+        ..Capabilities::default()
+    }
+}
+
 /// Stage one opens one disposable catalogue session, never a Thread session
 /// or a prompt. The supervisor owns best-effort cleanup.
 pub async fn run_check(
@@ -432,18 +450,8 @@ pub async fn run_check(
             }),
         _ => None,
     };
-    let capabilities = Capabilities {
-        resume: check.version_ok
-            && check
-                .capabilities
-                .as_ref()
-                .and_then(|caps| caps["loadSession"].as_bool())
-                == Some(true),
-        // Turns apply the Thread's model through the agent's own option.
-        model_options: !check.models.is_empty(),
-        models: check.models,
-        ..Capabilities::default()
-    };
+    let capabilities =
+        handshake_capabilities(check.version_ok, check.capabilities.as_ref(), check.models);
     let outcome = owner
         .finish_check(
             operation,
