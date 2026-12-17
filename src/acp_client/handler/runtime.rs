@@ -167,13 +167,12 @@ pub async fn turn(
     );
     let exit_owner = Arc::clone(&owner);
     let exit_launch = launch_id.clone();
-    let instructions = grant.instructions.text();
     let request = SessionRequest {
         saved: match &grant.session {
             SessionGrant::Continue { id } => Some(id.as_str()),
             SessionGrant::Fresh | SessionGrant::Handoff => None,
         },
-        instructions: instructions.as_deref(),
+        instructions: grant.instructions.as_deref(),
         replace_unavailable: true,
     };
     let agent = Agent::open_with_exit(
@@ -241,7 +240,7 @@ pub async fn turn(
             return Err(error);
         }
     }
-    let prompt = match (startup, instructions) {
+    let prompt = match (startup, grant.instructions.as_deref()) {
         // Without the ACP systemPrompt capability, the first prompt of a new
         // session carries the instructions instead. A loaded session never does.
         (

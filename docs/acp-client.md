@@ -8,8 +8,8 @@ ACP agent to editors such as Zed.
 ## Install and configure
 
 The [Services v0.10.0 release](release-v0.10.0.md) pairs with Core v0.28.0
-(native IPC 123). This source checkout pairs with Core main commit
-`7f787e6` (native IPC 125), named by the [Core pin](../.github/acp-core-pin.txt);
+(native IPC 123). This source checkout pairs with Core commit
+`7455371` (Core #715; native IPC above 125, fixed when it lands), named by the [Core pin](../.github/acp-core-pin.txt);
 it does not work with Core v0.28.0. Update Core and Services together.
 
 From the Services source checkout:
@@ -81,9 +81,10 @@ inherited API key over its subscription login.
 - Choose the working directory when creating the Thread. An ACP session cannot
   change cwd in place (`cwd_change=false`). The client does not reopen a session
   to work around a refused edit.
-- Core's first-session instructions (the Shellboy Agent Guide and the Thread's
-  instruction layers, plus the line to page History on a handoff) are given
-  only when the handler creates a new session, never on load. If the agent
+- Core's first-session instructions (one text Core renders from the Thread's
+  instruction layers the same way as for a model Thread, plus the line to page
+  History on a handoff) are passed through unchanged, and only when the handler
+  creates a new session, never on load. If the agent
   advertises `sessionCapabilities.systemPrompt`, the handler sends them as the
   ACP `systemPrompt` in `append` mode on `session/new`, so they are added to
   the agent's own instructions and are not part of the prompt. It never uses

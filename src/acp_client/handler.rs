@@ -56,8 +56,10 @@ pub struct TurnGrant {
     pub turn_id: String,
     pub cwd: PathBuf,
     pub session: SessionGrant,
-    #[serde(default)]
-    pub instructions: Instructions,
+    /// Core's rendered first-session instructions (Core #715): delivered as
+    /// is, only when a new session is opened, never as prompt input on a
+    /// loaded session. The handler does not join, order or wrap layers.
+    pub instructions: Option<String>,
     pub input: Vec<Value>,
     pub attachments: Vec<Value>,
     pub model: Option<String>,
@@ -72,45 +74,6 @@ pub enum SessionGrant {
     Continue { id: String },
     Fresh,
     Handoff,
-}
-
-/// The grant's separate instruction channel. It is delivered only when a new
-/// session is opened, never as prompt input on a loaded session.
-#[derive(Debug, Default, Deserialize)]
-pub struct Instructions {
-    #[serde(default)]
-    pub head: Option<Value>,
-    #[serde(default)]
-    pub handoff_line: Option<String>,
-}
-
-impl Instructions {
-    /// The captured head's layers in Core's order (preamble, extra, local, components), then the handoff line if any.
-    pub fn text(&self) -> Option<String> {
-        let mut parts = Vec::new();
-        if let Some(head) = &self.head {
-            parts.extend(head["preamble"].as_str());
-            let layers = |key: &str| -> Vec<&str> {
-                head[key]
-                    .as_array()
-                    .map(|layers| {
-                        layers
-                            .iter()
-                            .filter_map(|layer| layer["body"].as_str())
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            };
-            // Core's order: preamble, extra, local, components
-            // (Core src/control/driver/request.rs `leading_items`, lines 242-270).
-            parts.extend(layers("extra"));
-            parts.extend(head["local"].as_str());
-            parts.extend(layers("components"));
-        }
-        parts.extend(self.handoff_line.as_deref());
-        parts.retain(|part| !part.is_empty());
-        (!parts.is_empty()).then(|| parts.join("\n\n"))
-    }
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize)]

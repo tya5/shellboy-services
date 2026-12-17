@@ -63,8 +63,8 @@ Core's step-one operations, not the pending CLI relay envelope. The grant's
 `session` mode (`continue`, `fresh`, `handoff`) selects load or new. Before the
 first prompt the runtime appends one `session` update (`loaded`, `fresh`, or
 `handoff` with optional `not_found`); a session Core did not accept is retired.
-Finish carries no session fields. The grant's `instructions` (head and optional
-handoff line) go only to a new session: as an ACP `systemPrompt` append when
+Finish carries no session fields. The grant's `instructions`, one text Core renders
+(Core #715) and the client passes through unchanged, go only to a new session: as an ACP `systemPrompt` append when
 the agent advertises `sessionCapabilities.systemPrompt`, otherwise before the
 first prompt's text. They are never sent on load or reported as output. The
 runtime reuses the same native child and session for later grants with the

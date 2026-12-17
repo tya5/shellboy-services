@@ -116,36 +116,23 @@ impl HandlerClient for FakeOwner {
     }
 }
 
-/// Pins the layer order to Core's `leading_items` (Core
-/// src/control/driver/request.rs:242-270): preamble, extra, local, components.
-#[test]
-fn instruction_layers_follow_core_order() {
-    let instructions = Instructions {
-        head: Some(
-            json!({"preamble":"P","extra":[{"body":"E1"},{"body":"E2"}],"local":"L","components":[{"body":"C1"},{"body":"C2"}]}),
-        ),
-        handoff_line: Some("H".into()),
-    };
-    assert_eq!(
-        instructions.text().as_deref(),
-        Some("P\n\nE1\n\nE2\n\nL\n\nC1\n\nC2\n\nH")
-    );
-}
-
 #[test]
 fn decodes_published_work_tags() {
-    let value = json!({"kind":"turn", "thread_id":"thread", "attempt_id":"attempt", "run_id":"run", "turn_id":"turn", "cwd":"/fixture", "session":{"mode":"continue","id":"saved"}, "instructions":{"head":{"preamble":"Guide","extra":[{"body":"Layer"}],"local":"Local"},"handoff_line":"Page History"}, "input":[], "attachments":[]});
+    let value = json!({"kind":"turn", "thread_id":"thread", "attempt_id":"attempt", "run_id":"run", "turn_id":"turn", "cwd":"/fixture", "session":{"mode":"continue","id":"saved"}, "instructions":"Guide\n\nWorking instructions from \"/fixture/AGENTS.md\" (user-editable):\nLocal\n\nPage History", "input":[], "attachments":[]});
     let Work::Turn(grant) = serde_json::from_value(value).unwrap() else {
         panic!("not a Turn grant")
     };
     assert_eq!(grant.attempt_id, "attempt");
     assert_eq!(grant.session, SessionGrant::Continue { id: "saved".into() });
+    // Core renders the text (Core #715); the grant hands it through unchanged.
     assert_eq!(
-        grant.instructions.text().as_deref(),
-        Some("Guide\n\nLayer\n\nLocal\n\nPage History")
+        grant.instructions.as_deref(),
+        Some(
+            "Guide\n\nWorking instructions from \"/fixture/AGENTS.md\" (user-editable):\nLocal\n\nPage History"
+        )
     );
     for mode in [json!({"mode":"fresh"}), json!({"mode":"handoff"})] {
-        let value = json!({"kind":"turn", "thread_id":"thread", "attempt_id":"attempt", "run_id":"run", "turn_id":"turn", "cwd":"/fixture", "session":mode, "instructions":{"head":null,"handoff_line":null}, "input":[], "attachments":[]});
+        let value = json!({"kind":"turn", "thread_id":"thread", "attempt_id":"attempt", "run_id":"run", "turn_id":"turn", "cwd":"/fixture", "session":mode, "instructions":null, "input":[], "attachments":[]});
         let Work::Turn(grant) = serde_json::from_value(value).unwrap() else {
             panic!("not a Turn grant")
         };
@@ -153,7 +140,7 @@ fn decodes_published_work_tags() {
             grant.session,
             SessionGrant::Fresh | SessionGrant::Handoff
         ));
-        assert_eq!(grant.instructions.text(), None);
+        assert_eq!(grant.instructions, None);
     }
     assert!(
         matches!(serde_json::from_value(json!({"kind":"check","check_id":"check","stage":"handshake"})).unwrap(), Work::Check { check_id, stage: CheckStage::Handshake } if check_id == "check")
@@ -751,7 +738,7 @@ async fn session_turn(script: Value, session: Value) -> (Arc<FakeOwner>, Vec<Val
     let grant: TurnGrant = serde_json::from_value(json!({
         "attempt_id":"session-attempt", "thread_id":"session-thread", "run_id":"run", "turn_id":"turn",
         "cwd":fixture.cwd, "session":session,
-        "instructions":{"head":{"preamble":"GUIDE-HEAD","extra":[{"body":"LAYER-BODY"}]},"handoff_line":"HANDOFF-LINE"},
+        "instructions":"GUIDE-HEAD\n\nLAYER-BODY\n\nHANDOFF-LINE",
         "input":[{"role":"user","content":[{"type":"input_text","text":"hello"}]}], "attachments":[],
     }))
     .unwrap();
