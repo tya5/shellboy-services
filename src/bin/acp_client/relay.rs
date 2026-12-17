@@ -753,7 +753,7 @@ for line in sys.stdin:
 
     #[tokio::test]
     async fn session_append_and_finish_match_the_core_wire() -> io::Result<()> {
-        use shellboy_cgi::acp_client::handler::{ResumeUnavailable, SessionStart};
+        use shellboy_cgi::acp_client::handler::{Capabilities, ResumeUnavailable, SessionStart};
         tokio::time::timeout(Duration::from_secs(15), async {
             let directory = tempfile::tempdir()?;
             let client = Client::scripted(
@@ -766,7 +766,9 @@ for line in sys.stdin:
     args = req['args']
     seen.append(req['command'])
     if req['command'] == 'agent.turn.append':
-        assert args['update'] == {'kind': 'session', 'session': {'start': 'handoff', 'id': 'replacement', 'cause': 'not_found'}}, args
+        assert args['update'] == {'kind': 'session', 'session': {'start': 'handoff', 'id': 'replacement', 'cause': 'not_found'},
+            'capabilities': {'cwd_change': False, 'resume': True, 'rewind': False, 'branch': False,
+                             'model_options': False, 'mid_turn_input': False}}, args
         result = {'kind': 'accepted'}
     elif req['command'] == 'agent.turn.finish':
         assert sorted(args) == ['attempt_id', 'background_pending', 'handler', 'outcome'], args
@@ -790,7 +792,13 @@ for line in sys.stdin:
                 id: "replacement".into(),
                 cause: Some(ResumeUnavailable::NotFound),
             };
-            let appended = client.append(None, "attempt", Update::Session { session }).await;
+            let appended = client.append(None, "attempt", Update::Session {
+                    session,
+                    capabilities: Capabilities {
+                        resume: true,
+                        ..Capabilities::default()
+                    },
+                }).await;
             let finished = client
                 .finish(None, "attempt", Outcome::Completed, None, FinishObservation::default())
                 .await;
