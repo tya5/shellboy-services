@@ -6,7 +6,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, OpenOptions},
     io::{self, Read, Write},
-    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener},
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -299,6 +299,29 @@ fn open_url(url: &str) {
         .spawn();
 }
 
+/// Reads the HTTP request line of an accepted callback connection.
+/// The accepted socket may inherit the listener's nonblocking mode, so it is
+/// made blocking first; the read then waits (under the read timeout) until the
+/// request line is complete. `after_read` runs after each successful read.
+fn read_request_line(stream: &mut TcpStream, after_read: &mut dyn FnMut()) -> io::Result<String> {
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    let mut request = Vec::new();
+    let mut chunk = [0u8; 1024];
+    while !request.contains(&b'\n') {
+        if request.len() >= 8192 {
+            return Err(io::Error::other("invalid OAuth callback"));
+        }
+        let size = stream.read(&mut chunk)?;
+        if size == 0 {
+            break;
+        }
+        request.extend_from_slice(&chunk[..size]);
+        after_read();
+    }
+    String::from_utf8(request).map_err(io::Error::other)
+}
+
 async fn auth_code(cli: &Cli) -> io::Result<Token> {
     let auth = endpoint(&cli.authorize_url, "authorization URL")?;
     let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))?;
@@ -334,14 +357,8 @@ async fn auth_code(cli: &Cli) -> io::Result<Token> {
         }
         match listener.accept() {
             Ok((mut stream, _)) => {
-                stream.set_read_timeout(Some(Duration::from_secs(3)))?;
-                let mut request = [0u8; 8192];
-                let size = stream.read(&mut request)?;
-                let first = std::str::from_utf8(&request[..size])
-                    .map_err(io::Error::other)?
-                    .lines()
-                    .next()
-                    .unwrap_or("");
+                let request = read_request_line(&mut stream, &mut || {})?;
+                let first = request.lines().next().unwrap_or("");
                 let target = first
                     .split_whitespace()
                     .nth(1)
@@ -622,6 +639,48 @@ async fn main() -> std::process::ExitCode {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn callback_request_line_is_read_when_sent_late_in_two_parts() {
+        use std::sync::mpsc;
+        let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let port = listener.local_addr().expect("addr").port();
+        let (accepted_tx, accepted_rx) = mpsc::channel::<()>();
+        let (first_read_tx, first_read_rx) = mpsc::channel::<()>();
+        let client = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).expect("connect");
+            stream.set_nodelay(true).expect("nodelay");
+            accepted_rx.recv().expect("server accepted");
+            stream.write_all(b"GET /callback?code=a").expect("part 1");
+            first_read_rx.recv().expect("server read part 1");
+            stream
+                .write_all(b"bc&state=s HTTP/1.1\r\n\r\n")
+                .expect("part 2");
+            stream
+        });
+        let mut server = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::yield_now()
+                }
+                Err(error) => panic!("accept: {error}"),
+            }
+        };
+        accepted_tx.send(()).expect("signal accepted");
+        let mut signalled = false;
+        let line = read_request_line(&mut server, &mut || {
+            if !signalled {
+                signalled = true;
+                first_read_tx.send(()).expect("signal first read");
+            }
+        })
+        .expect("request line");
+        assert!(line.starts_with("GET /callback?code=abc&state=s HTTP/1.1\r\n"));
+        client.join().expect("client");
+    }
 
     fn test_cli(url: String) -> Cli {
         Cli {
