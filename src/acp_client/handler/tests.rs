@@ -218,81 +218,147 @@ fn result(id: &str, output: &str) -> Update {
     }
 }
 
+// Fixtures follow what claude-agent-acp 0.109.1 sends to an AIR client (this client
+// always advertises AIR): `tool_call` at content_block_start without `rawInput`
+// (dist/tool-calls/renderer.js:134-157, `inputComplete === false`), partial
+// refinements without `rawInput` (renderer.js:180-190), then the complete
+// refinement with `rawInput` (renderer.js:160-170), then the result with a
+// status (renderer.js:359-372). For Edit and Write `rawInput()` removes the file
+// text (renderer.js:572-586; reporters/file-edit.js:38 and :96) and the text
+// travels only as an ACP `diff` content block (file-edit.js:28-35, :88-95).
+fn early(id: &str, name: &str, title: &str, kind: &str) -> Value {
+    json!({"update":{"sessionUpdate":"tool_call","toolCallId":id,"title":title,"kind":kind,"status":"pending","content":[],"_meta":{"claudeCode":{"toolName":name}}}})
+}
+
+fn partial(id: &str, name: &str, title: &str) -> Value {
+    json!({"update":{"sessionUpdate":"tool_call_update","toolCallId":id,"title":title,"_meta":{"claudeCode":{"toolName":name}}}})
+}
+
 #[tokio::test]
-async fn recorded_bash_forwards_complete_input_under_the_stable_name() {
-    // tool_call carries the early "Terminal" title and an empty input, a partial
-    // refinement follows while streaming, then the complete input, then the result.
+async fn recorded_bash_is_declared_at_its_complete_input_before_it_ends() {
+    // The result is missing: a running command is already in History.
     let sequence = recorded_tool_updates(json!([
-        {"update":{"sessionUpdate":"tool_call","toolCallId":"toolu_bash","title":"Terminal","kind":"execute","status":"pending","rawInput":{},"_meta":{"claudeCode":{"toolName":"Bash"}}}},
-        {"update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_bash","title":"ls -la","rawInput":{"command":"ls -la"},"_meta":{"claudeCode":{"toolName":"Bash"}}}},
-        {"update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_bash","title":"ls -la","kind":"execute","rawInput":{"command":"ls -la","description":"List files"},"_meta":{"claudeCode":{"toolName":"Bash"}}}},
-        {"update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_bash","status":"completed","rawOutput":"total 0","_meta":{"claudeCode":{"toolName":"Bash"}}}}
+        early("toolu_bash", "Bash", "Terminal", "execute"),
+        partial("toolu_bash", "Bash", "Terminal"),
+        {"update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_bash","title":"ls -la","kind":"execute","rawInput":{"command":"ls -la","description":"List files"},"content":[],"_meta":{"claudeCode":{"toolName":"Bash"}}}},
+    ])).await;
+    assert_eq!(
+        sequence,
+        [call(
+            "toolu_bash",
+            "Bash",
+            json!({"command":"ls -la","description":"List files"})
+        )]
+    );
+}
+
+#[tokio::test]
+async fn recorded_read_is_named_read_not_by_its_spaced_title() {
+    let sequence = recorded_tool_updates(json!([
+        early("toolu_read", "Read", "Read File", "read"),
+        {"update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_read","title":"Read src/main.rs","kind":"read","rawInput":{"file_path":"/w/src/main.rs"},"locations":[{"path":"/w/src/main.rs","line":1}],"_meta":{"claudeCode":{"toolName":"Read"}}}},
+        {"update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_read","status":"completed","_meta":{"claudeCode":{"toolName":"Read"}}}},
+    ])).await;
+    assert_eq!(
+        sequence,
+        [
+            call("toolu_read", "Read", json!({"file_path":"/w/src/main.rs"})),
+            result("toolu_read", "")
+        ]
+    );
+}
+
+#[tokio::test]
+async fn recorded_edit_takes_old_and_new_text_from_the_diff_block() {
+    let sequence = recorded_tool_updates(json!([
+        early("toolu_edit", "Edit", "Edit", "edit"),
+        // AIR rawInput carries no old_string/new_string.
+        {"update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_edit","title":"Edit a.txt","kind":"edit","rawInput":{"file_path":"/w/a.txt"},"content":[{"type":"diff","path":"/w/a.txt","oldText":"a","newText":"b"}],"locations":[{"path":"/w/a.txt"}],"_meta":{"claudeCode":{"toolName":"Edit"}}}},
+        {"update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_edit","status":"completed","content":"edited"}},
     ])).await;
     assert_eq!(
         sequence,
         [
             call(
-                "toolu_bash",
-                "Bash",
-                json!({"command":"ls -la","description":"List files"})
+                "toolu_edit",
+                "Edit",
+                json!({"file_path":"/w/a.txt","diff":[{"path":"/w/a.txt","oldText":"a","newText":"b"}]})
             ),
-            result("toolu_bash", "total 0"),
+            result("toolu_edit", "edited"),
         ]
     );
 }
 
 #[tokio::test]
-async fn recorded_read_without_meta_falls_back_to_kind_not_the_spaced_title() {
+async fn recorded_write_takes_the_file_text_from_the_diff_block() {
     let sequence = recorded_tool_updates(json!([
-        {"update":{"sessionUpdate":"tool_call","toolCallId":"toolu_read","title":"Read File","kind":"read","status":"pending","rawInput":{}}},
-        {"update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_read","title":"Read src/main.rs","rawInput":{"file_path":"/w/src/main.rs"}}},
-        {"update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_read","status":"completed","rawOutput":"fn main() {}"}}
+        // The early Write names the file with a diff that has no text yet (file-edit.js:31).
+        {"update":{"sessionUpdate":"tool_call","toolCallId":"toolu_write","title":"Preparing file…","kind":"edit","status":"pending","content":[],"_meta":{"claudeCode":{"toolName":"Write"}}}},
+        {"update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_write","title":"Write b.txt","kind":"edit","rawInput":{"file_path":"/w/b.txt"},"content":[{"type":"diff","path":"/w/b.txt","oldText":null,"newText":"hello\n"}],"_meta":{"claudeCode":{"toolName":"Write"}}}},
+        {"update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_write","status":"completed"}},
     ])).await;
     assert_eq!(
         sequence,
         [
-            call("toolu_read", "read", json!({"file_path":"/w/src/main.rs"})),
-            result("toolu_read", "fn main() {}"),
+            call(
+                "toolu_write",
+                "Write",
+                json!({"file_path":"/w/b.txt","diff":[{"path":"/w/b.txt","oldText":null,"newText":"hello\n"}]})
+            ),
+            result("toolu_write", ""),
         ]
     );
 }
 
 #[tokio::test]
-async fn recorded_edit_keeps_the_agent_name_over_kind() {
-    let input = json!({"file_path":"/w/a.txt","old_string":"a","new_string":"b"});
-    let sequence = recorded_tool_updates(json!([
-        {"update":{"sessionUpdate":"tool_call","toolCallId":"toolu_edit","title":"Edit","kind":"edit","status":"pending","rawInput":{},"_meta":{"claudeCode":{"toolName":"Edit"}}}},
-        {"update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_edit","rawInput":{"file_path":"/w/a.txt","old_string":"a"}}},
-        {"update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_edit","rawInput":input,"_meta":{"claudeCode":{"toolName":"Edit"}}}},
-        {"update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_edit","status":"in_progress"}},
-        {"update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_edit","status":"completed","content":"edited"}}
-    ])).await;
-    assert_eq!(
-        sequence,
-        [
-            call("toolu_edit", "Edit", input),
-            result("toolu_edit", "edited")
-        ]
-    );
+async fn a_call_that_never_gets_input_is_declared_at_turn_end() {
+    let sequence =
+        recorded_tool_updates(json!([early("toolu_never", "Read", "Read File", "read")])).await;
+    assert_eq!(sequence, [call("toolu_never", "Read", Value::Null)]);
 }
 
 #[tokio::test]
-async fn recorded_cancelled_call_is_declared_once_with_its_final_status() {
-    let sequence = recorded_tool_updates(json!([
-        {"update":{"sessionUpdate":"tool_call","toolCallId":"toolu_stopped","title":"Terminal","kind":"execute","status":"pending","rawInput":{},"_meta":{"claudeCode":{"toolName":"Bash"}}}},
-        {"update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_stopped","rawInput":{"command":"sleep 100"}}},
-        {"update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_stopped","status":"cancelled","content":"The turn was cancelled"}},
-        {"update":{"sessionUpdate":"tool_call","toolCallId":"toolu_never","title":"Read File","kind":"read","status":"pending","rawInput":{},"_meta":{"claudeCode":{"toolName":"Read"}}}}
-    ])).await;
-    assert_eq!(
-        sequence,
-        [
-            call("toolu_stopped", "Bash", json!({"command":"sleep 100"})),
-            result("toolu_stopped", "The turn was cancelled"),
-            // Never left pending before the turn ended: declared once, not dropped.
-            call("toolu_never", "Read", json!({})),
-        ]
-    );
+async fn a_declared_running_call_survives_a_real_v1_cancel() {
+    // session/cancel, then the prompt response with stopReason cancelled. ACP v1 has
+    // no per-call `cancelled` status, so the call has no result.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let root = tempfile::tempdir().unwrap();
+        let fixture = Fixture::new("cancel").with_script(&root.path().join("scenario.json"), json!({
+            "observeCancel":true,
+            "prompts":{"running":[
+                early("toolu_run", "Bash", "Terminal", "execute"),
+                {"update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_run","title":"sleep 100","kind":"execute","rawInput":{"command":"sleep 100"},"content":[],"_meta":{"claudeCode":{"toolName":"Bash"}}}},
+                {"quiet":true}
+            ]}
+        }));
+        let (reader, writer) = io::pipe().unwrap();
+        let launch = Launch { test_stderr: Some(writer.into()), ..fixture.launch() };
+        let mut agent = Agent::open(launch, &fixture.cwd, None, PermissionPolicy::Ask, pending()).await.unwrap();
+        let (observed, append_in_flight) = oneshot::channel();
+        let (release, receipt) = oneshot::channel();
+        let (stop, cancel) = oneshot::channel();
+        let owner = FakeOwner { held_append: Mutex::new(Some((observed, receipt))), ..FakeOwner::default() };
+        let drive = run_prompt(&owner, &mut agent, "running-attempt", "running".into(), async { cancel.await.unwrap(); });
+        let witness = async {
+            // The declaration is the first append, while the command is still running.
+            append_in_flight.await.unwrap();
+            stop.send(()).unwrap();
+            let line = tokio::task::spawn_blocking(move || {
+                use std::io::BufRead;
+                let mut line = String::new();
+                io::BufReader::new(reader).read_line(&mut line).unwrap();
+                line
+            }).await.unwrap();
+            assert_eq!(line.trim_end(), "prompt cancellation answered");
+            release.send(Ok(AppendReply::Accepted)).unwrap();
+        };
+        let (result, ()) = tokio::join!(drive, witness);
+        assert_eq!(result.unwrap(), (FinishReply::Cancelled { attempt_id: "running-attempt".into() }, Outcome::Cancelled));
+        assert!(agent.shutdown().await.unwrap().status.success());
+        let tools: Vec<_> = owner.updates.into_inner().unwrap().into_iter().map(|(_, _, update)| update)
+            .filter(|update| matches!(update, Update::ToolCall { .. } | Update::ToolResult { .. })).collect();
+        assert_eq!(tools, [call("toolu_run", "Bash", json!({"command":"sleep 100"}))]);
+    }).await.unwrap();
 }
 
 #[tokio::test]

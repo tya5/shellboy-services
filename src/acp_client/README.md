@@ -82,11 +82,15 @@ The prompt driver suppresses further output on cancellation. An append that
 already started retains its own receipt while ACP settles; a lost receipt is
 not permission to retry or claim Core finished. Tool calls get one declaration
 and one terminal result per ACP id. `ToolProjection` owns that per-id state:
-`tool_call`, `tool_call_update` and progress reports merge (latest `rawInput`
-wins), and the call is declared at the first status other than `pending` (ACP:
-`pending` means input still streaming or awaiting approval), or at turn end if
-it never left `pending`. The name is `_meta.claudeCode.toolName`, else ACP
-`kind`, else `other`; the display title is never the name, because Core's
+`tool_call`, `tool_call_update` and progress reports merge. The client
+advertises AIR, and under AIR claude-agent-acp sends `rawInput` only once it is
+complete, so a call is declared at its first non-null `rawInput` (a running call
+is visible while it runs, and a declared call stays in History after a cancel).
+A call without input is declared at its first non-`pending` status, or at turn
+end. Edit and Write text, which AIR moves out of `rawInput`, comes from the ACP
+`diff` content blocks and joins the arguments as `diff` (`path`, `oldText`,
+`newText`). The name is `_meta.claudeCode.toolName`, else ACP `kind`, else
+`other`; the display title is never the name, because Core's
 History name rule rejects spaces. Permission requests without owner authority
 are refused. Stage-one checks never send a prompt; their only session is the
 model probe above.

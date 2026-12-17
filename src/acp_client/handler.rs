@@ -773,13 +773,15 @@ async fn cancel_and_settle(agent: &mut Agent) -> io::Result<FinishObservation> {
 /// `tool_call_update` and progress reports for one id merge here; Core gets one
 /// declaration and one result per id.
 ///
-/// ACP defines `pending` as "input still streaming or awaiting approval", and
-/// the call leaves it only when it runs (`in_progress`) or ends. The call is
-/// therefore declared at the first report with a status other than `pending`,
-/// and its input is whatever the merged reports hold by then. claude-agent-acp
-/// sends its complete input in a status-less `tool_call_update` before that, and
-/// partial inputs while streaming; the latest `rawInput` wins. No timer and no
-/// agent-specific signal is used.
+/// The client advertises AIR, and under AIR claude-agent-acp sends `rawInput`
+/// only once it is complete (it leaves it out of the early `tool_call` and of
+/// partial refinements). The call is therefore declared at the first report
+/// with a non-null `rawInput`, so a running call is visible while it runs and a
+/// declared call stays in History if the Turn is cancelled. A call that never
+/// gets an input is declared at its first non-`pending` status, or at turn end.
+/// Under AIR the agent also moves the text of Edit and Write out of `rawInput`
+/// into ACP `diff` content blocks; they join the declared arguments as `diff`.
+/// No timer is used.
 #[derive(Default)]
 struct ToolProjection {
     calls: HashMap<String, Call>,
@@ -791,6 +793,7 @@ struct Call {
     name: Option<String>,
     kind: Option<String>,
     input: Option<Value>,
+    diff: Vec<Value>,
     declared: bool,
     done: bool,
 }
@@ -823,10 +826,17 @@ impl ToolProjection {
         if let Some(input) = tool.input.filter(|input| !input.is_null()) {
             call.input = Some(input);
         }
+        if !call.declared {
+            let diff = diff_blocks(tool.content.as_ref());
+            if !diff.is_empty() {
+                call.diff = diff;
+            }
+        }
         let status = tool.status.as_deref();
         let terminal = matches!(status, Some("completed" | "failed" | "cancelled"));
-        let declaration = (status.is_some_and(|status| status != "pending") && !call.declared)
-            .then(|| call.declare(&tool.id));
+        let declaration = (!call.declared
+            && (call.input.is_some() || status.is_some_and(|status| status != "pending")))
+        .then(|| call.declare(&tool.id));
         if !terminal {
             return [declaration, None];
         }
@@ -871,9 +881,41 @@ impl Call {
                 .take()
                 .or_else(|| self.kind.take())
                 .unwrap_or_else(|| "other".into()),
-            arguments: self.input.take().unwrap_or(Value::Null).to_string(),
+            arguments: self.arguments().to_string(),
         }
     }
+
+    fn arguments(&mut self) -> Value {
+        let input = self.input.take().unwrap_or(Value::Null);
+        if self.diff.is_empty() {
+            return input;
+        }
+        let diff = Value::Array(std::mem::take(&mut self.diff));
+        match input {
+            Value::Object(mut fields) => {
+                fields.insert("diff".into(), diff);
+                Value::Object(fields)
+            }
+            _ => serde_json::json!({ "diff": diff }),
+        }
+    }
+}
+
+/// ACP `diff` content blocks as `{path, oldText, newText}`.
+fn diff_blocks(content: Option<&Value>) -> Vec<Value> {
+    content
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|block| block["type"] == "diff")
+        .map(|block| {
+            serde_json::json!({
+                "path": block["path"],
+                "oldText": block["oldText"],
+                "newText": block["newText"],
+            })
+        })
+        .collect()
 }
 
 /// Image bytes never travel as tool output: History must not hold image
