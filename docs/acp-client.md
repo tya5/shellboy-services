@@ -9,7 +9,7 @@ ACP agent to editors such as Zed.
 
 The [Services v0.10.0 release](release-v0.10.0.md) pairs with Core v0.28.0
 (native IPC 123). This source checkout pairs with Core commit
-`d3eb292` (Core #543, #713, #715; native IPC 126), named by the [Core pin](../.github/acp-core-pin.txt);
+`f060801` (Core #543, #713, #715, #721), named by the [Core pin](../.github/acp-core-pin.txt);
 it does not work with Core v0.28.0. Update Core and Services together.
 
 From the Services source checkout:
