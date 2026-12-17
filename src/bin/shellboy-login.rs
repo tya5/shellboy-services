@@ -643,8 +643,8 @@ mod tests {
     #[test]
     fn callback_request_line_is_read_when_sent_late_in_two_parts() {
         use std::sync::mpsc;
-        let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
-            .expect("bind");
+        let listener =
+            TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).expect("bind");
         listener.set_nonblocking(true).expect("nonblocking");
         let port = listener.local_addr().expect("addr").port();
         let (accepted_tx, accepted_rx) = mpsc::channel::<()>();
@@ -663,9 +663,7 @@ mod tests {
         let mut server = loop {
             match listener.accept() {
                 Ok((stream, _)) => break stream,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    std::thread::yield_now()
-                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => std::thread::yield_now(),
                 Err(error) => panic!("accept: {error}"),
             }
         };
