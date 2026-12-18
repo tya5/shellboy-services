@@ -9,7 +9,7 @@ use shellboy_cgi::acp_client::{
 };
 use std::{collections::HashMap, io, sync::Arc, time::Duration};
 use tokio::{
-    sync::{oneshot, watch},
+    sync::{mpsc, oneshot, watch},
     task::JoinSet,
 };
 
@@ -301,14 +301,16 @@ fn dispatch(
     mut stopping: watch::Receiver<bool>,
 ) -> Lane {
     let (stop, cancel) = oneshot::channel();
+    // Held input the observer offers goes to the running prompt, one batch at a time.
+    let (offer, inputs) = mpsc::channel(1);
     let thread = grant.thread_id.clone();
     let attempt = grant.attempt_id.clone();
     let active = attempt.clone();
     jobs.spawn(async move {
-        let turn = turn(owner.clone(), &config, grant, session, cancel);
+        let turn = turn(owner.clone(), &config, grant, session, cancel, inputs);
         tokio::pin!(turn);
         let (end_observation, observation_stop) = oneshot::channel();
-        let observation = owner.observe_attempt(&attempt, observation_stop);
+        let observation = owner.observe_attempt(&attempt, observation_stop, offer);
         tokio::pin!(observation);
         let (session, observed) = tokio::select! {
             biased;
@@ -371,11 +373,11 @@ mod tests {
     use super::*;
     use serde_json::json;
     use shellboy_cgi::acp_client::handler::{
-        AppendRefused, AppendReply, CheckReply, CheckReport, FailureReason, FinishReply, Outcome,
-        ProcessOrigin, SessionStart, StartRefusal, TurnStart, Update,
+        AppendRefused, AppendReply, CheckReply, CheckReport, FailureReason, FinishReply,
+        InputBatch, Outcome, ProcessOrigin, SessionStart, StartRefusal, TurnStart, Update,
     };
     use std::path::Path;
-    use tokio::sync::{Mutex, mpsc};
+    use tokio::sync::Mutex;
 
     #[derive(Debug, PartialEq)]
     enum Event {
@@ -439,6 +441,7 @@ mod tests {
             &self,
             attempt: &str,
             stop: oneshot::Receiver<()>,
+            _: mpsc::Sender<InputBatch>,
         ) -> io::Result<Option<AttemptEnd>> {
             let cancelled = if attempt == "cancel-first" {
                 self.cancel_first.lock().await.take()

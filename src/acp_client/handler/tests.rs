@@ -11,6 +11,11 @@ use std::{
 };
 use tokio::sync::oneshot;
 
+/// No held input reaches the prompt: the observer's side of the channel is gone.
+pub(super) fn closed_inputs() -> tokio::sync::mpsc::Receiver<InputBatch> {
+    tokio::sync::mpsc::channel(1).1
+}
+
 type HeldAppend = (
     oneshot::Sender<()>,
     oneshot::Receiver<io::Result<AppendReply>>,
@@ -18,12 +23,14 @@ type HeldAppend = (
 
 #[derive(Default)]
 pub(super) struct FakeOwner {
-    updates: Mutex<Vec<(String, String, Update)>>,
+    pub(super) updates: Mutex<Vec<(String, String, Update)>>,
     pub(super) finishes: Mutex<Vec<(String, Outcome)>>,
     pub(super) failure_reasons: Mutex<Vec<Option<FailureReason>>>,
     checks: Mutex<Vec<(String, CheckReport)>>,
     pub(super) origins: Mutex<Vec<(bool, String)>>,
     pub(super) held_append: Mutex<Option<HeldAppend>>,
+    /// Core's definite refusal of a mid-turn input acknowledgement (#730).
+    pub(super) refuse_input: std::sync::atomic::AtomicBool,
     /// `background_pending` of each finish, in order.
     pub(super) pending: Mutex<Vec<bool>>,
     /// Each `agent.background.report` value, in order.
@@ -40,6 +47,7 @@ impl HandlerClient for FakeOwner {
         &self,
         _: &str,
         stop: oneshot::Receiver<()>,
+        _: tokio::sync::mpsc::Sender<InputBatch>,
     ) -> io::Result<Option<AttemptEnd>> {
         let _ = stop.await;
         Ok(None)
@@ -79,11 +87,19 @@ impl HandlerClient for FakeOwner {
         attempt: &str,
         update: Update,
     ) -> io::Result<AppendReply> {
+        let refuse = matches!(update, Update::Input { .. })
+            && self.refuse_input.load(std::sync::atomic::Ordering::SeqCst);
         self.updates.lock().unwrap().push((
             operation.unwrap_or_default().into(),
             attempt.into(),
             update,
         ));
+        if refuse {
+            return Err(io::Error::other(AppendRefused {
+                code: "invalid_argument".into(),
+                message: None,
+            }));
+        }
         let held = self.held_append.lock().unwrap().take();
         if let Some((observed, release)) = held {
             observed.send(()).unwrap();
@@ -188,6 +204,7 @@ async fn recorded_tool_updates(updates: Value) -> Vec<Update> {
         &mut agent,
         "recorded-attempt",
         "recorded".into(),
+        &mut closed_inputs(),
         pending(),
     )
     .await
@@ -338,7 +355,8 @@ async fn a_declared_running_call_survives_a_real_v1_cancel() {
         let (release, receipt) = oneshot::channel();
         let (stop, cancel) = oneshot::channel();
         let owner = FakeOwner { held_append: Mutex::new(Some((observed, receipt))), ..FakeOwner::default() };
-        let drive = run_prompt(&owner, &mut agent, "running-attempt", "running".into(), async { cancel.await.unwrap(); });
+        let mut idle = closed_inputs();
+        let drive = run_prompt(&owner, &mut agent, "running-attempt", "running".into(), &mut idle, async { cancel.await.unwrap(); });
         let witness = async {
             // The declaration is the first append, while the command is still running.
             append_in_flight.await.unwrap();
@@ -376,14 +394,14 @@ async fn projects_one_declaration_and_one_terminal_result_per_tool() {
         }));
         let owner = FakeOwner::default();
         let mut agent = Agent::open(fixture.launch(), &fixture.cwd, None, PermissionPolicy::Ask, pending()).await.unwrap();
-        assert_eq!(run_prompt(&owner, &mut agent, "tool-attempt", "tools".into(), pending()).await.unwrap(), (FinishReply::Reported, Outcome::Completed));
+        assert_eq!(run_prompt(&owner, &mut agent, "tool-attempt", "tools".into(), &mut closed_inputs(), pending()).await.unwrap(), (FinishReply::Reported, Outcome::Completed));
         assert!(agent.shutdown().await.unwrap().status.success());
         let updates = owner.updates.into_inner().unwrap();
         assert!(updates.iter().all(|(_, attempt, _)| attempt == "tool-attempt"));
         for (id, name, output) in [("already", "other", "initial result"), ("later", "other", "later result")] {
             let relevant = updates.iter().map(|(_, _, update)| update).filter(|update| match update {
                 Update::ToolCall { call_id, .. } | Update::ToolResult { call_id, .. } => call_id == id,
-                Update::Text { .. } | Update::Session { .. } => false,
+                Update::Text { .. } | Update::Session { .. } | Update::Input { .. } => false,
             }).collect::<Vec<_>>();
             assert_eq!(relevant, [
                 &Update::ToolCall { call_id: id.into(), name: name.into(), arguments: "null".into() },
@@ -404,7 +422,7 @@ async fn image_bytes_become_a_typed_placeholder() {
         ]}}));
         let owner = FakeOwner::default();
         let mut agent = Agent::open(fixture.launch(), &fixture.cwd, None, PermissionPolicy::Ask, pending()).await.unwrap();
-        assert_eq!(run_prompt(&owner, &mut agent, "attempt", "images".into(), pending()).await.unwrap(), (FinishReply::Reported, Outcome::Completed));
+        assert_eq!(run_prompt(&owner, &mut agent, "attempt", "images".into(), &mut closed_inputs(), pending()).await.unwrap(), (FinishReply::Reported, Outcome::Completed));
         assert!(agent.shutdown().await.unwrap().status.success());
         let outputs: Vec<Value> = owner.updates.into_inner().unwrap().iter().filter_map(|(_, _, update)| match update {
             Update::ToolResult { output, .. } => Some(serde_json::from_str(output).unwrap()),
@@ -440,6 +458,7 @@ async fn denies_the_correlated_permission_without_authority() {
                 &mut agent,
                 "permission-attempt",
                 "scripted".into(),
+                &mut closed_inputs(),
                 pending()
             )
             .await
@@ -501,7 +520,8 @@ async fn cancels_the_peer_while_an_append_receipt_is_held() {
             let (release, receipt) = oneshot::channel();
             let (stop, cancel) = oneshot::channel();
             let owner = FakeOwner { held_append: Mutex::new(Some((observed, receipt))), ..FakeOwner::default() };
-            let drive = run_prompt(&owner, &mut agent, "quiet-attempt", "quiet".into(), async { cancel.await.unwrap(); });
+            let mut idle = closed_inputs();
+            let drive = run_prompt(&owner, &mut agent, "quiet-attempt", "quiet".into(), &mut idle, async { cancel.await.unwrap(); });
             let witness = async {
                 append_in_flight.await.unwrap();
                 stop.send(()).unwrap();
@@ -670,6 +690,14 @@ async fn check_reports_handshake_and_models_without_prompt() {
         };
         assert!(*launchable && *protocol_supported && capabilities.resume);
         assert!(!capabilities.cwd_change);
+        // Core refuses a check report with a field it does not know; mid-turn input is
+        // declared by the session report alone (Core #730).
+        assert!(
+            serde_json::to_value(capabilities)
+                .unwrap()
+                .get("mid_turn_input")
+                .is_none()
+        );
         assert_eq!(*auth, AuthState::Unknown);
         let records = audit(&path);
         assert!(records.iter().any(|event| event["method"] == "initialize"));
@@ -814,7 +842,15 @@ async fn reply_check_preserves_terminal_reply_after_nonzero_exit() {
             held_append: Mutex::new(Some((observed, receipt))),
             ..FakeOwner::default()
         };
-        let ordinary = run_prompt(&owner, &mut agent, "live", "identity".into(), pending());
+        let mut idle = closed_inputs();
+        let ordinary = run_prompt(
+            &owner,
+            &mut agent,
+            "live",
+            "identity".into(),
+            &mut idle,
+            pending(),
+        );
         let diagnostic = async {
             append_in_flight.await.unwrap();
             assert_eq!(
@@ -963,9 +999,16 @@ async fn session_turn_with(
     .unwrap();
     let owner = Arc::new(FakeOwner::default());
     let (_keep, cancel) = oneshot::channel();
-    let kept = runtime::turn(Arc::clone(&owner), &fixture.command(), grant, None, cancel)
-        .await
-        .unwrap();
+    let kept = runtime::turn(
+        Arc::clone(&owner),
+        &fixture.command(),
+        grant,
+        None,
+        cancel,
+        closed_inputs(),
+    )
+    .await
+    .unwrap();
     if let Some(session) = kept {
         session.shutdown().await.unwrap();
     }
@@ -1278,7 +1321,10 @@ fn session_update_matches_the_core_wire() {
             id: "new".into(),
             cause: Some(ResumeUnavailable::NotFound),
         },
-        capabilities: SessionCapabilities { load_session: true },
+        capabilities: SessionCapabilities {
+            load_session: true,
+            mid_turn_input: false,
+        },
     };
     assert_eq!(
         serde_json::to_value(&update).unwrap(),
@@ -1292,6 +1338,7 @@ fn session_update_matches_the_core_wire() {
         },
         capabilities: SessionCapabilities {
             load_session: false,
+            mid_turn_input: false,
         },
     };
     assert_eq!(
@@ -1383,6 +1430,7 @@ impl Wake {
             grant,
             session,
             cancel,
+            closed_inputs(),
         )
         .await
         .unwrap()

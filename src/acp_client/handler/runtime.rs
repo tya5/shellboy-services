@@ -1,7 +1,7 @@
 //! One native ACP session per Thread; the coordinator owns settlement and routing.
 
 use super::{
-    AppendRefused, CoreRefusal, FailureReason, FinishReply, HandlerClient, Outcome,
+    AppendRefused, CoreRefusal, FailureReason, FinishReply, HandlerClient, InputBatch, Outcome,
     ResumeUnavailable, SessionCapabilities, SessionGrant, SessionStart, StartRefusal, Trigger,
     TurnGrant, TurnStart, Update, check_append_attempt, drive_prompt, refuse_turn,
     refuse_turn_with_reason,
@@ -9,8 +9,9 @@ use super::{
 use crate::acp_client::{
     Agent, Autonomous, Launch, PermissionPolicy, SelectionRefused, SessionRequest, SessionStartup,
 };
+use serde_json::Value;
 use std::{ffi::OsString, io, path::PathBuf, sync::Arc};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 pub struct AgentCommand {
     pub argv: Vec<OsString>,
@@ -145,8 +146,9 @@ pub async fn turn(
     grant: TurnGrant,
     session: Option<ThreadSession>,
     mut cancel: oneshot::Receiver<()>,
+    mut inputs: mpsc::Receiver<InputBatch>,
 ) -> io::Result<Option<ThreadSession>> {
-    let mut kept = turn_grant(owner, config, grant, session, &mut cancel).await?;
+    let mut kept = turn_grant(owner, config, grant, session, &mut cancel, &mut inputs).await?;
     // A cycle handed to this Turn whose prompt never reached the agent: an
     // interrupt cancels it (rule 6) and keeps the set; otherwise the idle lane
     // asks Core for it again.
@@ -163,6 +165,7 @@ async fn turn_grant(
     grant: TurnGrant,
     session: Option<ThreadSession>,
     cancel: &mut oneshot::Receiver<()>,
+    inputs: &mut mpsc::Receiver<InputBatch>,
 ) -> io::Result<Option<ThreadSession>> {
     let mut session = match session {
         Some(session) if session.exited() => {
@@ -177,7 +180,7 @@ async fn turn_grant(
             refuse_turn(&*owner, &grant.attempt_id).await?;
             return Ok(None);
         };
-        return run_cycle(&*owner, grant, session, cancel).await;
+        return run_cycle(&*owner, grant, session, cancel, inputs).await;
     }
     let Some(prompt) = text_prompt(&grant) else {
         refuse_retained(
@@ -202,7 +205,7 @@ async fn turn_grant(
             let start = SessionStart::Loaded {
                 id: session.agent.session_id.clone(),
             };
-            let capabilities = super::session_capabilities(&session.agent.handshake.capabilities);
+            let capabilities = super::session_capabilities(&session.agent.handshake);
             match report_session(&*owner, &grant.attempt_id, start, capabilities).await {
                 Ok(Reported::Accepted) => {}
                 Ok(Reported::Cancelled) => {
@@ -223,7 +226,7 @@ async fn turn_grant(
             }
             // The original launch credential stays revoked; only this handler claim
             // can authorize appends and Finish for the new prompt.
-            return run_prompt(&*owner, grant, session, prompt, false, cancel).await;
+            return run_prompt(&*owner, grant, session, prompt, false, cancel, inputs).await;
         }
         // Core no longer names this live session for the Thread (for example
         // after a session reset). Retire it and open what the grant asks for.
@@ -347,7 +350,7 @@ async fn turn_grant(
     };
     // Core binds the session before the first prompt. A session it did not
     // bind is retired rather than kept for a later grant.
-    let capabilities = super::session_capabilities(&session.agent.handshake.capabilities);
+    let capabilities = super::session_capabilities(&session.agent.handshake);
     match report_session(&*owner, &grant.attempt_id, start, capabilities).await {
         Ok(Reported::Accepted) => {}
         Ok(Reported::Cancelled | Reported::Refused) => {
@@ -373,7 +376,7 @@ async fn turn_grant(
         _ => prompt,
     };
     let new = matches!(startup, SessionStartup::New { .. });
-    run_prompt(&*owner, grant, session, prompt, new, cancel).await
+    run_prompt(&*owner, grant, session, prompt, new, cancel, inputs).await
 }
 
 /// Refuses a Turn while keeping the session; its pending work stays reported.
@@ -435,6 +438,7 @@ async fn run_prompt(
     prompt: String,
     fresh: bool,
     cancel: &mut oneshot::Receiver<()>,
+    inputs: &mut mpsc::Receiver<InputBatch>,
 ) -> io::Result<Option<ThreadSession>> {
     let start = tokio::select! {
         biased;
@@ -479,9 +483,15 @@ async fn run_prompt(
             return Ok(None);
         }
     }
-    let result = drive_prompt(owner, &mut session.agent, &grant.attempt_id, async {
-        let _ = (&mut *cancel).await;
-    })
+    let result = drive_prompt(
+        owner,
+        &mut session.agent,
+        &grant.attempt_id,
+        inputs,
+        async {
+            let _ = (&mut *cancel).await;
+        },
+    )
     .await;
     settle(owner, &grant.attempt_id, session, result).await
 }
@@ -493,14 +503,21 @@ async fn run_cycle(
     grant: TurnGrant,
     mut session: ThreadSession,
     cancel: &mut oneshot::Receiver<()>,
+    inputs: &mut mpsc::Receiver<InputBatch>,
 ) -> io::Result<Option<ThreadSession>> {
     if session.agent.begin_cycle().is_err() {
         refuse_retained(owner, &grant.attempt_id, Some(&mut session), None).await?;
         return Ok(Some(session));
     }
-    let result = drive_prompt(owner, &mut session.agent, &grant.attempt_id, async {
-        let _ = (&mut *cancel).await;
-    })
+    let result = drive_prompt(
+        owner,
+        &mut session.agent,
+        &grant.attempt_id,
+        inputs,
+        async {
+            let _ = (&mut *cancel).await;
+        },
+    )
     .await;
     settle(owner, &grant.attempt_id, session, result).await
 }
@@ -545,8 +562,14 @@ fn text_prompt(grant: &TurnGrant) -> Option<String> {
     if !grant.attachments.is_empty() || grant.max_tokens.is_some() {
         return None;
     }
+    input_text(&grant.input)
+}
+
+/// The one conversion from Core input items to ACP prompt text, for a grant and
+/// for held mid-turn input alike: text blocks only, never a silent drop.
+pub(super) fn input_text<'a>(items: impl IntoIterator<Item = &'a Value>) -> Option<String> {
     let mut parts = Vec::new();
-    for item in &grant.input {
+    for item in items {
         for block in item["content"].as_array()? {
             if !matches!(block["type"].as_str(), Some("input_text" | "text")) {
                 return None;

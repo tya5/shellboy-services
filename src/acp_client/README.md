@@ -116,5 +116,9 @@ Core's capability-based cwd admission, and checks saved session load and
 non-replay on owner restart. A peer that no longer advertises `loadSession`
 hands the saved Thread off to a new session in the same Turn. The abrupt restart witness observes the active
 fake process, not every descendant or platform. There is no separate
-capability declaration at connect on this wire. Stage two, scoped origin,
+capability declaration at connect on this wire: the session report carries
+`mid_turn_input` when this process's agent advertises `_session/steering`, and
+held input then arrives on the attempt wait (asked with `input`, until one batch
+fails to join) and is acknowledged with an `input` append only after the steer
+returns `injected` (Core #730). Stage two, scoped origin,
 and approval/usage mapping are not implemented here.
