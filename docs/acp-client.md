@@ -80,6 +80,22 @@ inherited API key over its subscription login.
   `agent_error` with the code of the agent's JSON-RPC error reply to the
   prompt. The vendor's message text is never read, and any other failure
   reports no reason.
+- A message sent while the agent works can join the running Turn when the
+  agent advertises steering: `_meta.steering.supported` in its `initialize`
+  reply, next to `agentCapabilities` (claude-agent-acp). The handler then
+  declares `mid_turn_input` in the session report, never from the agent's
+  name. While a prompt runs, Core offers the held messages in send order on the
+  attempt's wait; the handler sends them as one `_session/steering` request,
+  opted in to `promptRequired` so an idle agent never starts a turn of its own,
+  and acknowledges them to Core only after the agent answers `injected`. Core
+  then records them inside that Turn. Any other answer, an error, or input the
+  agent cannot take as text is not acknowledged: those messages and every newer
+  one stay held for the next Turn, in order, and the handler stops asking for
+  the rest of that attempt (Core #730, Services #101). The same holds when Core
+  refuses the acknowledgement: the agent keeps working and the Turn does not
+  fail. A Stop while a steer is unanswered ends the Turn as a cancel. The
+  connection check carries no mid-turn field. Without steering nothing
+  changes: messages wait for the next Turn.
 - After opening the session and before its first prompt, the handler reports
   how it started (`loaded`, `fresh`, or `handoff`, with `not_found` when a
   saved session was unavailable). Core saves the session reference then and

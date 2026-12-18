@@ -90,6 +90,8 @@ class Agent:
         self.serial = 0
         self.initialized = False
         self.lifetime = None
+        self.steers = 0
+        self.held_steer = None
 
     def declarations(self, session):
         values = options(self.sessions[session])
@@ -158,6 +160,10 @@ class Agent:
                 with open(gate["release"], encoding="ascii") as stream:
                     if stream.readline() != "settle\n":
                         raise RuntimeError("Fixture cancellation gate closed")
+            if self.held_steer is not None:
+                # The steer reply was held back until the cancellation: it arrives before the prompt's own reply.
+                result(self.held_steer, outcome="injected")
+                self.held_steer = None
             result(active[0], stopReason="cancelled")
             if self.script.get("observeCancel"):
                 print("prompt cancellation answered", file=sys.stderr, flush=True)
@@ -235,8 +241,12 @@ class Agent:
                 capabilities["sessionCapabilities"]["systemPrompt"] = {}
             if "authStatus" in self.script:
                 capabilities["auth"] = {"status": {}}
+            extra = {}
+            if self.script.get("steering"):
+                # claude-agent-acp's advertisement: top-level _meta, a sibling of agentCapabilities.
+                extra["_meta"] = {"steering": {"supported": True}}
             result(request, protocolVersion=1, agentCapabilities=capabilities,
-                   agentInfo={"name": "shellboy-fake-agent", "version": "1"}, authMethods=[])
+                   agentInfo={"name": "shellboy-fake-agent", "version": "1"}, authMethods=[], **extra)
             if "exitAfterInitialize" in self.script:
                 sys.exit(self.script["exitAfterInitialize"])
         elif not self.initialized:
@@ -320,6 +330,26 @@ class Agent:
                     for _ in range(257):
                         update(session, {"sessionUpdate": "config_option_update", "configOptions": self.declarations(session)})
                 result(request, configOptions=self.declarations(session))
+        elif method == "_session/steering":
+            # claude-agent-acp's `_session/steering`: {sessionId, prompt, _meta}.
+            steering = self.script["steering"]
+            text = "".join(block["text"] for block in params.get("prompt", []))
+            audit({"steer": text, "meta": params.get("_meta")})
+            self.steers += 1
+            if steering.get("replyAfterCancel"):
+                self.held_steer = request
+                return
+            outcome = steering["outcomes"][self.steers - 1]
+            if outcome == "error":
+                error(request, -32603, "Steer failed")
+            elif session not in self.active or outcome == "promptRequired":
+                result(request, outcome="promptRequired", reason="noRunningTurn")
+            else:
+                result(request, outcome=outcome)
+                update(session, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"took {text}"}})
+            if self.steers == steering.get("finishAfter") and session in self.active:
+                prompt, _ = self.active.pop(session)
+                result(prompt, stopReason="end_turn")
         elif method == "session/prompt":
             if session not in self.sessions or session in self.active:
                 error(request, -32602, "Unknown or busy session")

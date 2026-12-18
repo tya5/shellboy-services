@@ -197,6 +197,7 @@ def smoke(core, handler, root):
                     assert report["auth"] == "unknown" and "auth_label" not in report, report
                 capabilities = report["capabilities"]
                 assert capabilities["resume"] is advertised and not capabilities["cwd_change"], report
+                assert "mid_turn_input" not in capabilities, report
                 assert capabilities["model_options"] and capabilities["models"] == ["fake-small", "fake-large"], report
             del scenario["authStatus"]
             script.write_text(json.dumps(scenario))

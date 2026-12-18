@@ -12,7 +12,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{Agent, AttemptUsage, Event, Launch, PromptCancellation, Tool};
+use super::{Agent, AttemptUsage, Event, Handshake, Launch, PromptCancellation, Tool};
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -30,9 +30,36 @@ pub enum Work {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AttemptObservation {
-    Cancelled { attempt_id: String },
-    Retired { attempt_id: String },
-    Timeout { attempt_id: String },
+    Cancelled {
+        attempt_id: String,
+    },
+    Retired {
+        attempt_id: String,
+    },
+    Timeout {
+        attempt_id: String,
+    },
+    /// Messages held for this Thread while the attempt runs, in send order
+    /// (Core #730). Offered only to a session that declared `mid_turn_input`.
+    Input {
+        attempt_id: String,
+        messages: Vec<HeldInput>,
+    },
+}
+
+/// One message Core holds for the running attempt; `input` uses the grant's item shape.
+#[derive(Debug, Deserialize)]
+pub struct HeldInput {
+    pub message_id: String,
+    pub input: Vec<Value>,
+}
+
+/// One batch the attempt observer hands to the running prompt. `settled`
+/// answers `true` once the agent took it and Core acknowledged it, `false` when
+/// it stays held (not steered, not injected, or the prompt ended first).
+pub struct InputBatch {
+    pub messages: Vec<HeldInput>,
+    pub settled: tokio::sync::oneshot::Sender<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -245,10 +272,13 @@ pub struct FinishObservation {
 
 pub trait HandlerClient {
     fn wait(&self, operation: Option<&str>) -> impl Future<Output = io::Result<Work>> + Send;
+    /// Observes the attempt until it ends. Held input Core offers mid-turn goes
+    /// to the running prompt through `inputs`, one batch at a time.
     fn observe_attempt(
         &self,
         attempt: &str,
         stop: tokio::sync::oneshot::Receiver<()>,
+        inputs: tokio::sync::mpsc::Sender<InputBatch>,
     ) -> impl Future<Output = io::Result<Option<AttemptEnd>>> + Send;
     fn issue_process(
         &self,
@@ -303,6 +333,11 @@ pub enum Update {
     ToolResult {
         call_id: String,
         output: String,
+    },
+    /// The agent took these held messages into the running prompt (Core #730):
+    /// a send-order prefix, sent only after the steer returned `injected`.
+    Input {
+        message_ids: Vec<String>,
     },
 }
 
@@ -377,6 +412,11 @@ pub enum AuthState {
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct SessionCapabilities {
     pub load_session: bool,
+    /// The agent advertises `_session/steering`, so held input can join the
+    /// running prompt (Services #101). Never inferred from the agent's name.
+    /// Core's wire omits it when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub mid_turn_input: bool,
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Serialize)]
@@ -389,7 +429,6 @@ pub struct Capabilities {
     /// Selectable model IDs, in the agent's order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<String>,
-    pub mid_turn_input: bool,
 }
 
 pub mod runtime;
@@ -461,9 +500,10 @@ pub(super) fn handshake_capabilities(
 
 /// The session report's capabilities: only what this process's own
 /// initialize declared, never a placeholder for check-only facts.
-pub(super) fn session_capabilities(agent: &serde_json::Value) -> SessionCapabilities {
+pub(super) fn session_capabilities(handshake: &Handshake) -> SessionCapabilities {
     SessionCapabilities {
-        load_session: declares_load_session(Some(agent)),
+        load_session: declares_load_session(Some(&handshake.capabilities)),
+        mid_turn_input: handshake.steering,
     }
 }
 
@@ -684,6 +724,7 @@ pub async fn run_prompt(
     agent: &mut Agent,
     attempt: &str,
     prompt: String,
+    inputs: &mut tokio::sync::mpsc::Receiver<InputBatch>,
     cancel: impl Future<Output = ()>,
 ) -> io::Result<(FinishReply, Outcome)> {
     if !matches!(agent.policy, super::PermissionPolicy::Ask) {
@@ -698,27 +739,64 @@ pub async fn run_prompt(
     if !agent.start_next().await? {
         return Err(io::Error::other("Agent prompt did not start"));
     }
-    drive_prompt(owner, agent, attempt, cancel).await
+    drive_prompt(owner, agent, attempt, inputs, cancel).await
 }
 
 async fn drive_prompt(
     owner: &impl HandlerClient,
     agent: &mut Agent,
     attempt: &str,
+    inputs: &mut tokio::sync::mpsc::Receiver<InputBatch>,
     cancel: impl Future<Output = ()>,
 ) -> io::Result<(FinishReply, Outcome)> {
     let mut cancel = std::pin::pin!(cancel);
     let mut tools = ToolProjection::default();
+    // The batch whose steer awaits the agent's reply: one at a time, in Core's send order.
+    // Dropping it unanswered tells the observer the messages stay held.
+    let mut steering: Option<(Vec<String>, tokio::sync::oneshot::Sender<bool>)> = None;
+    let mut inputs_open = true;
     let (reason, failure, observation) = 'prompt: loop {
         let event = tokio::select! {
             biased;
             () = &mut cancel => {
                 break ("cancelled".into(), None, cancel_and_settle(agent).await?);
             }
+            batch = inputs.recv(), if inputs_open && steering.is_none() => {
+                let Some(InputBatch { messages, settled }) = batch else {
+                    inputs_open = false;
+                    continue;
+                };
+                let ids = messages.iter().map(|held| held.message_id.clone()).collect();
+                // Input the agent cannot take as text, or an agent without steering:
+                // not steered, so not acknowledged; Core keeps the messages held.
+                match runtime::input_text(messages.iter().flat_map(|held| &held.input)) {
+                    Some(text) if agent.handshake.steering && agent.steer(&text).is_ok() => {
+                        steering = Some((ids, settled));
+                    }
+                    _ => {
+                        let _ = settled.send(false);
+                    }
+                }
+                continue;
+            }
             event = agent.next_event() => event.map_err(prompt_response_error)?,
         };
         let mut end = None;
+        let mut joined = None;
         let updates: Vec<Update> = match event {
+            Event::Steered { injected } => {
+                let (message_ids, settled) = steering
+                    .take()
+                    .ok_or_else(|| io::Error::other("Steer reply without a steer"))?;
+                if !injected {
+                    let _ = settled.send(false);
+                    continue;
+                }
+                // Acknowledged only after the steer returned `injected`, in the
+                // ordered append lane, so Core records the join after the text before it.
+                joined = Some(settled);
+                vec![Update::Input { message_ids }]
+            }
             Event::Finished {
                 reason,
                 observation,
@@ -769,6 +847,12 @@ async fn drive_prompt(
                         .get_ref()
                         .is_some_and(|cause| cause.is::<AppendRefused>()) =>
                 {
+                    // A refused input ack leaves the messages held (Core #730): the
+                    // prompt goes on and they start the next Turn. Nothing else follows.
+                    if let Some(settled) = joined.take() {
+                        let _ = settled.send(false);
+                        break;
+                    }
                     // The attempt cannot continue, but only this Turn fails. An agent
                     // that does not settle is not reused: the error ends the Turn's job.
                     break 'prompt (
@@ -786,6 +870,9 @@ async fn drive_prompt(
             if rejected {
                 break 'prompt ("cancelled".into(), None, cancel_and_settle(agent).await?);
             }
+        }
+        if let Some(settled) = joined {
+            let _ = settled.send(true);
         }
         if let Some(end) = end {
             break end;
@@ -826,14 +913,22 @@ fn check_append_attempt(reply: AppendReply, attempt: &str) -> io::Result<bool> {
 async fn cancel_and_settle(agent: &mut Agent) -> io::Result<FinishObservation> {
     agent.cancel()?;
     // Bound the wait for the ACP cancellation reply, not the future that
-    // owns the session and must join its child before returning.
-    let event = tokio::time::timeout(std::time::Duration::from_secs(10), agent.next_event())
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "ACP cancellation did not settle"))?;
-    match event.map_err(prompt_response_error)? {
-        Event::Finished { observation, .. } | Event::Refused { observation, .. } => Ok(observation),
-        _ => Err(io::Error::other("Unexpected ACP event after cancellation")),
-    }
+    // owns the session and must join its child before returning. A steer reply
+    // already on the wire is not the prompt's reply, so it is skipped: its batch
+    // is never acknowledged and stays held for the next Turn.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            match agent.next_event().await.map_err(prompt_response_error)? {
+                Event::Finished { observation, .. } | Event::Refused { observation, .. } => {
+                    return Ok(observation);
+                }
+                Event::Steered { .. } => {}
+                _ => return Err(io::Error::other("Unexpected ACP event after cancellation")),
+            }
+        }
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "ACP cancellation did not settle"))?
 }
 
 /// The one owner of per-call state, keyed by ACP `toolCallId`. `tool_call`,
@@ -1027,5 +1122,7 @@ fn image_placeholder(block: &serde_json::Map<String, Value>) -> Option<Value> {
     }))
 }
 
+#[cfg(test)]
+mod mid_turn_tests;
 #[cfg(test)]
 mod tests;

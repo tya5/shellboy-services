@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use shellboy_cgi::acp_client::handler::RelayCleanupUnconfirmed;
 use shellboy_cgi::acp_client::handler::{
     AppendRefused, AppendReply, AttemptEnd, AttemptObservation, CheckReply, CheckReport,
-    CoreRefusal, FailureReason, FinishObservation, FinishReply, HandlerClient, Outcome,
+    CoreRefusal, FailureReason, FinishObservation, FinishReply, HandlerClient, InputBatch, Outcome,
     ProcessOrigin, TurnGrant, TurnStart, Update, Work,
 };
 use std::{
@@ -14,7 +14,7 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
-    sync::{Mutex, oneshot, watch},
+    sync::{Mutex, mpsc, oneshot, watch},
 };
 
 // Keep this in sync with the Core revision pinned for the ACP client.
@@ -327,17 +327,28 @@ impl HandlerClient for Client {
         &self,
         attempt: &str,
         mut stop: oneshot::Receiver<()>,
+        inputs: mpsc::Sender<InputBatch>,
     ) -> io::Result<Option<AttemptEnd>> {
         let mut pipe = self.open_pipe()?;
         let result = tokio::select! {
             biased;
             _ = &mut stop => Ok(None),
             result = async {
+                // Ask for held input until one batch fails to join (Core #730): an ack
+                // is a send-order prefix, so after a failure that message and every
+                // newer one go to the next Turn together, in order.
+                let mut asking = true;
                 loop {
-                    match Self::exchange(&mut pipe, None, "agent.turn.wait", json!({"handler":self.key,"attempt_id":attempt})).await? {
+                    match Self::exchange(&mut pipe, None, "agent.turn.wait", json!({"handler":self.key,"attempt_id":attempt,"input":asking})).await? {
                         AttemptObservation::Cancelled { attempt_id } if attempt_id == attempt => return Ok(Some(AttemptEnd::Cancelled)),
                         AttemptObservation::Retired { attempt_id } if attempt_id == attempt => return Ok(Some(AttemptEnd::Retired)),
                         AttemptObservation::Timeout { attempt_id } if attempt_id == attempt => {},
+                        AttemptObservation::Input { attempt_id, messages } if attempt_id == attempt && asking => {
+                            // One batch at a time: the next wait follows its settlement.
+                            let (settled, joined) = oneshot::channel();
+                            asking = inputs.send(InputBatch { messages, settled }).await.is_ok()
+                                && joined.await.unwrap_or(false);
+                        }
                         _ => return Err(io::Error::other("Wrong attempt in ACP observation")),
                     }
                 }
@@ -795,7 +806,7 @@ for line in sys.stdin:
             };
             let appended = client.append(None, "attempt", Update::Session {
                     session,
-                    capabilities: SessionCapabilities { load_session: true },
+                    capabilities: SessionCapabilities { load_session: true, mid_turn_input: false },
                 }).await;
             let finished = client
                 .finish(None, "attempt", Outcome::Completed, None, FinishObservation::default())
@@ -821,6 +832,57 @@ for line in sys.stdin:
             );
             reported?;
             assert_eq!(woken?, FinishReply::Reported);
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn attempt_observer_asks_for_input_until_a_batch_does_not_join() -> io::Result<()> {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let directory = tempfile::tempdir()?;
+            let python = std::env::var_os("SHELLBOY_TEST_PYTHON")
+                .unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into());
+            // The observer opens its own pipe: `<program> handler …` runs this file.
+            std::fs::write(directory.path().join("handler"), r#"
+import json, sys
+asked = []
+for line in sys.stdin:
+    req = json.loads(line)
+    args = req['args']
+    assert req['command'] == 'agent.turn.wait' and args['attempt_id'] == 'attempt', req
+    asked.append(args['input'])
+    if len(asked) == 1:
+        result = dict(kind='input', attempt_id='attempt', messages=[
+            dict(message_id='m1', input=[dict(role='user', content=[dict(type='input_text', text='first')])])])
+    else:
+        # Core #730: after a batch that did not join, the attempt stops asking.
+        assert asked == [True, False], asked
+        result = dict(kind='cancelled', attempt_id='attempt')
+    print(json.dumps(dict(ok=True, protocol_version=req['protocol_version'],
+        operation_id='fixture.0:'+req['operation_id'], result=result)), flush=True)
+"#)?;
+            let client = Client {
+                program: python, cwd: Some(directory.path().into()),
+                key: HandlerKey { connection: "fixture".into(), token: "fixture-key".into() },
+                pull: Mutex::new(Lane::Empty), writes: Mutex::new(Lane::Empty),
+                terminal: watch::Sender::new(false),
+            };
+            let (offer, mut inputs) = mpsc::channel::<InputBatch>(1);
+            let (_stop, stop) = oneshot::channel();
+            let prompt = async {
+                let Some(batch) = inputs.recv().await else {
+                    return false;
+                };
+                let ids: Vec<_> = batch.messages.iter().map(|held| held.message_id.as_str()).collect();
+                assert_eq!(ids, ["m1"]);
+                batch.settled.send(false).unwrap();
+                // Nothing more is offered after the batch that did not join.
+                inputs.recv().await.is_none()
+            };
+            let (ended, offered) = tokio::join!(client.observe_attempt("attempt", stop, offer), prompt);
+            assert_eq!(ended?, Some(AttemptEnd::Cancelled));
+            assert!(offered, "exactly one batch is offered");
             Ok(())
         })
         .await?

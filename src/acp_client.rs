@@ -42,6 +42,9 @@ pub struct Launch<'a> {
 pub struct Handshake {
     pub version: u64,
     pub capabilities: Value,
+    /// The agent advertises the `_session/steering` request: the top-level
+    /// `InitializeResponse._meta.steering.supported` (Services #101).
+    pub steering: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -352,9 +355,11 @@ async fn initialize(wire: &mut Wire) -> io::Result<Handshake> {
                 Some(value) if value.is_object() => value.clone(),
                 _ => return Err(invalid("Invalid agent capabilities")),
             };
+            let steering = result["_meta"]["steering"]["supported"].as_bool() == Some(true);
             return Ok(Handshake {
                 version,
                 capabilities,
+                steering,
             });
         }
         wire.refuse_request(&frame)?;
@@ -470,6 +475,11 @@ pub enum Event {
         tool: Tool,
         choices: Vec<Choice>,
         automated: Option<Option<String>>,
+    },
+    /// The agent answered the outstanding `_session/steering` request: `injected`
+    /// means the input joined the running prompt; anything else left it with Core.
+    Steered {
+        injected: bool,
     },
     /// The agent answered the prompt with a JSON-RPC error.
     Refused {
@@ -598,6 +608,8 @@ pub struct Agent {
     /// Core gave the running cycle to the next grant, which has not yet
     /// carried it: no wake cycle began and no prompt reached the agent.
     cycle_handed: bool,
+    /// The one `_session/steering` request awaiting its reply.
+    steer: Option<u64>,
 }
 
 /// What to open for one Thread session.
@@ -683,6 +695,7 @@ impl Agent {
                 autonomous_task: None,
                 background: Background::default(),
                 cycle_handed: false,
+                steer: None,
             },
             startup,
         ))
@@ -819,6 +832,8 @@ impl Agent {
             return Err(invalid("No agent-started cycle to drive"));
         }
         self.cycle_handed = false;
+        // A steer of an earlier prompt is never this cycle's; its late reply is dropped.
+        self.steer = None;
         self.active = Some(Active {
             id: None,
             phase: PromptPhase::Running,
@@ -952,6 +967,8 @@ impl Agent {
         )?;
         // The prompt's cycle is told about every task finished before it.
         self.background.consume_finished();
+        // A steer of an earlier prompt is never this one's; its late reply is dropped.
+        self.steer = None;
         self.active = Some(Active {
             id: Some(id),
             phase: PromptPhase::Running,
@@ -962,6 +979,36 @@ impl Agent {
 
     pub fn cancel(&mut self) -> io::Result<()> {
         self.cancel_prompt().map(|_| ())
+    }
+
+    /// Sends `text` into the running prompt through `_session/steering`. Every
+    /// request opts in to `promptRequired`, so an agent with no running turn
+    /// starts nothing and the input stays with Core. One steer at a time; its
+    /// reply arrives as [`Event::Steered`].
+    pub fn steer(&mut self, text: &str) -> io::Result<()> {
+        if !self.handshake.steering {
+            return Err(invalid("Agent does not advertise steering"));
+        }
+        if self.steer.is_some() {
+            return Err(invalid("A steer is already outstanding"));
+        }
+        if !self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.phase == PromptPhase::Running)
+        {
+            return Err(invalid("No running prompt to steer"));
+        }
+        let id = self.wire.request(
+            "_session/steering",
+            json!({
+                "sessionId": self.session_id,
+                "prompt": [{"type":"text", "text":text}],
+                "_meta": {"steering": {"idleBehavior": "promptRequired"}},
+            }),
+        )?;
+        self.steer = Some(id);
+        Ok(())
     }
 
     fn cancel_prompt(&mut self) -> io::Result<PromptCancellation> {
@@ -1044,6 +1091,14 @@ impl Agent {
                 Some(id) => self.wire.receive_prompt(id).await?,
                 None => self.wire.receive().await?,
             };
+            if let Some(steer) = self.steer
+                && let Some(reply) = response(&frame, steer)
+            {
+                self.steer = None;
+                // A JSON-RPC error, `promptRequired` or any other result: not joined.
+                let injected = reply.is_ok_and(|reply| reply["outcome"] == "injected");
+                return Ok(Event::Steered { injected });
+            }
             if let Some(reply) = id.and_then(|id| response(&frame, id)) {
                 // The prompt reached the agent, so it carried any handed cycle.
                 self.cycle_handed = false;
