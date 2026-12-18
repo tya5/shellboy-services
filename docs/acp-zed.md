@@ -247,7 +247,7 @@ Turn に対して受領済みのキャンセルは終了後も実行され、新
 When a session opens with a working editor channel and a supported editor
 operation, the bridge registers a short instruction layer on that Thread under
 `shellboy-acp`. It applies to fresh Turns on that Thread. When the session
-closes, the bridge tries to remove only the registration it confirmed. Registration refusals and unconfirmed registrations are reported on the
+closes, the bridge tries to remove only the registration it confirmed; a registration that is already gone counts as removed, while a different saved registration under the same ID is a retirement failure. Registration refusals and unconfirmed registrations are reported on the
 bridge's stderr. A retirement failure on Close is returned in the ACP Close
 response; on disconnect, the bridge reports the error on stderr and exits
 with a nonzero status. An unconfirmed registration is not treated as absent
