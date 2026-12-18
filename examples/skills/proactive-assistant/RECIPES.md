@@ -27,7 +27,7 @@ shellboy schedule add --thread THREAD_ID --cron '0 * * * *' --description 'proac
   --command 'sh RECIPES/watch-changes.sh /abs/path/events.tsv /abs/path/state'
 ```
 
-Event-driven, no polling interval (`tail -F` wakes the scan once per appended line):
+Event-driven, no polling interval (`tail -F` wakes the scan once per appended line, following from the size the file had before the first scan, so a line appended during or right after that scan is not lost):
 
 ```sh
 shellboy service add --thread THREAD_ID --name proactive-watch \
@@ -36,7 +36,11 @@ shellboy service add --thread THREAD_ID --name proactive-watch \
 
 Both run with `SHELLBOY_THREAD_ID` and `SHELLBOY_DATA_DIR` set, so the script needs no `--data-dir`. Pass the whole program as one `--command` string.
 
-**What the script does.** It reads the owner's operation epoch from `status`. For each key not in `state/seen` it writes `KEY<TAB>OPERATION_ID` to `state/intent`, runs `shellboy message send --thread "$SHELLBOY_THREAD_ID" --operation-id EPOCH:proactive-wake-KEY-… --text 'Proactive assistant event KEY: …'`, and records the key in `seen` only after the owner reports success. It exits 1 while any event is unsettled.
+**What the script does.** It reads the owner's operation epoch from `status`. For each key not in `state/seen` it writes `KEY<TAB>OPERATION_ID` to `state/intent`, runs `shellboy message send --thread "$SHELLBOY_THREAD_ID" --operation-id EPOCH:proactive-wake-THREAD_ID-KEY --text 'Proactive assistant event KEY: …'`, and records the key in `seen` only after the owner reports success. The operation ID is a function of the epoch, the Thread and the key, so every attempt for an event uses the same ID.
+
+**Exit status of `watch-changes.sh`.** `0`: every event is settled. `3`: the scan finished and at least one event is not settled yet (a refused or unconfirmed send, or no owner reachable); a later scan retries it. Any other status is a real failure (for example a missing `SHELLBOY_THREAD_ID`). `watch-stream.sh` keeps listening on `0` and `3` and exits with any other status, so an unsettled event does not stop the Service. An unsettled event is retried by the next scan: the next appended line, or the next Schedule run.
+
+**One writer per state.** Run either the Schedule or the Service for one `STATE_DIR`, not both (the Service keeps a `follow.fifo` there); the script takes no lock. If two scans do overlap, they send the same operation ID, so the owner answers the second with the first send's saved outcome (verified below).
 
 **Cost, as facts.**
 - The Agent Guide states a scheduled command "runs shell commands without starting a model Turn". A Service is one long-running shell command.
@@ -45,9 +49,10 @@ Both run with `SHELLBOY_THREAD_ID` and `SHELLBOY_DATA_DIR` set, so the script ne
 - `message send --max-model-requests N` bounds the new Run's own model requests. It is refused when the Thread already has an active Run (observed: `invalid_state`, `model_request_ceiling_requires_new_run`), and that refusal was replayed for the same operation ID, so the wake script does not use it.
 
 **Duplicates and restarts, as facts.**
-- A client-chosen operation ID is accepted only as `OPERATION_EPOCH:NAME`. Within one owner run, sending again with the same ID returned the first send's saved outcome (same `message_id`), so a crash between the send and the `seen` record woke the Thread once.
-- A refused ID keeps replaying its refusal, so each new attempt after a refusal gets a new ID (the script drops the `intent` line on a typed refusal).
-- The epoch changes when the owner restarts. An earlier-epoch ID the owner has no receipt for is refused (observed: `operation_epoch_stale`, `request_may_have_been_applied: true`), so it cannot be used to send. After a restart the script asks `shellboy operation get --operation OLD_ID`: a saved result marks the event seen without sending; no saved result leaves the event unsettled with the lookup command printed. A missing receipt does not prove the message was never sent (receipts are reclaimed after 24 hours), so the script never sends again on its own.
+- A client-chosen operation ID is accepted only as `OPERATION_EPOCH:NAME`. Within one owner run, sending again with the same ID returned the first send's saved outcome (same `message_id`). Three scans of the same six events running at the same time sent twelve times in total and produced one `message_id` per event.
+- A refused ID keeps replaying its refusal for the rest of that owner run (observed: `thread_not_found`, `operation_conflict`). The script leaves the event unsettled and prints the refusal; nothing is sent twice. After an owner restart the epoch, and so the ID, is new, and the next scan sends again. The same key with changed `TEXT` is `operation_conflict` under the same ID.
+- The epoch changes when the owner restarts. For an event whose `intent` holds an earlier-epoch ID, the script asks `shellboy operation get --operation OLD_ID`: a saved result marks the event seen without sending (observed: the send was made, the `seen` record removed, the owner restarted; the next scan sent nothing and marked the event seen). No receipt (`operation_not_found`) or a saved refusal means that send did not wake the Thread, so the script sends under the current epoch. A pending receipt, or an owner that cannot be reached, leaves the event unsettled and sends nothing.
+- A receipt is reclaimed after 24 hours. An event whose earlier attempt was applied but never recorded in `seen`, and whose receipt has since been reclaimed, is woken once more.
 - If `state/` itself is lost, events already woken are woken again, once each.
 
 **Stop (opt-out).** `layer remove` stops the per-Turn checklist only; observed: the Schedule stayed listed afterwards. Remove what the example created, by ID:
@@ -128,14 +133,14 @@ A declined, `none`, pending and cancelled Ask each returned `authorized: false`.
 
 ## Known gaps
 
-- **No restart-proof idempotency key.** A client-chosen operation ID must start with the current epoch, which changes at restart, and a refused ID replays its refusal. The recipes reconcile through `operation get` receipts instead.
+- **No restart-proof idempotency key.** A client-chosen operation ID must start with the current epoch, which changes at restart, and a refused ID replays its refusal until then. The recipes reconcile through `operation get` receipts instead, and a receipt that has been reclaimed (24 hours) cannot show that an earlier send was applied.
 - **No "later" with a deadline** (recipe 2).
 - **No typed link from an execution to an Ask.** The tag in the command text is a convention; it depends on the action's author.
 - **Naming.** The list filter says `withdrawn`; `message get` says `cancelled`.
 
 ## What was not verified
 
-- A real provider, a real Studio or TUI form answering the Ask, a real mailbox, an ACP agent as the woken Thread, a Windows or PowerShell owner, and any Core other than 0.28.0 (protocol 123).
+- A real provider, a real Studio or TUI form answering the Ask, a real mailbox, an ACP agent as the woken Thread, a Windows or PowerShell owner, any Core other than 0.28.0 (protocol 123), and a send refused for a reason other than an unknown Thread.
 - The `ignored` class: a human Ask cannot reach it (`message ignore` is for named recipients), so that row is read from the documentation.
 - The skill's own quiet-day behaviour in a woken Turn, and whether the target Thread loads the skill (see the README's registration checks).
 - Comparing an installed skill copy with this one, and long-running use: out of scope here.
