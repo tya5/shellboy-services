@@ -9,7 +9,7 @@ ACP agent to editors such as Zed.
 
 The [Services v0.10.0 release](release-v0.10.0.md) pairs with Core v0.28.0
 (native IPC 123). This source checkout pairs with Core commit
-`89b36c7` (Core #543, #713, #715, #718, #721, #722; native IPC 128), named by the [Core pin](../.github/acp-core-pin.txt);
+`ff6e1dd` (Core #543, #713, #715, #718, #721, #722, #726; native IPC 130), named by the [Core pin](../.github/acp-core-pin.txt);
 it does not work with Core v0.28.0. Update Core and Services together.
 
 From the Services source checkout:
@@ -73,6 +73,13 @@ inherited API key over its subscription login.
   fails the Turn with `session_resume_failed`. No replacement session is
   opened and no prompt is sent; the person can reset the Thread's agent
   session to start from its History. An uncertain prompt is never replayed.
+- A Turn the client ends as failed carries Core's typed reason when it knows
+  one: `input_unsupported` for grant input it cannot give the agent
+  (attachments, non-text input, a token setting), `agent_stopped` with the
+  ACP stop reason (`max_tokens`, `max_turn_requests` or `refusal`), and
+  `agent_error` with the code of the agent's JSON-RPC error reply to the
+  prompt. The vendor's message text is never read, and any other failure
+  reports no reason.
 - After opening the session and before its first prompt, the handler reports
   how it started (`loaded`, `fresh`, or `handoff`, with `not_found` when a
   saved session was unavailable). Core saves the session reference then and

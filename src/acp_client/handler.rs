@@ -194,6 +194,37 @@ impl std::error::Error for AppendRefused {}
 pub enum FailureReason {
     SelectionRefused,
     SessionResumeFailed,
+    /// The grant carries input this client cannot give the agent.
+    InputUnsupported,
+    /// The agent ended the prompt with an ACP stop reason that is not a completion.
+    AgentStopped {
+        stop_reason: AgentStopReason,
+    },
+    /// The agent answered the prompt with a JSON-RPC error; only its code is kept.
+    AgentError {
+        code: i64,
+    },
+}
+
+/// The ACP stop reasons that end a prompt unfinished (`end_turn` and `cancelled` are not failures).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentStopReason {
+    MaxTokens,
+    MaxTurnRequests,
+    Refusal,
+}
+
+impl FailureReason {
+    fn from_stop(reason: &str) -> Option<Self> {
+        let stop_reason = match reason {
+            "max_tokens" => AgentStopReason::MaxTokens,
+            "max_turn_requests" => AgentStopReason::MaxTurnRequests,
+            "refusal" => AgentStopReason::Refusal,
+            _ => return None,
+        };
+        Some(Self::AgentStopped { stop_reason })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -566,7 +597,7 @@ async fn drive_reply_check(
         match event {
             Event::TextDelta(text) => received_text |= !text.trim().is_empty(),
             Event::Finished { reason, .. } => return Ok(reason == "end_turn" && received_text),
-            Event::Refused(_) => return Ok(false),
+            Event::Refused { .. } => return Ok(false),
             Event::Approval {
                 id,
                 automated: None,
@@ -678,11 +709,11 @@ async fn drive_prompt(
 ) -> io::Result<(FinishReply, Outcome)> {
     let mut cancel = std::pin::pin!(cancel);
     let mut tools = ToolProjection::default();
-    let (reason, observation) = 'prompt: loop {
+    let (reason, failure, observation) = 'prompt: loop {
         let event = tokio::select! {
             biased;
             () = &mut cancel => {
-                break ("cancelled".into(), cancel_and_settle(agent).await?);
+                break ("cancelled".into(), None, cancel_and_settle(agent).await?);
             }
             event = agent.next_event() => event.map_err(prompt_response_error)?,
         };
@@ -692,11 +723,16 @@ async fn drive_prompt(
                 reason,
                 observation,
             } => {
-                end = Some((reason, observation));
+                let failure = FailureReason::from_stop(&reason);
+                end = Some((reason, failure, observation));
                 tools.flush()
             }
-            Event::Refused(observation) => {
-                end = Some(("refused".into(), observation));
+            Event::Refused { code, observation } => {
+                end = Some((
+                    "refused".into(),
+                    Some(FailureReason::AgentError { code }),
+                    observation,
+                ));
                 tools.flush()
             }
             Event::TextDelta(delta) => vec![Update::Text { delta }],
@@ -722,7 +758,7 @@ async fn drive_prompt(
                     // The owner still owns this append, even while ACP is settling.
                     let (receipt, settlement) = tokio::join!(&mut append, cancel_and_settle(agent));
                     check_append_attempt(receipt?, attempt)?;
-                    break 'prompt ("cancelled".into(), settlement?);
+                    break 'prompt ("cancelled".into(), None, settlement?);
                 }
                 receipt = &mut append => receipt,
             };
@@ -735,7 +771,11 @@ async fn drive_prompt(
                 {
                     // The attempt cannot continue, but only this Turn fails. An agent
                     // that does not settle is not reused: the error ends the Turn's job.
-                    break 'prompt ("append_refused".into(), cancel_and_settle(agent).await?);
+                    break 'prompt (
+                        "append_refused".into(),
+                        None,
+                        cancel_and_settle(agent).await?,
+                    );
                 }
                 Err(error) => {
                     // Do not manufacture a terminal Core receipt after an uncertain append.
@@ -744,7 +784,7 @@ async fn drive_prompt(
                 }
             };
             if rejected {
-                break 'prompt ("cancelled".into(), cancel_and_settle(agent).await?);
+                break 'prompt ("cancelled".into(), None, cancel_and_settle(agent).await?);
             }
         }
         if let Some(end) = end {
@@ -757,7 +797,7 @@ async fn drive_prompt(
         _ => Outcome::Failed,
     };
     let mut receipt = owner
-        .finish(None, attempt, outcome, None, observation.clone())
+        .finish(None, attempt, outcome, failure, observation.clone())
         .await?;
     if matches!(&receipt, FinishReply::Cancelled { attempt_id } if attempt_id == attempt)
         && outcome != Outcome::Cancelled
@@ -791,7 +831,7 @@ async fn cancel_and_settle(agent: &mut Agent) -> io::Result<FinishObservation> {
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "ACP cancellation did not settle"))?;
     match event.map_err(prompt_response_error)? {
-        Event::Finished { observation, .. } | Event::Refused(observation) => Ok(observation),
+        Event::Finished { observation, .. } | Event::Refused { observation, .. } => Ok(observation),
         _ => Err(io::Error::other("Unexpected ACP event after cancellation")),
     }
 }
