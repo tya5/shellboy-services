@@ -1,6 +1,6 @@
 # Proactive assistant trial
 
-This Markdown-only example helps one chosen Thread notice useful next actions. It does not start new Turns, act before a person chooses an option, or change Core or other skills.
+This example helps one chosen Thread notice useful next actions. The skill itself is Markdown-only. It does not start new Turns, act before a person chooses an option, or change Core or other skills. The optional [recipes](RECIPES.md) add three small scripts for waking the Thread on a real change, remembering a declined proposal, and running a chosen action once.
 
 ## Attach or remove
 
@@ -21,6 +21,10 @@ shellboy layer remove --thread THREAD_ID --id proactive
 ```
 
 Attach and remove are operator actions, not part of the skill's per-Turn checklist. Removing the layer stops the proactive pass; it does not erase History.
+
+## Recipes
+
+[RECIPES.md](RECIPES.md) holds three opt-in recipes built from existing commands: wake the Thread through a Thread-owned Schedule or Service only when a script finds a change, respect declined and `none` proposals from saved typed Ask facts, and carry a chosen option to a reported result without running it twice. Creating a Schedule or Service is a separate operator action; installing the skill creates none. `layer remove` does not stop them; RECIPES.md lists how to remove exactly what the recipes created.
 
 ## Answer a proposal
 
