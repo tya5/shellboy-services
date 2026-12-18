@@ -180,12 +180,18 @@ async fn turn_grant(
         return run_cycle(&*owner, grant, session, cancel).await;
     }
     let Some(prompt) = text_prompt(&grant) else {
-        refuse_retained(&*owner, &grant.attempt_id, session.as_mut()).await?;
+        refuse_retained(
+            &*owner,
+            &grant.attempt_id,
+            session.as_mut(),
+            Some(FailureReason::InputUnsupported),
+        )
+        .await?;
         return Ok(session);
     };
     if let Some(mut session) = session {
         if session.cwd != grant.cwd {
-            refuse_retained(&*owner, &grant.attempt_id, Some(&mut session)).await?;
+            refuse_retained(&*owner, &grant.attempt_id, Some(&mut session), None).await?;
             return Ok(Some(session));
         }
         if grant.session
@@ -202,7 +208,7 @@ async fn turn_grant(
                 Ok(Reported::Cancelled) => {
                     // Core observed an interrupt before the prompt was sent.
                     session.cancel_unowned_cycle()?;
-                    refuse_retained(&*owner, &grant.attempt_id, Some(&mut session)).await?;
+                    refuse_retained(&*owner, &grant.attempt_id, Some(&mut session), None).await?;
                     return Ok(Some(session));
                 }
                 Ok(Reported::Refused) => {
@@ -375,9 +381,10 @@ async fn refuse_retained(
     owner: &impl HandlerClient,
     attempt: &str,
     session: Option<&mut ThreadSession>,
+    reason: Option<FailureReason>,
 ) -> io::Result<()> {
     let pending = session.is_some_and(|session| session.agent.pending_at_finish());
-    refuse_turn_with_reason(owner, attempt, None, pending).await
+    refuse_turn_with_reason(owner, attempt, reason, pending).await
 }
 
 enum Reported {
@@ -488,7 +495,7 @@ async fn run_cycle(
     cancel: &mut oneshot::Receiver<()>,
 ) -> io::Result<Option<ThreadSession>> {
     if session.agent.begin_cycle().is_err() {
-        refuse_retained(owner, &grant.attempt_id, Some(&mut session)).await?;
+        refuse_retained(owner, &grant.attempt_id, Some(&mut session), None).await?;
         return Ok(Some(session));
     }
     let result = drive_prompt(owner, &mut session.agent, &grant.attempt_id, async {

@@ -471,7 +471,11 @@ pub enum Event {
         choices: Vec<Choice>,
         automated: Option<Option<String>>,
     },
-    Refused(handler::FinishObservation),
+    /// The agent answered the prompt with a JSON-RPC error.
+    Refused {
+        code: i64,
+        observation: handler::FinishObservation,
+    },
     Finished {
         reason: String,
         observation: handler::FinishObservation,
@@ -1045,11 +1049,14 @@ impl Agent {
                 self.cycle_handed = false;
                 if frame["jsonrpc"] == "2.0"
                     && frame.get("result").is_none()
-                    && frame["error"]["code"].as_i64().is_some()
+                    && let Some(code) = frame["error"]["code"].as_i64()
                     && frame["error"]["message"].is_string()
                 {
                     self.active = None;
-                    return Ok(Event::Refused(self.finish_observation(None)));
+                    return Ok(Event::Refused {
+                        code,
+                        observation: self.finish_observation(None),
+                    });
                 }
                 let reply = reply?;
                 let reason = text(reply, "stopReason")?.to_owned();

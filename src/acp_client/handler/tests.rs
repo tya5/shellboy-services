@@ -941,6 +941,14 @@ fn bad_executable_format_is_a_typed_launch_failure() {
 
 /// One delegated Turn through the runtime against the scripted agent.
 async fn session_turn(script: Value, session: Value) -> (Arc<FakeOwner>, Vec<Value>) {
+    session_turn_with(script, session, json!([])).await
+}
+
+async fn session_turn_with(
+    script: Value,
+    session: Value,
+    attachments: Value,
+) -> (Arc<FakeOwner>, Vec<Value>) {
     let root = tempfile::tempdir().unwrap();
     let audit_path = root.path().join("audit.jsonl");
     let fixture = Fixture::new("session-thread")
@@ -950,7 +958,7 @@ async fn session_turn(script: Value, session: Value) -> (Arc<FakeOwner>, Vec<Val
         "attempt_id":"session-attempt", "thread_id":"session-thread", "run_id":"run", "turn_id":"turn",
         "cwd":fixture.cwd, "session":session,
         "instructions":"GUIDE-HEAD\n\nLAYER-BODY\n\nHANDOFF-LINE",
-        "input":[{"role":"user","content":[{"type":"input_text","text":"hello"}]}], "attachments":[],
+        "input":[{"role":"user","content":[{"type":"input_text","text":"hello"}]}], "attachments":attachments,
     }))
     .unwrap();
     let owner = Arc::new(FakeOwner::default());
@@ -961,7 +969,13 @@ async fn session_turn(script: Value, session: Value) -> (Arc<FakeOwner>, Vec<Val
     if let Some(session) = kept {
         session.shutdown().await.unwrap();
     }
-    (owner, audit(&audit_path))
+    // An agent that was never spawned audited nothing.
+    let rows = if audit_path.exists() {
+        audit(&audit_path)
+    } else {
+        Vec::new()
+    };
+    (owner, rows)
 }
 
 fn session_script(extra: Value) -> Value {
@@ -1167,6 +1181,90 @@ async fn ambiguous_load_failure_neither_replaces_nor_prompts() {
         assert_eq!(
             *owner.finishes.lock().unwrap(),
             [("session-attempt".to_string(), Outcome::Failed)]
+        );
+    })
+    .await
+    .unwrap();
+}
+
+/// The `failure_reason` of each failed Finish, as the relay puts it on the wire (Core #726).
+fn failure_wire(owner: &FakeOwner) -> Vec<Value> {
+    owner
+        .failure_reasons
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|reason| serde_json::to_value(reason).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn unsupported_grant_input_finishes_failed_as_input_unsupported() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (owner, rows) = session_turn_with(
+            session_script(json!({})),
+            json!({"mode":"fresh"}),
+            json!([{"kind":"image"}]),
+        )
+        .await;
+        assert!(!rows.iter().any(|row| row["method"] == "session/prompt"));
+        assert_eq!(failure_wire(&owner), [json!("input_unsupported")]);
+        assert_eq!(
+            *owner.finishes.lock().unwrap(),
+            [("session-attempt".to_string(), Outcome::Failed)]
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_unfinished_stop_reason_finishes_failed_as_agent_stopped() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for stop_reason in ["max_tokens", "max_turn_requests", "refusal"] {
+            let script = session_script(json!({"prompts":{"hello":[{"stop_reason":stop_reason}]}}));
+            let (owner, _) = session_turn(script, json!({"mode":"fresh"})).await;
+            assert_eq!(
+                failure_wire(&owner),
+                [json!({"agent_stopped":{"stop_reason":stop_reason}})]
+            );
+            assert_eq!(
+                *owner.finishes.lock().unwrap(),
+                [("session-attempt".to_string(), Outcome::Failed)]
+            );
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_agent_error_reply_finishes_failed_as_agent_error_with_its_code() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        // The fixture answers a prompt it has no script for with JSON-RPC -32602.
+        let script = session_script(json!({"prompts":{"another":[]}}));
+        let (owner, _) = session_turn(script, json!({"mode":"fresh"})).await;
+        assert_eq!(
+            failure_wire(&owner),
+            [json!({"agent_error":{"code":-32602}})]
+        );
+        assert_eq!(
+            *owner.finishes.lock().unwrap(),
+            [("session-attempt".to_string(), Outcome::Failed)]
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_completed_prompt_sends_no_failure_reason() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (owner, _) = session_turn(session_script(json!({})), json!({"mode":"fresh"})).await;
+        assert!(failure_wire(&owner).is_empty());
+        assert_eq!(
+            *owner.finishes.lock().unwrap(),
+            [("session-attempt".to_string(), Outcome::Completed)]
         );
     })
     .await
