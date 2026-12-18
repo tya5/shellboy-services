@@ -1850,7 +1850,9 @@ for line in sys.stdin:
             cli('layer', 'remove', '--thread', missing_thread, '--owner', 'shellboy-acp',
                 '--id', missing[0]['id'], '--registration', missing[0]['registration_id'])
             tx('session/close', dict(sessionId=missing_thread), 'missing-registration-close')
-            assert rx()['id'] == 'missing-registration-close'
+            frame = rx()
+            # The registration is already gone: retirement is complete, not a failure.
+            assert frame['id'] == 'missing-registration-close' and 'result' in frame, frame
             def editor_layers(thread):
                 return [item for item in cli('layer', 'list', '--thread', thread)['items']
                         if item['owner'] == 'shellboy-acp']

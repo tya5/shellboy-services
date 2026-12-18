@@ -259,13 +259,33 @@ enum LayerRegistration {
     AddRefused,
 }
 
+/// Why Core refused a layer write. Retirement is done when this session's
+/// registration no longer exists, however it went; only a refusal that leaves
+/// a registration in place is a failure.
 #[cfg(any(unix, windows))]
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, PartialEq, Eq)]
 enum LayerRefusal {
     ThreadNotFound,
-    #[serde(other)]
+    /// The fenced removal found no saved registration to match (Core #722).
+    RegistrationGone,
     Other,
+}
+
+#[cfg(any(unix, windows))]
+impl LayerRefusal {
+    fn classify(error: &Value) -> Option<Self> {
+        Some(match error["code"].as_str()? {
+            "thread_not_found" => Self::ThreadNotFound,
+            // Core reports `current` only while some registration is saved.
+            "operation_conflict"
+                if error["details"]["reason"] == "expected_registration_changed"
+                    && error["details"]["current"].is_null() =>
+            {
+                Self::RegistrationGone
+            }
+            _ => Self::Other,
+        })
+    }
 }
 
 #[cfg(any(unix, windows))]
@@ -286,8 +306,9 @@ impl LayerReceipt {
         };
         match value["ok"].as_bool() {
             Some(true) => Self::Accepted(value["result"].clone()),
-            Some(false) => serde_json::from_value(value["error"]["code"].clone())
-                .map_or(Self::Unconfirmed, Self::Refused),
+            Some(false) => {
+                LayerRefusal::classify(&value["error"]).map_or(Self::Unconfirmed, Self::Refused)
+            }
             None => Self::Unconfirmed,
         }
     }
@@ -379,7 +400,9 @@ impl LayerRegistration {
             })?;
         match LayerReceipt::run(child).await {
             LayerReceipt::Accepted(result) if result["removed"].is_boolean() => Ok(()),
-            LayerReceipt::Refused(LayerRefusal::ThreadNotFound) => Ok(()),
+            LayerReceipt::Refused(
+                LayerRefusal::ThreadNotFound | LayerRefusal::RegistrationGone,
+            ) => Ok(()),
             LayerReceipt::Refused(LayerRefusal::Other) => Err(format!(
                 "Editor instruction retirement refused for Thread {thread}"
             )),
@@ -1393,6 +1416,32 @@ async fn main() {
 #[cfg(all(test, any(unix, windows)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_refusal_that_leaves_no_registration_completes_retirement() {
+        use serde_json::json;
+        let conflict = |details: Value| {
+            LayerRefusal::classify(&json!({"code": "operation_conflict", "details": details}))
+        };
+        assert_eq!(
+            conflict(json!({"reason": "expected_registration_changed"})),
+            Some(LayerRefusal::RegistrationGone)
+        );
+        // Another registration is saved: it is not this session's to remove.
+        assert_eq!(
+            conflict(json!({"reason": "expected_registration_changed", "current": "other"})),
+            Some(LayerRefusal::Other)
+        );
+        assert_eq!(
+            conflict(json!({"reason": "expected_hash_changed"})),
+            Some(LayerRefusal::Other)
+        );
+        assert_eq!(
+            LayerRefusal::classify(&json!({"code": "thread_not_found"})),
+            Some(LayerRefusal::ThreadNotFound)
+        );
+        assert_eq!(LayerRefusal::classify(&json!({})), None);
+    }
 
     #[tokio::test]
     async fn queued_plan_retired_before_write_is_not_published() {
