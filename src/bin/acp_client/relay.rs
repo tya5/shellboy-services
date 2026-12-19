@@ -344,10 +344,35 @@ impl HandlerClient for Client {
                         AttemptObservation::Retired { attempt_id } if attempt_id == attempt => return Ok(Some(AttemptEnd::Retired)),
                         AttemptObservation::Timeout { attempt_id } if attempt_id == attempt => {},
                         AttemptObservation::Input { attempt_id, messages } if attempt_id == attempt && asking => {
-                            // One batch at a time: the next wait follows its settlement.
-                            let (settled, joined) = oneshot::channel();
-                            asking = inputs.send(InputBatch { messages, settled }).await.is_ok()
-                                && joined.await.unwrap_or(false);
+                            // One batch at a time: the next input wait follows its settlement.
+                            let (settled, mut joined) = oneshot::channel();
+                            if inputs.send(InputBatch { messages, settled }).await.is_err() {
+                                asking = false;
+                                continue;
+                            }
+                            // Meanwhile keep observing Core without asking for input, so a
+                            // Stop is seen at once even if the agent never answers the steer.
+                            asking = loop {
+                                tokio::select! {
+                                    biased;
+                                    joined = &mut joined => break joined.unwrap_or(false),
+                                    observed = Self::exchange(&mut pipe, None, "agent.turn.wait", json!({"handler":self.key,"attempt_id":attempt,"input":false})) => match observed? {
+                                        AttemptObservation::Cancelled { attempt_id } if attempt_id == attempt => return Ok(Some(AttemptEnd::Cancelled)),
+                                        AttemptObservation::Retired { attempt_id } if attempt_id == attempt => return Ok(Some(AttemptEnd::Retired)),
+                                        AttemptObservation::Timeout { attempt_id } if attempt_id == attempt => {},
+                                        _ => return Err(io::Error::other("Wrong attempt in ACP observation")),
+                                    },
+                                }
+                            };
+                            // The settlement can cut that observation off mid-reply; its relay
+                            // is retired and the next wait opens a fresh one, as a lane does.
+                            if pipe.in_flight {
+                                let fresh = self.open_pipe()?;
+                                std::mem::replace(&mut pipe, fresh)
+                                    .retire()
+                                    .await
+                                    .map_err(|_| io::Error::other(RelayCleanupUnconfirmed))?;
+                            }
                         }
                         _ => return Err(io::Error::other("Wrong attempt in ACP observation")),
                     }
@@ -571,7 +596,7 @@ impl Pipe {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{path::Path, time::Duration};
+    use std::{future::pending, path::Path, time::Duration};
 
     #[tokio::test]
     async fn finish_wire_includes_reported_cache_writes() -> io::Result<()> {
@@ -841,48 +866,147 @@ for line in sys.stdin:
     async fn attempt_observer_asks_for_input_until_a_batch_does_not_join() -> io::Result<()> {
         tokio::time::timeout(Duration::from_secs(15), async {
             let directory = tempfile::tempdir()?;
-            let python = std::env::var_os("SHELLBOY_TEST_PYTHON")
-                .unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into());
-            // The observer opens its own pipe: `<program> handler …` runs this file.
-            std::fs::write(directory.path().join("handler"), r#"
-import json, sys
-asked = []
-for line in sys.stdin:
-    req = json.loads(line)
-    args = req['args']
-    assert req['command'] == 'agent.turn.wait' and args['attempt_id'] == 'attempt', req
-    asked.append(args['input'])
-    if len(asked) == 1:
-        result = dict(kind='input', attempt_id='attempt', messages=[
-            dict(message_id='m1', input=[dict(role='user', content=[dict(type='input_text', text='first')])])])
-    else:
-        # Core #730: after a batch that did not join, the attempt stops asking.
-        assert asked == [True, False], asked
-        result = dict(kind='cancelled', attempt_id='attempt')
-    print(json.dumps(dict(ok=True, protocol_version=req['protocol_version'],
-        operation_id='fixture.0:'+req['operation_id'], result=result)), flush=True)
-"#)?;
-            let client = Client {
-                program: python, cwd: Some(directory.path().into()),
-                key: HandlerKey { connection: "fixture".into(), token: "fixture-key".into() },
-                pull: Mutex::new(Lane::Empty), writes: Mutex::new(Lane::Empty),
-                terminal: watch::Sender::new(false),
-            };
+            // Core #730: after a batch that did not join, the attempt stops asking; this
+            // fixture's next wait (input:false) is answered `cancelled`.
+            let client = steering_observer(directory.path(), Some("cancelled"))?;
             let (offer, mut inputs) = mpsc::channel::<InputBatch>(1);
             let (_stop, stop) = oneshot::channel();
             let prompt = async {
                 let Some(batch) = inputs.recv().await else {
                     return false;
                 };
-                let ids: Vec<_> = batch.messages.iter().map(|held| held.message_id.as_str()).collect();
+                let ids: Vec<_> = batch
+                    .messages
+                    .iter()
+                    .map(|held| held.message_id.as_str())
+                    .collect();
                 assert_eq!(ids, ["m1"]);
                 batch.settled.send(false).unwrap();
                 // Nothing more is offered after the batch that did not join.
                 inputs.recv().await.is_none()
             };
-            let (ended, offered) = tokio::join!(client.observe_attempt("attempt", stop, offer), prompt);
+            let (ended, offered) =
+                tokio::join!(client.observe_attempt("attempt", stop, offer), prompt);
             assert_eq!(ended?, Some(AttemptEnd::Cancelled));
             assert!(offered, "exactly one batch is offered");
+            // Every wait after the batch, including the watch during its settlement, asks
+            // for no input.
+            let asked = asked(directory.path());
+            assert_eq!(asked[0], "True");
+            assert!(
+                asked[1..].iter().all(|input| input == "False") && asked.len() > 1,
+                "{asked:?}"
+            );
+            Ok(())
+        })
+        .await?
+    }
+
+    /// The observer's relay script: one input batch, then the given reply to each
+    /// `input:false` wait (None leaves it unanswered); a later input wait is cancelled.
+    fn steering_observer(directory: &Path, unasked: Option<&str>) -> io::Result<Client> {
+        let python = std::env::var_os("SHELLBOY_TEST_PYTHON")
+            .unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into());
+        let script = r#"
+import json, os, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    args = req['args']
+    assert req['command'] == 'agent.turn.wait' and args['attempt_id'] == 'attempt', req
+    with open('asked', 'a') as asked:
+        asked.write(str(args['input']) + chr(10))
+    if not args['input']:
+        kind = UNASKED
+        if kind is None:
+            continue
+        result = dict(kind=kind, attempt_id='attempt')
+    elif not os.path.exists('offered'):
+        open('offered', 'w').close()
+        result = dict(kind='input', attempt_id='attempt', messages=[
+            dict(message_id='m1', input=[dict(role='user', content=[dict(type='input_text', text='first')])])])
+    else:
+        result = dict(kind='cancelled', attempt_id='attempt')
+    print(json.dumps(dict(ok=True, protocol_version=req['protocol_version'],
+        operation_id='fixture.0:'+req['operation_id'], result=result)), flush=True)
+"#;
+        let unasked = unasked.map_or("None".to_owned(), |kind| format!("'{kind}'"));
+        std::fs::write(
+            directory.join("handler"),
+            script.replace("UNASKED", &unasked),
+        )?;
+        Ok(Client {
+            program: python,
+            cwd: Some(directory.into()),
+            key: HandlerKey {
+                connection: "fixture".into(),
+                token: "fixture-key".into(),
+            },
+            pull: Mutex::new(Lane::Empty),
+            writes: Mutex::new(Lane::Empty),
+            terminal: watch::Sender::new(false),
+        })
+    }
+
+    fn asked(directory: &Path) -> Vec<String> {
+        std::fs::read_to_string(directory.join("asked"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn core_cancel_ends_the_attempt_while_a_steer_never_settles() -> io::Result<()> {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let directory = tempfile::tempdir()?;
+            // Services #103: Core cancels while the agent never answers the steer.
+            let client = steering_observer(directory.path(), Some("cancelled"))?;
+            let (offer, mut inputs) = mpsc::channel::<InputBatch>(1);
+            let (_stop, stop) = oneshot::channel();
+            let mut held = None;
+            let ended = tokio::select! {
+                ended = client.observe_attempt("attempt", stop, offer) => ended?,
+                _ = async {
+                    // Take the batch and never settle it, as an unanswered steer does.
+                    held = inputs.recv().await;
+                    pending::<()>().await
+                } => unreachable!(),
+            };
+            assert_eq!(ended, Some(AttemptEnd::Cancelled));
+            assert_eq!(asked(directory.path()), ["True", "False"]);
+            let batch = held.expect("the batch was offered");
+            // Never settled, and the observer has stopped waiting for it.
+            assert!(
+                batch.settled.is_closed(),
+                "the observer still awaits the settlement"
+            );
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn a_settlement_during_the_cancel_watch_asks_again_on_a_fresh_relay() -> io::Result<()> {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let directory = tempfile::tempdir()?;
+            // The input:false wait is left unanswered, as Core does until cancel or timeout.
+            let client = steering_observer(directory.path(), None)?;
+            let (offer, mut inputs) = mpsc::channel::<InputBatch>(1);
+            let (_stop, stop) = oneshot::channel();
+            let path = directory.path().to_owned();
+            let prompt = async move {
+                let batch = inputs.recv().await.expect("the batch was offered");
+                while asked(&path) != ["True", "False"] {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                batch.settled.send(true).unwrap();
+                inputs
+            };
+            let (ended, _inputs) =
+                tokio::join!(client.observe_attempt("attempt", stop, offer), prompt);
+            assert_eq!(ended?, Some(AttemptEnd::Cancelled));
+            // The joined batch lets the observer ask again, on a relay without the cut-off wait.
+            assert_eq!(asked(directory.path()), ["True", "False", "True"]);
             Ok(())
         })
         .await?

@@ -120,5 +120,8 @@ capability declaration at connect on this wire: the session report carries
 `mid_turn_input` when this process's agent advertises `_session/steering`, and
 held input then arrives on the attempt wait (asked with `input`, until one batch
 fails to join) and is acknowledged with an `input` append only after the steer
-returns `injected` (Core #730). Stage two, scoped origin,
+returns `injected` (Core #730). While a batch settles, the observer keeps
+waiting with `input:false`, so Core's `cancelled` ends the attempt at once even
+if the steer is never answered; a settlement that cuts that wait off retires its
+relay, and the next wait opens a fresh one (Services #103). Stage two, scoped origin,
 and approval/usage mapping are not implemented here.
