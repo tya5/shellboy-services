@@ -226,6 +226,53 @@ def smoke(core, handler, root):
 
             check_usage(first)
 
+            def await_steer(count):
+                deadline = time.monotonic() + 15
+                while sum("steer" in row for row in audit_rows()) < count:
+                    assert time.monotonic() < deadline, "The agent never received the steer"
+                    time.sleep(0.05)
+                return [row for row in audit_rows() if "steer" in row]
+
+            def turn_ids(thread, run):
+                return {row["context"]["turn_id"] for row in history(thread, run) if "turn_id" in row.get("context", {})}
+
+            def steering_turn(outcome, held_text):
+                """A held message sent while a quiet Turn runs; the agent answers the steer with `outcome`."""
+                scenario["steering"] = dict(outcomes=[outcome], finishAfter=1)
+                script.write_text(json.dumps(scenario))
+                steered_thread = call("thread", "create")["thread_id"]
+                steers = sum("steer" in row for row in audit_rows())
+                with fixture_pipe(witness) as active:
+                    run = send(steered_thread, "quiet")
+                    assert int(await_line(active)) > 0
+                    held = call("message", "send", "--thread", steered_thread, "--text", held_text)
+                    steer = await_steer(steers + 1)[-1]
+                    assert held_text in steer["steer"], steer
+                    assert steer["meta"] == {"steering": {"idleBehavior": "promptRequired"}}, steer
+                    wait = wait_for_run(run)
+                    assert wait["status"] == "satisfied", wait
+                del scenario["steering"]
+                script.write_text(json.dumps(scenario))
+                return steered_thread, run, held, call("message", "get", "--message", held["message_id"])
+
+            # Core #730 end to end: the agent advertises steering, a message sent mid-Turn is
+            # offered on the attempt wait, steered, and acknowledged, so it joins the running Turn.
+            steered_thread, run, held, joined = steering_turn("injected", "steer more")
+            assert held["delivery_status"] == "held", held
+            # The message joined the running Turn: applied there, no Turn of its own.
+            turns = turn_ids(steered_thread, run)
+            assert (joined["delivery_status"], joined["assignment"]) == ("applied", "existing_turn"), joined
+            assert len(turns) == 1 and joined["turn_id"] in turns, (joined, turns)
+
+            # An agent that cannot take it now (`promptRequired`) never has it acknowledged: the
+            # message stays held and starts the next Turn, with its text as that Turn's prompt.
+            steered_thread, run, held, started = steering_turn("promptRequired", "identity")
+            assert (started["delivery_status"], started["assignment"]) == ("applied", "new_turn"), started
+            answers = [row for row in history(steered_thread, run) if row["kind"] == "assistant_response"]
+            assert [row["excerpt"] for row in answers] == [steered_thread], answers
+            assert held["delivery_status"] == "held" and len(turn_ids(steered_thread, run)) == 2, held
+            assert started["turn_id"] in turn_ids(steered_thread, run), started
+
             scenario["changeSelection"] = True
             script.write_text(json.dumps(scenario))
             selected = call("thread", "create", "--model", "fake-large", "--effort", "high")["thread_id"]
