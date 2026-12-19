@@ -93,7 +93,8 @@ inherited API key over its subscription login.
   one stay held for the next Turn, in order, and the handler stops asking for
   the rest of that attempt (Core #730, Services #101). The same holds when Core
   refuses the acknowledgement: the agent keeps working and the Turn does not
-  fail. A Stop while a steer is unanswered ends the Turn as a cancel. The
+  fail. A Stop while a steer is unanswered ends the Turn as a cancel at once:
+  the handler keeps watching for Core's cancellation while the steer settles. The
   connection check carries no mid-turn field. Without steering nothing
   changes: messages wait for the next Turn.
 - After opening the session and before its first prompt, the handler reports
