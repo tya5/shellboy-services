@@ -82,7 +82,8 @@ inherited API key over its subscription login.
   (Unix seconds UTC) when the agent named the reset. That mapping lives in
   `FailureReason::from_agent_error`, beside the adapter versions it follows
   (claude-agent-acp 0.119.2: `-32003`, `data.resetsAt` RFC 3339 or
-  `data.rateLimit.resetsAt` seconds; 0.109.1: `-32603` with
+  `data.rateLimit.resetsAt` seconds; a `-32003` with neither field is an unknown
+  shape and stays `agent_error`; 0.109.1: `-32603` with
   `data.errorKind` `rate_limit` and `data.rateLimit.status` `rejected`). A
   `rate_limit` status other than `rejected` is not a limit and stays
   `agent_error`. The vendor's message text is never read, and any other
