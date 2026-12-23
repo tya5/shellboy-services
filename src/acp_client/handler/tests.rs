@@ -35,6 +35,8 @@ pub(super) struct FakeOwner {
     pub(super) pending: Mutex<Vec<bool>>,
     /// Each `agent.background.report` value, in order.
     pub(super) reports: Mutex<Vec<bool>>,
+    /// Core's failure to answer an `agent.background.report` with success (#105).
+    pub(super) fail_reports: std::sync::atomic::AtomicBool,
 }
 
 impl HandlerClient for FakeOwner {
@@ -79,6 +81,9 @@ impl HandlerClient for FakeOwner {
     }
     async fn background_report(&self, pending: bool) -> io::Result<()> {
         self.reports.lock().unwrap().push(pending);
+        if self.fail_reports.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(io::Error::other("Core did not answer the report"));
+        }
         Ok(())
     }
     async fn append(
@@ -1619,6 +1624,47 @@ async fn refused_or_failed_start_cancels_the_cycle() {
                 assert_eq!(*wake.owner.pending.lock().unwrap(), [false, false], "{answer}");
             }
         }
+    })
+    .await
+    .unwrap();
+}
+
+/// A report counts as delivered only after Core answered with success (#105): after a
+/// failure the next idle frame offers the same value again.
+#[tokio::test]
+async fn a_failed_background_report_is_offered_again_by_the_next_idle_frame() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let wake = Wake::new(json!({
+            "prompts":{"start":[chunk("ok")]},
+            "afterPrompt":{"start":[
+                task("mon-1", "monitor"), task("mon-2", "monitor"), task("cycle-1", "turn"),
+            ]},
+        }));
+        let mut session = wake.prompt("prompted", "start", None).await;
+        wake.owner
+            .fail_reports
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            session.read_idle().await.unwrap(),
+            runtime::IdleSignal::Background(true)
+        );
+        session.report_background(&*wake.owner, true).await;
+        // Not delivered: the next idle frame offers the same change.
+        assert_eq!(
+            session.read_idle().await.unwrap(),
+            runtime::IdleSignal::Background(true)
+        );
+        wake.owner
+            .fail_reports
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        session.report_background(&*wake.owner, true).await;
+        // Delivered: the same value is not offered again.
+        assert_eq!(
+            session.read_idle().await.unwrap(),
+            runtime::IdleSignal::CycleStarted
+        );
+        assert_eq!(*wake.owner.reports.lock().unwrap(), [true, true]);
+        session.shutdown().await.unwrap();
     })
     .await
     .unwrap();

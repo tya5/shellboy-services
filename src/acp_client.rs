@@ -783,7 +783,7 @@ impl Agent {
         (pending != self.background.reported).then_some(pending)
     }
 
-    /// Core has been told `pending`, or the report is not repeated.
+    /// Core answered the report of `pending` with success.
     pub(crate) fn background_reported(&mut self, pending: bool) {
         self.background.reported = pending;
     }

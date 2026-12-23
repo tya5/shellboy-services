@@ -83,13 +83,15 @@ impl ThreadSession {
         }
     }
 
-    /// Reports a change of pending background work once. A failed report is
-    /// not repeated; the next finish or report carries the current value.
+    /// Reports a change of pending background work. The value counts as delivered
+    /// only after Core answered with success; after a failure the next idle frame
+    /// offers the same change again (no timer, no retry loop of its own), and the next
+    /// finish carries the current value in any case (#105).
     pub async fn report_background(&mut self, owner: &impl HandlerClient, pending: bool) {
-        if let Err(error) = owner.background_report(pending).await {
-            eprintln!("ACP background report failed: {error}");
+        match owner.background_report(pending).await {
+            Ok(()) => self.agent.background_reported(pending),
+            Err(error) => eprintln!("ACP background report failed: {error}"),
         }
-        self.agent.background_reported(pending);
     }
 
     /// Applies Core's answer to `agent.turn.start` for the cycle that started.
