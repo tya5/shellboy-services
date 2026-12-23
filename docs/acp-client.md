@@ -163,8 +163,10 @@ next cycle starts, because that cycle is how the agent is told about it.
   work. Claude Code ScheduleWakeup and cron jobs give no pending signal and are
   not carried across the end of a Turn; use `shellboy schedule` instead.
 
-There is no timer, polling or retry: a failed report or start is not repeated,
-and the next finish or report carries the current value.
+There is no timer, polling or retry loop. A background report counts as
+delivered only after Core answered it with success; after a failure the next
+idle frame offers the same change again (Services #105), and every finish
+carries the current value. A failed start is not repeated.
 
 ## Check the connection
 
