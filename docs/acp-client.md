@@ -77,8 +77,18 @@ inherited API key over its subscription login.
   (attachments, non-text input, a token setting), `agent_stopped` with the
   ACP stop reason (`max_tokens`, `max_turn_requests` or `refusal`), and
   `agent_error` with the code of the agent's JSON-RPC error reply to the
-  prompt. The vendor's message text is never read, and any other failure
-  reports no reason.
+  prompt, and `usage_limit` (Core #737) when the error's `code` and `data`
+  say the agent's plan or usage limit rejected the prompt, with `resets_at`
+  (Unix seconds UTC) when the agent named the reset. That mapping lives in
+  `FailureReason::from_agent_error`, beside the adapter versions it follows
+  (claude-agent-acp 0.119.2: `-32003`, `data.resetsAt` RFC 3339 or
+  `data.rateLimit.resetsAt` seconds; 0.109.1: `-32603` with
+  `data.errorKind` `rate_limit` and `data.rateLimit.status` `rejected`). A
+  `rate_limit` status other than `rejected` is not a limit and stays
+  `agent_error`. The vendor's message text is never read, and any other
+  failure reports no reason. Core resumes a Turn with a future reset by
+  itself (setting `recovery.auto_retry_usage_limit`); the handler only
+  reports the fact and does not wait for the reset.
 - A message sent while the agent works can join the running Turn when the
   agent advertises steering: `_meta.steering.supported` in its `initialize`
   reply, next to `agentCapabilities` (claude-agent-acp). The handler then

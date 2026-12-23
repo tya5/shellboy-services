@@ -71,6 +71,8 @@ def read_script(path):
                 continue
             if step in ({"quiet": True}, {"exit": True}) and index == len(steps) - 1:
                 continue
+            if "prompt_error" in step and index == len(steps) - 1:
+                continue
             raise ValueError("unknown step or nonfinal terminal step")
     for steps in script.get("afterPrompt", {}).values():
         for step in steps:
@@ -130,6 +132,11 @@ class Agent:
                 return
             elif "exit" in step:
                 sys.exit(37)
+            elif "prompt_error" in step:
+                body = step["prompt_error"]
+                del self.active[session]
+                error(request, body["code"], body.get("message", "Agent error"), body.get("data"))
+                return
             else:  # quiet: leave the prompt pending while stdin continues to be serviced
                 if (path := self.script.get("lifetimeWitness")) and self.lifetime is None:
                     self.lifetime = open(path, "wb", buffering=0)

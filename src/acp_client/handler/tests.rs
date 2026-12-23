@@ -1301,6 +1301,78 @@ async fn an_agent_error_reply_finishes_failed_as_agent_error_with_its_code() {
 }
 
 #[tokio::test]
+async fn a_rejected_usage_limit_finishes_failed_as_usage_limit_with_its_reset() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for (error, expected) in [
+            (
+                json!({"code":-32003,"data":{"resetsAt":"2030-01-01T00:00:00Z"}}),
+                json!({"usage_limit":{"resets_at":1893456000}}),
+            ),
+            (
+                json!({"code":-32603,"data":{"errorKind":"rate_limit","rateLimit":{"status":"rejected","resetsAt":1893456000}}}),
+                json!({"usage_limit":{"resets_at":1893456000}}),
+            ),
+            (
+                json!({"code":-32603,"data":{"errorKind":"rate_limit","rateLimit":{"status":"allowed_warning","resetsAt":1893456000}}}),
+                json!({"agent_error":{"code":-32603}}),
+            ),
+        ] {
+            let script = session_script(json!({"prompts":{"hello":[{"prompt_error":error}]}}));
+            let (owner, _) = session_turn(script, json!({"mode":"fresh"})).await;
+            assert_eq!(failure_wire(&owner), [expected]);
+            assert_eq!(
+                *owner.finishes.lock().unwrap(),
+                [("session-attempt".to_string(), Outcome::Failed)]
+            );
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn only_the_agent_error_data_decides_a_usage_limit() {
+    let reason = |error: serde_json::Value| FailureReason::from_agent_error(&error);
+    let limit = |resets_at| Some(FailureReason::UsageLimit { resets_at });
+    // The message text is never read.
+    assert_eq!(
+        reason(json!({"code":-32603,"message":"usage limit reached"})),
+        Some(FailureReason::AgentError { code: -32603 })
+    );
+    // -32003 without a reset still names the limit; the reset is unknown.
+    assert_eq!(reason(json!({"code":-32003})), limit(None));
+    assert_eq!(
+        reason(json!({"code":-32003,"data":{"resetsAt":"not a time"}})),
+        limit(None)
+    );
+    // `data.resetsAt` wins over `data.rateLimit.resetsAt`.
+    assert_eq!(
+        reason(
+            json!({"code":-32003,"data":{"resetsAt":"2030-01-01T00:00:00Z","rateLimit":{"resetsAt":5}}})
+        ),
+        limit(Some(1_893_456_000))
+    );
+    assert_eq!(
+        reason(json!({"code":-32003,"data":{"rateLimit":{"resetsAt":5}}})),
+        limit(Some(5))
+    );
+    // -32603 is a limit only for a rejected rate limit.
+    let rate = |status: &str| json!({"code":-32603,"data":{"errorKind":"rate_limit","rateLimit":{"status":status}}});
+    assert_eq!(reason(rate("rejected")), limit(None));
+    assert_eq!(
+        reason(rate("allowed_warning")),
+        Some(FailureReason::AgentError { code: -32603 })
+    );
+    assert_eq!(
+        reason(
+            json!({"code":-32603,"data":{"errorKind":"other","rateLimit":{"status":"rejected"}}})
+        ),
+        Some(FailureReason::AgentError { code: -32603 })
+    );
+    assert_eq!(reason(json!({"message":"no code"})), None);
+}
+
+#[tokio::test]
 async fn a_completed_prompt_sends_no_failure_reason() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let (owner, _) = session_turn(session_script(json!({})), json!({"mode":"fresh"})).await;

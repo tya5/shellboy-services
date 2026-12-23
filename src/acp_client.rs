@@ -483,7 +483,7 @@ pub enum Event {
     },
     /// The agent answered the prompt with a JSON-RPC error.
     Refused {
-        code: i64,
+        failure: handler::FailureReason,
         observation: handler::FinishObservation,
     },
     Finished {
@@ -1104,12 +1104,12 @@ impl Agent {
                 self.cycle_handed = false;
                 if frame["jsonrpc"] == "2.0"
                     && frame.get("result").is_none()
-                    && let Some(code) = frame["error"]["code"].as_i64()
+                    && let Some(failure) = handler::FailureReason::from_agent_error(&frame["error"])
                     && frame["error"]["message"].is_string()
                 {
                     self.active = None;
                     return Ok(Event::Refused {
-                        code,
+                        failure,
                         observation: self.finish_observation(None),
                     });
                 }
