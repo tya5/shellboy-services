@@ -27,6 +27,8 @@ commands; it emits scripted protocol facts only.
   without any further output until `session/cancel` returns `cancelled` on the
   original prompt. Use only the `quiet` action for a wholly silent prompt.
 
+- A final `prompt_error` action (`code`, optional `message` and `data`) answers the prompt with that JSON-RPC error instead of a result.
+
 - A final `stop_reason` action (`max_tokens`, `max_turn_requests` or `refusal`) replaces the prompt result's `end_turn` with that ACP stop reason.
 
 - An `update` may also be an AIR `async_task_spawned` or

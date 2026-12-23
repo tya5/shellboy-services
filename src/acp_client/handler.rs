@@ -231,6 +231,13 @@ pub enum FailureReason {
     AgentError {
         code: i64,
     },
+    /// The agent's plan or usage limit stopped the prompt (Core #737). `resets_at` is
+    /// Unix seconds UTC; `None` when the agent named no reset. Core validates it
+    /// against its own clock.
+    UsageLimit {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        resets_at: Option<i64>,
+    },
 }
 
 /// The ACP stop reasons that end a prompt unfinished (`end_turn` and `cancelled` are not failures).
@@ -243,6 +250,40 @@ pub enum AgentStopReason {
 }
 
 impl FailureReason {
+    /// The one place that reads an agent's JSON-RPC prompt error, from `error.code`
+    /// and `error.data` only, never from `error.message` text. Only a limit the
+    /// agent says it rejected is a usage limit; everything else keeps its code.
+    ///
+    /// Adapter versions behind the two shapes (claude-agent-acp):
+    /// - 0.119.2 answers a `rejected` limit with `-32003` and `data.resetsAt` (RFC 3339),
+    ///   or `data.rateLimit.resetsAt` (Unix seconds) when only the latter is known.
+    /// - 0.109.1 only sends `-32603` with `data = {errorKind: "rate_limit", rateLimit:
+    ///   {status, resetsAt}}`; `status` is `rejected` only when the limit stopped the
+    ///   prompt (a `rate_limit` warning status is not a failure).
+    pub(crate) fn from_agent_error(error: &Value) -> Option<Self> {
+        let code = error["code"].as_i64()?;
+        let data = &error["data"];
+        let rate_limit = &data["rateLimit"];
+        let seconds = rate_limit["resetsAt"].as_i64();
+        let usage_limit = match code {
+            -32003 => Some(
+                data["resetsAt"]
+                    .as_str()
+                    .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+                    .map(|at| at.timestamp())
+                    .or(seconds),
+            ),
+            -32603 if data["errorKind"] == "rate_limit" && rate_limit["status"] == "rejected" => {
+                Some(seconds)
+            }
+            _ => None,
+        };
+        Some(match usage_limit {
+            Some(resets_at) => Self::UsageLimit { resets_at },
+            None => Self::AgentError { code },
+        })
+    }
+
     fn from_stop(reason: &str) -> Option<Self> {
         let stop_reason = match reason {
             "max_tokens" => AgentStopReason::MaxTokens,
@@ -805,12 +846,11 @@ async fn drive_prompt(
                 end = Some((reason, failure, observation));
                 tools.flush()
             }
-            Event::Refused { code, observation } => {
-                end = Some((
-                    "refused".into(),
-                    Some(FailureReason::AgentError { code }),
-                    observation,
-                ));
+            Event::Refused {
+                failure,
+                observation,
+            } => {
+                end = Some(("refused".into(), Some(failure), observation));
                 tools.flush()
             }
             Event::TextDelta(delta) => vec![Update::Text { delta }],
