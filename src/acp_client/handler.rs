@@ -266,7 +266,8 @@ impl FailureReason {
         let rate_limit = &data["rateLimit"];
         let seconds = rate_limit["resetsAt"].as_i64();
         let usage_limit = match code {
-            -32003 => Some(
+            // Only the agent's own data claims the limit: a bare -32003 is an unknown shape.
+            -32003 if !data["resetsAt"].is_null() || rate_limit.is_object() => Some(
                 data["resetsAt"]
                     .as_str()
                     .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())

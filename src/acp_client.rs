@@ -552,14 +552,25 @@ pub(crate) enum Autonomous {
 
 /// Background `shell` and `monitor` tasks the agent reported (Core #713).
 /// A finished task stays until a cycle that started after it ended consumes it.
-#[derive(Default)]
 struct Background {
     /// Task ID to whether the agent reported it finished.
     tasks: BTreeMap<String, bool>,
     /// Finished tasks present when the current cycle started.
     consumed: BTreeSet<String>,
-    /// The non-empty-ness Core last heard, through a finish or a report.
-    reported: bool,
+    /// The non-empty-ness Core last acknowledged, through a finish or a successful report.
+    /// `None` after a report that failed or got no answer: Core may have applied it (#105).
+    reported: Option<bool>,
+}
+
+impl Default for Background {
+    fn default() -> Self {
+        Self {
+            tasks: BTreeMap::new(),
+            consumed: BTreeSet::new(),
+            // A session starts with Core holding no pending work.
+            reported: Some(false),
+        }
+    }
 }
 
 impl Background {
@@ -780,23 +791,28 @@ impl Agent {
     /// The value to report between Turns when it differs from what Core last heard.
     pub(crate) fn background_change(&self) -> Option<bool> {
         let pending = self.background.pending();
-        (pending != self.background.reported).then_some(pending)
+        (Some(pending) != self.background.reported).then_some(pending)
     }
 
-    /// Core answered the report of `pending` with success.
-    pub(crate) fn background_reported(&mut self, pending: bool) {
-        self.background.reported = pending;
+    /// The one place a report's answer is recorded: Core's success makes `pending` the
+    /// acknowledged value; a failure or no answer makes it unknown.
+    pub(crate) fn background_answered(&mut self, pending: bool, acknowledged: bool) {
+        self.background.reported = acknowledged.then_some(pending);
     }
 
-    /// Core refused a cycle with no Run to carry it: the work is not carried.
+    /// Core refused a cycle with no Run to carry it: the work is not carried. Only the
+    /// tasks go; what Core acknowledged stays, so a clear that Core did not hear is
+    /// offered again.
     pub(crate) fn clear_background(&mut self) {
-        self.background = Background::default();
+        self.background.tasks.clear();
+        self.background.consumed.clear();
     }
 
     /// The `background_pending` for a finish without a cycle of its own.
     pub(crate) fn pending_at_finish(&mut self) -> bool {
         let pending = self.background.pending();
-        self.background.reported = pending;
+        // The finish carries the value; if it fails, the handler's Turn ends with it.
+        self.background.reported = Some(pending);
         pending
     }
 

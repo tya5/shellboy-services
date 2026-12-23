@@ -1344,8 +1344,17 @@ fn only_the_agent_error_data_decides_a_usage_limit() {
         reason(json!({"code":-32603,"message":"usage limit reached"})),
         Some(FailureReason::AgentError { code: -32603 })
     );
-    // -32003 without a reset still names the limit; the reset is unknown.
-    assert_eq!(reason(json!({"code":-32003})), limit(None));
+    // A bare -32003 claims nothing; the agent's own rate-limit data does, with no reset known.
+    for bare in [json!({"code":-32003}), json!({"code":-32003,"data":{}})] {
+        assert_eq!(
+            reason(bare),
+            Some(FailureReason::AgentError { code: -32003 })
+        );
+    }
+    assert_eq!(
+        reason(json!({"code":-32003,"data":{"rateLimit":{"status":"rejected"}}})),
+        limit(None)
+    );
     assert_eq!(
         reason(json!({"code":-32003,"data":{"resetsAt":"not a time"}})),
         limit(None)
@@ -1664,6 +1673,40 @@ async fn a_failed_background_report_is_offered_again_by_the_next_idle_frame() {
             runtime::IdleSignal::CycleStarted
         );
         assert_eq!(*wake.owner.reports.lock().unwrap(), [true, true]);
+        session.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+/// The Issue's own path (#105): `true` is acknowledged, Core refuses the cycle's Turn
+/// (the handler drops its work), and the clear `false` is not answered. Core still holds
+/// `true`, so the next idle frame offers `false` again.
+#[tokio::test]
+async fn a_failed_clear_after_a_refused_start_is_offered_again() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let wake = Wake::new(json!({
+            "prompts":{"start":[chunk("ok")]},
+            "afterPrompt":{"start":[
+                task("mon-1", "monitor"), task("cycle-1", "turn"), task_state("cycle-1", "completed"),
+            ]},
+        }));
+        let mut session = wake.prompt("prompted", "start", None).await;
+        assert_eq!(session.read_idle().await.unwrap(), runtime::IdleSignal::Background(true));
+        session.report_background(&*wake.owner, true).await;
+        assert_eq!(session.read_idle().await.unwrap(), runtime::IdleSignal::CycleStarted);
+        wake.owner.fail_reports.store(true, std::sync::atomic::Ordering::SeqCst);
+        let refused = serde_json::from_value(json!({"kind":"refused","reason":"recovery_wait"})).unwrap();
+        assert_eq!(
+            session.answer_cycle(&*wake.owner, Ok(refused)).await.unwrap(),
+            runtime::CycleOwner::Idle
+        );
+        assert_eq!(*wake.owner.reports.lock().unwrap(), [true, false]);
+        // The clear was not acknowledged: the end frame of the cancelled cycle offers it again.
+        assert_eq!(session.read_idle().await.unwrap(), runtime::IdleSignal::Background(false));
+        wake.owner.fail_reports.store(false, std::sync::atomic::Ordering::SeqCst);
+        session.report_background(&*wake.owner, false).await;
+        assert_eq!(*wake.owner.reports.lock().unwrap(), [true, false, false]);
         session.shutdown().await.unwrap();
     })
     .await

@@ -83,15 +83,16 @@ impl ThreadSession {
         }
     }
 
-    /// Reports a change of pending background work. The value counts as delivered
-    /// only after Core answered with success; after a failure the next idle frame
-    /// offers the same change again (no timer, no retry loop of its own), and the next
-    /// finish carries the current value in any case (#105).
+    /// Reports a change of pending background work. Core's success makes the value the
+    /// acknowledged one; a failure leaves it unknown, so the next idle frame offers the
+    /// current value again (no timer, no retry loop of its own), and the next finish
+    /// carries it in any case (#105).
     pub async fn report_background(&mut self, owner: &impl HandlerClient, pending: bool) {
-        match owner.background_report(pending).await {
-            Ok(()) => self.agent.background_reported(pending),
-            Err(error) => eprintln!("ACP background report failed: {error}"),
+        let answer = owner.background_report(pending).await;
+        if let Err(error) = &answer {
+            eprintln!("ACP background report failed: {error}");
         }
+        self.agent.background_answered(pending, answer.is_ok());
     }
 
     /// Applies Core's answer to `agent.turn.start` for the cycle that started.
