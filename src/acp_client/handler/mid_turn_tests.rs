@@ -41,8 +41,9 @@ async fn run_with(
         let mut joined = Vec::new();
         for messages in batches {
             let (settled, answer) = oneshot::channel();
-            offer.send(InputBatch { messages, settled }).await.unwrap();
-            joined.push(answer.await.unwrap_or(false));
+            // As in the observer, a batch the prompt cannot receive (it already ended) did not join.
+            let sent = offer.send(InputBatch { messages, settled }).await.is_ok();
+            joined.push(sent && answer.await.unwrap_or(false));
         }
         joined
     };
