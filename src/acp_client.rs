@@ -542,7 +542,8 @@ impl std::error::Error for SelectionRefused {}
 fn selection_field(category: &str) -> handler::SelectionField {
     match category {
         "model" => handler::SelectionField::Model,
-        _ => handler::SelectionField::Effort,
+        "thought_level" => handler::SelectionField::Effort,
+        other => unreachable!("selection category {other}"),
     }
 }
 
