@@ -109,6 +109,15 @@ inherited API key over its subscription login.
   offered, a name that does not fit is left out and the option stays, and a list is
   cut at 128. No alias table or version knowledge is added: a name is exactly what
   the agent reported, and the agent's description is not carried.
+- The agent's own context occupancy goes with the Turn's finish (Core #745). The
+  client keeps the latest ACP `usage_update` pair `{used, size}` of the running
+  prompt and sends it as the finish's `context`, on any outcome. A prompt that
+  reported none sends none, and the pair is cleared when the next prompt starts, so
+  one prompt's pair never rides another's finish; it lives with the session, so a
+  replaced session never sends its predecessor's. An update without both counters
+  as whole numbers within the signed 64-bit range is not a pair and leaves the
+  earlier one. Nothing is reported during the Turn and nothing is estimated: if the
+  finish is refused or late, the next finish brings the next pair.
 - A message sent while the agent works can join the running Turn when the
   agent advertises steering: `_meta.steering.supported` in its `initialize`
   reply, next to `agentCapabilities` (claude-agent-acp). The handler then
