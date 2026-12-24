@@ -216,10 +216,64 @@ impl std::fmt::Display for AppendRefused {
 }
 impl std::error::Error for AppendRefused {}
 
+/// One selectable value of an agent option and the agent's own name for it, as
+/// Core's wire carries it (Core #739). Both strings are the agent's, never derived
+/// here. A name that does not fit Core's bounds is left out; the option stays.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AgentOption {
+    pub value: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// At most this many options in one list (Core's bound).
+const MAX_AGENT_OPTIONS: usize = 128;
+
+impl AgentOption {
+    /// Core's rule for every string of an option: nonblank, at most 256 bytes,
+    /// no control characters.
+    pub(crate) fn fits(text: &str) -> bool {
+        !text.trim().is_empty() && text.len() <= 256 && !text.chars().any(char::is_control)
+    }
+
+    /// The options Core accepts from an agent's offered `(value, name)` pairs: values
+    /// that fit and are distinct, the first 128, each with its name only if the name
+    /// fits. One rule for the connection check's models and a refusal's accepted list,
+    /// so neither report is refused for what the agent offered.
+    pub(crate) fn list<'a>(
+        offered: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+    ) -> Vec<Self> {
+        let mut seen = std::collections::HashSet::new();
+        offered
+            .into_iter()
+            .filter(|(value, _)| Self::fits(value) && seen.insert(*value))
+            .take(MAX_AGENT_OPTIONS)
+            .map(|(value, name)| Self {
+                value: value.to_owned(),
+                name: name.filter(|name| Self::fits(name)).map(str::to_owned),
+            })
+            .collect()
+    }
+}
+
+/// Which selection the agent did not accept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
+pub enum SelectionField {
+    Model,
+    Effort,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FailureReason {
-    SelectionRefused,
+    /// The agent's live session did not offer the selected value (Core #739).
+    /// `accepted` is what that session offered for `field`; empty when it offered no list.
+    SelectionRefused {
+        field: SelectionField,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        accepted: Vec<AgentOption>,
+    },
     SessionResumeFailed,
     /// The grant carries input this client cannot give the agent.
     InputUnsupported,
@@ -300,6 +354,9 @@ impl FailureReason {
 pub struct ReportedSelection {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The agent's own name for `model` when it reported (Core #739); only with `model`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
 }
@@ -468,9 +525,9 @@ pub struct Capabilities {
     pub rewind: bool,
     pub branch: bool,
     pub model_options: bool,
-    /// Selectable model IDs, in the agent's order.
+    /// Selectable models with the agent's own names, in the agent's order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub models: Vec<String>,
+    pub models: Vec<AgentOption>,
 }
 
 pub mod runtime;
@@ -529,7 +586,7 @@ fn declares_load_session(agent: Option<&serde_json::Value>) -> bool {
 pub(super) fn handshake_capabilities(
     version_ok: bool,
     agent: Option<&serde_json::Value>,
-    models: Vec<String>,
+    models: Vec<AgentOption>,
 ) -> Capabilities {
     Capabilities {
         resume: version_ok && declares_load_session(agent),

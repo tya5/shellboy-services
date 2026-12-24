@@ -373,8 +373,9 @@ mod tests {
     use super::*;
     use serde_json::json;
     use shellboy_cgi::acp_client::handler::{
-        AppendRefused, AppendReply, CheckReply, CheckReport, FailureReason, FinishReply,
-        InputBatch, Outcome, ProcessOrigin, SessionStart, StartRefusal, TurnStart, Update,
+        AgentOption, AppendRefused, AppendReply, CheckReply, CheckReport, FailureReason,
+        FinishReply, InputBatch, Outcome, ProcessOrigin, SelectionField, SessionStart,
+        StartRefusal, TurnStart, Update,
     };
     use std::path::Path;
     use tokio::sync::Mutex;
@@ -1073,7 +1074,8 @@ for line in sys.stdin:
                     let requested = if mode == "ordinary" { "not-offered" } else { "fake-large" };
                     fixture.grant("A", "requested", "requested", Some(&saved), Some(requested));
                     if matches!(mode, "ordinary" | "refuseSelection") {
-                        fixture.finish("requested", Outcome::Failed, Some(FailureReason::SelectionRefused)).await;
+                        let offered = [("fake-small", "Fake Small"), ("fake-large", "Fake Large")].map(|(value, name)| AgentOption { value: value.into(), name: Some(name.into()) });
+                        fixture.finish("requested", Outcome::Failed, Some(FailureReason::SelectionRefused { field: SelectionField::Model, accepted: offered.into() })).await;
                     } else {
                         assert_eq!(fixture.finish("requested", Outcome::Completed, None).await.as_deref(), Some(saved.as_str()));
                     }

@@ -105,8 +105,8 @@ pub struct Check {
     pub exit: Option<ChildExit>,
     pub cancelled: bool,
     pub message: &'static str,
-    /// Model IDs the agent offered in a throwaway session, in its order.
-    pub models: Vec<String>,
+    /// Models the agent offered in a throwaway session, in its order, with its names.
+    pub models: Vec<handler::AgentOption>,
 }
 
 /// The Check coordinator distinguishes its time budget from owner shutdown.
@@ -254,7 +254,10 @@ fn check_auth_fields(status: &Value) -> (Auth, Option<String>) {
 }
 
 /// Opens an unprompted throwaway session and captures its declared model list.
-async fn probe_models(wire: &mut Wire, folder: &Path) -> io::Result<(String, Vec<String>)> {
+async fn probe_models(
+    wire: &mut Wire,
+    folder: &Path,
+) -> io::Result<(String, Vec<handler::AgentOption>)> {
     let cwd = folder
         .to_str()
         .filter(|_| folder.is_absolute())
@@ -268,9 +271,7 @@ async fn probe_models(wire: &mut Wire, folder: &Path) -> io::Result<(String, Vec
             .map_or(&[], Vec::as_slice),
         "model",
     )
-    .map_or_else(Vec::new, |option| {
-        option.values.into_iter().map(str::to_owned).collect()
-    });
+    .map_or_else(Vec::new, |option| option.options());
     Ok((session, models))
 }
 
@@ -305,7 +306,27 @@ async fn receive_reply(wire: &mut Wire, id: u64) -> io::Result<Value> {
 struct SelectOption<'a> {
     id: &'a str,
     current: &'a str,
-    values: Vec<&'a str>,
+    /// `(value, the agent's name for it)`, distinct values in the agent's order.
+    values: Vec<(&'a str, Option<&'a str>)>,
+}
+
+impl<'a> SelectOption<'a> {
+    fn offers(&self, value: &str) -> bool {
+        self.values.iter().any(|(offered, _)| *offered == value)
+    }
+
+    /// The agent's name for `value`, if it gave one.
+    fn name_of(&self, value: &str) -> Option<&'a str> {
+        self.values
+            .iter()
+            .find(|(offered, _)| *offered == value)
+            .and_then(|(_, name)| *name)
+    }
+
+    /// What Core's wire carries for this option's values.
+    fn options(&self) -> Vec<handler::AgentOption> {
+        handler::AgentOption::list(self.values.iter().copied())
+    }
 }
 
 fn select_option<'a>(options: &'a [Value], category: &str) -> Option<SelectOption<'a>> {
@@ -323,9 +344,12 @@ fn select_option<'a>(options: &'a [Value], category: &str) -> Option<SelectOptio
         let entries = entry["options"]
             .as_array()
             .map_or(std::slice::from_ref(entry), Vec::as_slice);
-        for value in entries.iter().filter_map(|item| item["value"].as_str()) {
-            if !value.is_empty() && !values.contains(&value) {
-                values.push(value);
+        for item in entries {
+            let Some(value) = item["value"].as_str() else {
+                continue;
+            };
+            if !value.is_empty() && !values.iter().any(|(seen, _)| *seen == value) {
+                values.push((value, item["name"].as_str()));
             }
         }
     }
@@ -498,8 +522,13 @@ fn text<'a>(value: &'a Value, key: &str) -> io::Result<&'a str> {
         .ok_or_else(|| invalid("Missing agent text field"))
 }
 
+/// The agent's live session did not take the selected value (Core #734, #739).
 #[derive(Debug)]
-struct SelectionRefused;
+pub struct SelectionRefused {
+    pub field: handler::SelectionField,
+    /// What the session offered for `field` when it refused; empty when it offered no list.
+    pub accepted: Vec<handler::AgentOption>,
+}
 
 impl std::fmt::Display for SelectionRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -509,8 +538,23 @@ impl std::fmt::Display for SelectionRefused {
 
 impl std::error::Error for SelectionRefused {}
 
-fn selection_refused() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, SelectionRefused)
+/// Selections go through the agent's own options, by ACP category.
+fn selection_field(category: &str) -> handler::SelectionField {
+    match category {
+        "model" => handler::SelectionField::Model,
+        _ => handler::SelectionField::Effort,
+    }
+}
+
+fn selection_refused(category: &str, options: &[Value]) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        SelectionRefused {
+            field: selection_field(category),
+            accepted: select_option(options, category)
+                .map_or_else(Vec::new, |option| option.options()),
+        },
+    )
 }
 
 struct PendingApproval {
@@ -864,14 +908,20 @@ impl Agent {
 
     fn reported_selection(&self) -> Option<handler::ReportedSelection> {
         let reported = |category: &str| {
-            let value = select_option(&self.config_options, category)?.current;
-            (!value.trim().is_empty() && value.len() <= 256 && !value.chars().any(char::is_control))
-                .then(|| value.to_owned())
+            let option = select_option(&self.config_options, category)?;
+            handler::AgentOption::fits(option.current)
+                .then(|| (option.current.to_owned(), option.name_of(option.current)))
         };
         let model = reported("model");
         let effort = reported("thought_level");
-        (model.is_some() || effort.is_some())
-            .then_some(handler::ReportedSelection { model, effort })
+        (model.is_some() || effort.is_some()).then(|| handler::ReportedSelection {
+            model_name: model
+                .as_ref()
+                .and_then(|(_, name)| name.filter(|name| handler::AgentOption::fits(name)))
+                .map(str::to_owned),
+            model: model.map(|(value, _)| value),
+            effort: effort.map(|(value, _)| value),
+        })
     }
 
     fn apply_config_update(&mut self, frame: &Value) -> io::Result<bool> {
@@ -891,7 +941,7 @@ impl Agent {
         Ok(true)
     }
 
-    async fn set_option(&mut self, config_id: &str, value: &str) -> io::Result<()> {
+    async fn set_option(&mut self, category: &str, config_id: &str, value: &str) -> io::Result<()> {
         let id = self.wire.request(
             "session/set_config_option",
             json!({"sessionId":self.session_id,"configId":config_id,"value":value}),
@@ -904,7 +954,7 @@ impl Agent {
                     && frame["error"]["code"].as_i64().is_some()
                     && frame["error"]["message"].is_string()
                 {
-                    return Err(selection_refused());
+                    return Err(selection_refused(category, &self.config_options));
                 }
                 self.config_options = reply?["configOptions"]
                     .as_array()
@@ -927,11 +977,11 @@ impl Agent {
             });
             let Some(target) = target else { continue };
             let option = select_option(&self.config_options, category)
-                .filter(|option| option.values.contains(&target))
-                .ok_or_else(selection_refused)?;
+                .filter(|option| option.offers(target))
+                .ok_or_else(|| selection_refused(category, &self.config_options))?;
             if option.current != target {
                 let (id, target) = (option.id.to_owned(), target.to_owned());
-                self.set_option(&id, &target).await?;
+                self.set_option(category, &id, &target).await?;
             }
         }
         Ok(())

@@ -11,6 +11,12 @@ The [Services v0.12.0 release](release-v0.12.0.md) pairs with Core v0.30.0
 (native IPC 132), named by the [Core pin](../.github/acp-core-pin.txt). It does
 not work with Core v0.29.0. Update Core and Services together.
 
+This checkout follows Core #739: the CLI contract is 2
+([required contract](../.github/acp-core-cli-contract.txt)) and the connection
+check, the reported selection and a refused selection use typed model options
+(below). It works only with a Core that has #739; it does not also speak the
+earlier forms.
+
 From the Services source checkout:
 
 ```sh
@@ -77,7 +83,9 @@ inherited API key over its subscription login.
   (attachments, non-text input, a token setting), `agent_stopped` with the
   ACP stop reason (`max_tokens`, `max_turn_requests` or `refusal`), and
   `agent_error` with the code of the agent's JSON-RPC error reply to the
-  prompt, and `usage_limit` (Core #737) when the error's `code` and `data`
+  prompt, `selection_refused` (Core #734, #739) with the `field` the agent did
+  not accept (`model` or `effort`) and `accepted`, the live session's own options
+  for it (below), and `usage_limit` (Core #737) when the error's `code` and `data`
   say the agent's plan or usage limit rejected the prompt, with `resets_at`
   (Unix seconds UTC) when the agent named the reset. That mapping lives in
   `FailureReason::from_agent_error`, beside the adapter versions it follows
@@ -90,6 +98,16 @@ inherited API key over its subscription login.
   failure reports no reason. Core resumes a Turn with a future reset by
   itself (setting `recovery.auto_retry_usage_limit`); the handler only
   reports the fact and does not wait for the reset.
+- Model options carry the agent's own names (Core #739). The connection check
+  reports each model of the throwaway session as `{value, name}`, where `name` is
+  the ACP option's `name`; the same options go in `accepted` of a refused
+  selection (the live session's list for that field) and `model_name` of
+  `reported_selection` (the agent's name for the reported model value, only with
+  `model`). All three follow Core's bounds: at most 128 distinct values, each string
+  1 to 256 bytes without control characters. A value that does not fit is not
+  offered, a name that does not fit is left out and the option stays, and a list is
+  cut at 128. No alias table or version knowledge is added: a name is exactly what
+  the agent reported, and the agent's description is not carried.
 - A message sent while the agent works can join the running Turn when the
   agent advertises steering: `_meta.steering.supported` in its `initialize`
   reply, next to `agentCapabilities` (claude-agent-acp). The handler then
@@ -206,5 +224,5 @@ execution-scoped origin, not merely a Thread ID or a binary on `PATH`. Core issu
 
 A settled delegated attempt can show `reported_selection` in Core status: the
 last model and effort values reported by that ACP session before its terminal
-prompt response. These are observations, not guarantees; a substitution does
+prompt response, with `model_name`, the agent's own name for the model value. These are observations, not guarantees; a substitution does
 not fail or retry the Turn.

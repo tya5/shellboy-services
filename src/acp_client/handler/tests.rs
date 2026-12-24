@@ -642,7 +642,10 @@ async fn auth_cutoff_reports_catalogue_only_on_budget_expiry() {
                 else {
                     panic!("expected one handshake report");
                 };
-                assert_eq!(capabilities.models, ["fake-small", "fake-large"]);
+                assert_eq!(
+            serde_json::to_value(&capabilities.models).unwrap(),
+            json!([{"value":"fake-small","name":"Fake Small"},{"value":"fake-large","name":"Fake Large"}])
+        );
                 assert_eq!(*auth, AuthState::Unknown);
                 assert!(auth_label.is_none());
             } else {
@@ -708,7 +711,10 @@ async fn check_reports_handshake_and_models_without_prompt() {
         assert!(records.iter().any(|event| event["method"] == "initialize"));
         assert!(!records.iter().any(|event| event["method"] == "auth/status"));
         assert!(capabilities.model_options);
-        assert_eq!(capabilities.models, ["fake-small", "fake-large"]);
+        assert_eq!(
+            serde_json::to_value(&capabilities.models).unwrap(),
+            json!([{"value":"fake-small","name":"Fake Small"},{"value":"fake-large","name":"Fake Large"}])
+        );
         let sessions: Vec<_> = records
             .iter()
             .filter_map(|event| event["method"].as_str())
