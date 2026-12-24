@@ -15,8 +15,8 @@ This checkout follows Core #739 and no longer pairs with that release: the CLI
 contract is 2 ([required contract](../.github/acp-core-cli-contract.txt)), the
 [Core pin](../.github/acp-core-pin.txt) names the Core commit it is built and
 tested against, and the connection check, the reported selection and a refused
-selection use typed model options (below). It works only with a Core that has
-#739; it does not also speak the earlier forms.
+selection use typed model options (below). It speaks native IPC 136 and works only
+with a Core that has #739 and #745; it does not also speak the earlier forms.
 
 From the Services source checkout:
 
