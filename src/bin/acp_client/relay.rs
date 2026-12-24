@@ -478,6 +478,9 @@ impl HandlerClient for Client {
         if let Some(selection) = observation.reported_selection {
             args["reported_selection"] = json!(selection);
         }
+        if let Some(context) = observation.context {
+            args["context"] = json!(context);
+        }
         args["background_pending"] = json!(observation.background_pending);
         self.request(&self.writes, operation, "agent.turn.finish", args)
             .await
@@ -672,6 +675,50 @@ for line in sys.stdin:
                 .await;
             client.shutdown().await?;
             assert_eq!(result?, FinishReply::Reported);
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn finish_wire_carries_the_context_pair_only_when_there_is_one() -> io::Result<()> {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let root = tempfile::tempdir()?;
+            let client = Client::scripted(
+                root.path(),
+                r#"
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    args = req['args']
+    if args['attempt_id'] == 'with-context':
+        assert args['context'] == dict(used=25, size=100), args
+    else:
+        assert 'context' not in args, args
+    print(json.dumps(dict(ok=True, protocol_version=req['protocol_version'],
+        operation_id='fixture.0:'+req['operation_id'], result=dict(kind='reported'))), flush=True)
+"#,
+            )?;
+            let pair = shellboy_cgi::acp_client::handler::ContextOccupancy {
+                used: 25,
+                size: 100,
+            };
+            for (attempt, context) in [("with-context", Some(pair)), ("without", None)] {
+                let reply = client
+                    .finish(
+                        None,
+                        attempt,
+                        Outcome::Failed,
+                        None,
+                        FinishObservation {
+                            context,
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                assert_eq!(reply, FinishReply::Reported);
+            }
+            client.shutdown().await?;
             Ok(())
         })
         .await?

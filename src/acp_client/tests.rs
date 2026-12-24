@@ -123,6 +123,62 @@ fn offered_options_keep_what_core_accepts() {
     );
 }
 
+fn usage_update(used: u64, size: u64) -> Value {
+    json!({"update":{"sessionUpdate":"usage_update","used":used,"size":size}})
+}
+
+/// Runs each prompt in order on one session and returns the pair its finish carries.
+async fn finish_contexts(
+    script: Value,
+    prompts: &[&str],
+) -> Vec<Option<handler::ContextOccupancy>> {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new("context").with_script(&dir.path().join("context.json"), script);
+    let mut agent = fixture.open(None, PermissionPolicy::Ask).await;
+    let mut seen = Vec::new();
+    for prompt in prompts {
+        agent.hold_prompt((*prompt).into()).unwrap();
+        assert!(agent.start_next().await.unwrap());
+        loop {
+            match agent.next_event().await.unwrap() {
+                Event::TextDelta(_) => {}
+                Event::Finished { observation, .. } => {
+                    seen.push(observation.context);
+                    break;
+                }
+                other => panic!("Unexpected event: {other:?}"),
+            }
+        }
+    }
+    agent.shutdown().await.unwrap();
+    seen
+}
+
+#[tokio::test]
+async fn a_finish_carries_the_last_usage_pair_of_its_prompt_only() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let seen = finish_contexts(
+            json!({"prompts":{
+                "two": [usage_update(10, 100), usage_update(25, 100)],
+                // Not whole numbers within range, or a counter missing: not a pair; the earlier one stays.
+                "invalid": [usage_update(40, 100),
+                    {"update":{"sessionUpdate":"usage_update","used":-1,"size":100}},
+                    {"update":{"sessionUpdate":"usage_update","used":1.5,"size":100}},
+                    {"update":{"sessionUpdate":"usage_update","used":u64::MAX,"size":100}},
+                    {"update":{"sessionUpdate":"usage_update","used":7}}],
+                "none": [],
+            }}),
+            &["two", "none", "invalid", "none"],
+        )
+        .await;
+        let pair = |used, size| Some(handler::ContextOccupancy { used, size });
+        // A prompt that reported none sends none, never the previous prompt's pair.
+        assert_eq!(seen, [pair(25, 100), None, pair(40, 100), None]);
+    })
+    .await
+    .expect("context pair watchdog");
+}
+
 #[tokio::test]
 async fn a_selected_model_is_reported_with_the_agents_name() {
     tokio::time::timeout(Duration::from_secs(10), async {

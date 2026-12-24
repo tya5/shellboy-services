@@ -361,10 +361,37 @@ pub struct ReportedSelection {
     pub effort: Option<String>,
 }
 
+/// The agent's own context occupancy, from its ACP `usage_update` (Core #745): `used` and
+/// `size` in tokens, exactly as the agent reported them. Not billed usage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct ContextOccupancy {
+    pub used: u64,
+    pub size: u64,
+}
+
+impl ContextOccupancy {
+    /// The pair a `usage_update` carries; an update without both counters as whole
+    /// numbers in Core's signed 64-bit range is not a pair.
+    pub(crate) fn from_update(update: &serde_json::Value) -> Option<Self> {
+        let count = |key: &str| {
+            update[key]
+                .as_u64()
+                .filter(|count| i64::try_from(*count).is_ok())
+        };
+        Some(Self {
+            used: count("used")?,
+            size: count("size")?,
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct FinishObservation {
     pub usage: Option<AttemptUsage>,
     pub reported_selection: Option<ReportedSelection>,
+    /// The latest `usage_update` pair of the prompt this finish ends (Core #745); none when
+    /// the prompt reported none. The finish is its only carrier.
+    pub context: Option<ContextOccupancy>,
     /// The agent still has background work that can start a cycle (Core #713).
     pub background_pending: bool,
 }
