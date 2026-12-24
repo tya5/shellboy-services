@@ -666,6 +666,9 @@ pub struct Agent {
     cycle_handed: bool,
     /// The one `_session/steering` request awaiting its reply.
     steer: Option<u64>,
+    /// The latest `usage_update` pair of the running prompt (Core #745). It starts empty with
+    /// the session, is cleared when a prompt starts and is taken by the prompt's finish.
+    context: Option<handler::ContextOccupancy>,
 }
 
 /// What to open for one Thread session.
@@ -751,6 +754,7 @@ impl Agent {
                 autonomous_task: None,
                 background: Background::default(),
                 cycle_handed: false,
+                context: None,
                 steer: None,
             },
             startup,
@@ -868,6 +872,7 @@ impl Agent {
         handler::FinishObservation {
             usage,
             reported_selection: self.reported_selection(),
+            context: self.context.take(),
             background_pending: self.pending_at_finish(),
         }
     }
@@ -1026,6 +1031,8 @@ impl Agent {
         };
         self.request_selections(model.as_deref(), effort.as_deref())
             .await?;
+        // A pair belongs to the prompt that reported it.
+        self.context = None;
         let id = self.wire.request(
             "session/prompt",
             json!({
@@ -1214,6 +1221,15 @@ impl Agent {
             let params = &frame["params"];
             match frame["method"].as_str() {
                 Some("session/update") if params["sessionId"] == self.session_id && running => {
+                    if params["update"]["sessionUpdate"] == "usage_update" {
+                        // Only the latest valid pair is kept; the finish carries it.
+                        if let Some(pair) =
+                            handler::ContextOccupancy::from_update(&params["update"])
+                        {
+                            self.context = Some(pair);
+                        }
+                        continue;
+                    }
                     if let Some(event) = map_update(&params["update"])? {
                         return Ok(event);
                     }
