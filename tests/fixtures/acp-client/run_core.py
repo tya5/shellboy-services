@@ -198,7 +198,7 @@ def smoke(core, handler, root):
                 capabilities = report["capabilities"]
                 assert capabilities["resume"] is advertised and not capabilities["cwd_change"], report
                 assert "mid_turn_input" not in capabilities, report
-                assert capabilities["model_options"] and capabilities["models"] == ["fake-small", "fake-large"], report
+                assert capabilities["model_options"] and capabilities["models"] == [dict(value="fake-small", name="Fake Small"), dict(value="fake-large", name="Fake Large")], report
             del scenario["authStatus"]
             script.write_text(json.dumps(scenario))
             catalog = [row for row in audit_rows() if (row.get("method") or "").startswith("session/")]
@@ -284,6 +284,7 @@ def smoke(core, handler, root):
             assert rows[0]["attempt_model"] == "fake-large", rows
             selection = rows[0]["reported_selection"]
             assert selection["model"] == "fake-small", rows
+            assert selection["model_name"] == "Fake Small", rows
             assert selection["effort"] == "high", rows
             del scenario["changeSelection"]
             script.write_text(json.dumps(scenario))

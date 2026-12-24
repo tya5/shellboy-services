@@ -458,6 +458,10 @@ async fn run_prompt(
                 .get_ref()
                 .is_some_and(|cause| cause.is::<SelectionRefused>()) =>
         {
+            let refused = error
+                .into_inner()
+                .and_then(|cause| cause.downcast::<SelectionRefused>().ok())
+                .expect("checked selection refusal");
             let (retained, pending) = if fresh {
                 session.shutdown().await?;
                 (None, false)
@@ -468,7 +472,10 @@ async fn run_prompt(
             if let Err(error) = refuse_turn_with_reason(
                 owner,
                 &grant.attempt_id,
-                Some(FailureReason::SelectionRefused),
+                Some(FailureReason::SelectionRefused {
+                    field: refused.field,
+                    accepted: refused.accepted,
+                }),
                 pending,
             )
             .await

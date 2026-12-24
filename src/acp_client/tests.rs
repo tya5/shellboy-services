@@ -70,6 +70,121 @@ impl Fixture {
     }
 }
 
+/// The fixture agent's model options as Core's wire carries them.
+fn fake_models() -> Vec<handler::AgentOption> {
+    [("fake-small", "Fake Small"), ("fake-large", "Fake Large")]
+        .map(|(value, name)| handler::AgentOption {
+            value: value.into(),
+            name: Some(name.into()),
+        })
+        .into()
+}
+
+#[test]
+fn offered_options_keep_what_core_accepts() {
+    let long = "x".repeat(257);
+    let many: Vec<String> = (0..200).map(|n| format!("model-{n}")).collect();
+    let listed = handler::AgentOption::list(
+        [
+            ("a", Some("A name")),
+            ("b", Some("  ")),
+            ("c", Some(long.as_str())),
+            ("d", Some("two\nlines")),
+            ("a", Some("again")),
+            ("", Some("empty value")),
+            (long.as_str(), None),
+            ("bell\u{7}", None),
+            ("e", None),
+        ]
+        .into_iter()
+        .chain(many.iter().map(|value| (value.as_str(), None))),
+    );
+    let head: Vec<_> = listed
+        .iter()
+        .take(5)
+        .map(|option| (option.value.as_str(), option.name.as_deref()))
+        .collect();
+    // An unfit name leaves the option without a name; an unfit, empty or repeated value is not offered.
+    assert_eq!(
+        head,
+        [
+            ("a", Some("A name")),
+            ("b", None),
+            ("c", None),
+            ("d", None),
+            ("e", None)
+        ]
+    );
+    assert_eq!(listed.len(), 128);
+    assert!(
+        listed
+            .iter()
+            .all(|option| handler::AgentOption::fits(&option.value))
+    );
+}
+
+#[tokio::test]
+async fn a_selected_model_is_reported_with_the_agents_name() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut agent = Fixture::new("named")
+            .open(None, PermissionPolicy::Ask)
+            .await;
+        agent
+            .hold_selected_prompt("Reply with OK.".into(), Some("fake-large".into()), None)
+            .unwrap();
+        assert!(agent.start_next().await.unwrap());
+        loop {
+            match agent.next_event().await.unwrap() {
+                Event::TextDelta(_) => {}
+                Event::Finished { observation, .. } => {
+                    assert_eq!(
+                        observation.reported_selection,
+                        Some(handler::ReportedSelection {
+                            model: Some("fake-large".into()),
+                            model_name: Some("Fake Large".into()),
+                            effort: None,
+                        })
+                    );
+                    break;
+                }
+                other => panic!("Unexpected event: {other:?}"),
+            }
+        }
+        agent.shutdown().await.unwrap();
+    })
+    .await
+    .expect("named selection watchdog");
+}
+
+#[tokio::test]
+async fn a_refused_selection_carries_the_live_sessions_options() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let dir = tempfile::tempdir().unwrap();
+        // Not offered by the session, and offered but refused by the agent's setter.
+        for (script, model) in [
+            (json!({"prompts":{}}), "not-offered"),
+            (json!({"prompts":{}, "refuseSelection":true}), "fake-large"),
+        ] {
+            let fixture =
+                Fixture::new("refused").with_script(&dir.path().join("refuse.json"), script);
+            let mut agent = fixture.open(None, PermissionPolicy::Ask).await;
+            agent
+                .hold_selected_prompt("Reply with OK.".into(), Some(model.into()), None)
+                .unwrap();
+            let error = agent.start_next().await.unwrap_err();
+            let refused = error
+                .get_ref()
+                .and_then(|cause| cause.downcast_ref::<SelectionRefused>())
+                .expect("selection refusal");
+            assert_eq!(refused.field, handler::SelectionField::Model);
+            assert_eq!(refused.accepted, fake_models());
+            agent.shutdown().await.unwrap();
+        }
+    })
+    .await
+    .expect("refused selection watchdog");
+}
+
 #[tokio::test]
 async fn ask_then_finish_before_dispatching_held_input() {
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -271,7 +386,7 @@ async fn check_keeps_acquired_catalog_when_cleanup_write_cannot_finish() {
         // Nothing cancels the diagnostic; only the supervisor can release it.
         let result = check(fixture.launch(), pending()).await;
         assert!(result.launchable && result.version_ok && !result.cancelled);
-        assert_eq!(result.models, ["fake-small", "fake-large"]);
+        assert_eq!(result.models, fake_models());
         assert_eq!(result.cleanup_ok, Some(true));
         assert!(result.exit.unwrap().termination_requested);
         assert_eq!(
@@ -309,7 +424,7 @@ async fn check_reports_handshake_and_models_after_peer_exit_without_prompt() {
             .collect();
         // One unprompted catalog session, deleted via the advertised capability.
         assert_eq!(methods, ["session/new", "session/delete"]);
-        assert_eq!(result.models, ["fake-small", "fake-large"]);
+        assert_eq!(result.models, fake_models());
 
         let fixture = Fixture::new("bad-exit").with_script(
             &dir.path().join("exit.json"),
