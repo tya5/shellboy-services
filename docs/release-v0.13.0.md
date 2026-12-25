@@ -16,7 +16,7 @@ This release speaks native IPC 136 and CLI contract 2, so it needs Core v0.31.0 
 
 Core CLI contract: 2. Minimum Core release: v0.31.0. Release pairing: Core v0.31.0 (native IPC 136). Update Core and Services together.
 
-The release workflow generates `THIRD-PARTY-NOTICES.html` from the locked dependencies and includes it with `LICENSE` in every binary archive and the recipes archive. It checks the packaged notices before writing `SHA256SUMS`. Verify the archives against `SHA256SUMS` before unpacking them.
+The release workflow generates `THIRD-PARTY-NOTICES.html` and `THIRD-PARTY-PACKAGES.csv` from the locked dependencies and includes both with `LICENSE` in every binary archive and the recipes archive. It checks both packaged files before writing `SHA256SUMS`. Verify the archives against `SHA256SUMS` before unpacking them.
 
 ## 日本語
 
@@ -34,6 +34,6 @@ Services v0.12.0 からの変更点です。
 
 Core CLI 契約: 2。必要な Core の最小バージョンは v0.31.0 です。Core v0.31.0（ネイティブ IPC 136）と組み合わせます。Core と Services は一緒に更新してください。
 
-リリース時には、ロックファイルで固定した依存関係から `THIRD-PARTY-NOTICES.html` を生成し、すべてのバイナリアーカイブとレシピアーカイブに `LICENSE` とともに収録します。アーカイブ内の通知文書を確認してから `SHA256SUMS` を作成します。展開前にアーカイブを `SHA256SUMS` で照合してください。
+リリース時には、ロックファイルで固定した依存関係から `THIRD-PARTY-NOTICES.html` と `THIRD-PARTY-PACKAGES.csv` を生成し、すべてのバイナリアーカイブとレシピアーカイブに `LICENSE` とともに収録します。アーカイブ内の両ファイルを確認してから `SHA256SUMS` を作成します。展開前にアーカイブを `SHA256SUMS` で照合してください。
 
 **Full Changelog**: https://github.com/tya5/shellboy-services/compare/v0.12.0...v0.13.0
