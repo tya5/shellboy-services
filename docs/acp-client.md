@@ -7,16 +7,8 @@ ACP agent to editors such as Zed.
 
 ## Install and configure
 
-The [Services v0.12.0 release](release-v0.12.0.md) pairs with Core v0.30.0
-(native IPC 132). It does not work with Core v0.29.0. Update Core and Services
-together.
-
-This checkout follows Core #739 and no longer pairs with that release: the CLI
-contract is 2 ([required contract](../.github/acp-core-cli-contract.txt)), the
-[Core pin](../.github/acp-core-pin.txt) names the Core commit it is built and
-tested against, and the connection check, the reported selection and a refused
-selection use typed model options (below). It speaks native IPC 136 and works only
-with a Core that has #739 and #745; it does not also speak the earlier forms.
+[Services v0.13.0](release-v0.13.0.md) requires Core v0.31.0 (native IPC 136,
+CLI contract 2). Update Core and Services together.
 
 From the Services source checkout:
 
