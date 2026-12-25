@@ -86,7 +86,8 @@ A `v*` tag builds every Cargo binary and creates a draft release with one
 x86-64 GNU/Linux), a separate recipes and documentation archive, and
 `SHA256SUMS` covering all four archives. Verify the archive against that file
 before extracting it. Each binary archive and the recipes archive includes
-[`THIRD-PARTY-NOTICES.html`](docs/third-party-notices.md) at its root. Drafts
+[`THIRD-PARTY-NOTICES.html`](docs/third-party-notices.md) and
+`THIRD-PARTY-PACKAGES.csv`, the list of the same packages, at its root. Drafts
 are not public until a maintainer publishes them. Before tagging `vX.Y.Z`, put
 its final notes in `docs/release-vX.Y.Z.md` with the Core pairing. Mark notes
 that are not ready with a line beginning `Held:`. The workflow uses the notes
