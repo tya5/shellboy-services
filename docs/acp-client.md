@@ -105,8 +105,8 @@ inherited API key over its subscription login.
   selection (the live session's list for that field) and `model_name` of
   `reported_selection` (the agent's name for the reported model value, only with
   `model`). All three follow Core's bounds: at most 128 distinct values, each string
-  1 to 256 bytes without control characters. A value that does not fit is not
-  offered, a name that does not fit is left out and the option stays, and a list is
+  nonblank, at most 256 bytes and without control characters. A value that does not
+  fit is not offered, a name that does not fit is left out and the option stays, and a list is
   cut at 128. No alias table or version knowledge is added: a name is exactly what
   the agent reported, and the agent's description is not carried.
 - The agent's own context occupancy goes with the Turn's finish (Core #745). The
