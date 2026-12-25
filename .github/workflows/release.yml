@@ -36,7 +36,9 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: third-party-notices
-          path: release-notices/THIRD-PARTY-NOTICES.html
+          path: |
+            release-notices/THIRD-PARTY-NOTICES.html
+            release-notices/THIRD-PARTY-PACKAGES.csv
           if-no-files-found: error
   build:
     needs: notices
@@ -74,7 +76,7 @@ jobs:
           while IFS= read -r bin; do
             cp "target/$TARGET/release/$bin$suffix" package/
           done < "$RUNNER_TEMP/services-bins.txt"
-          cp LICENSE release-notices/THIRD-PARTY-NOTICES.html package/
+          cp LICENSE release-notices/THIRD-PARTY-NOTICES.html release-notices/THIRD-PARTY-PACKAGES.csv package/
           (cd package && tar -czf "../dist/shellboy-services-$TARGET.tar.gz" *)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -101,8 +103,8 @@ jobs:
           path: release-notices
       - name: Package recipes and checksums
         run: |
-          cp release-notices/THIRD-PARTY-NOTICES.html .
-          tar -czf dist/shellboy-services-recipes.tar.gz LICENSE README.md docs recipes THIRD-PARTY-NOTICES.html
+          cp release-notices/THIRD-PARTY-NOTICES.html release-notices/THIRD-PARTY-PACKAGES.csv .
+          tar -czf dist/shellboy-services-recipes.tar.gz LICENSE README.md docs recipes THIRD-PARTY-NOTICES.html THIRD-PARTY-PACKAGES.csv
           targets=$(jq -er '.include[].target' .github/services-release-targets.json)
           assets=()
           for target in $targets; do assets+=("shellboy-services-$target.tar.gz"); done
