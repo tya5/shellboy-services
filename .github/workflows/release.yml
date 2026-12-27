@@ -7,7 +7,22 @@ permissions:
 env:
   RUST_TOOLCHAIN: 1.99.1
 jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify the Services release version and existing CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/verify-release-services.py "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" "$GITHUB_SHA"
   notices:
+    needs: qualify
     runs-on: ubuntu-22.04
     outputs:
       matrix: ${{ steps.targets.outputs.matrix }}
