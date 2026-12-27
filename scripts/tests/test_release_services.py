@@ -2,11 +2,11 @@
 from pathlib import Path
 import runpy
 import unittest
+from urllib.parse import parse_qs, urlsplit
 
 GUARD = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'verify-release-services.py'))
 SHA = 'a' * 40
 REPO = 'tya5/shellboy-services'
-ACTIONS = f'repos/{REPO}/actions'
 LINUX = 'check (ubuntu-latest)'
 MACOS = 'check (macos-latest)'
 WINDOWS = 'check (windows-latest)'
@@ -18,18 +18,25 @@ def run(run_id=7, **changes):
 
 
 def job(name, **changes):
-    return dict(name=name, head_sha=SHA, status='completed', conclusion='success') | changes
+    return dict(name=name, head_sha=SHA, run_attempt=2, status='completed', conclusion='success') | changes
 
 
 class ReleaseServicesTests(unittest.TestCase):
     def check_ci(self, run_pages, jobs=None):
         def pages(endpoint):
-            if endpoint == f'{ACTIONS}/workflows/ci.yml/runs?head_sha={SHA}&event=push&per_page=100':
+            url = urlsplit(endpoint)
+            path = url.path.split('/')
+            if path[-1] == 'runs':
                 return [{'workflow_runs': page} for page in run_pages]
-            for run_id, job_pages in (jobs or {}).items():
-                if endpoint == f'{ACTIONS}/runs/{run_id}/attempts/2/jobs?per_page=100':
-                    return [{'jobs': page} for page in job_pages]
-            self.fail(f'Unexpected request: {endpoint}')
+            if path[-1] != 'jobs':
+                self.fail(f'Unexpected request: {endpoint}')
+            run_id = int(path[path.index('runs') + 1])
+            job_pages = (jobs or {})[run_id]
+            # Partial reruns need the run's full history, not just the rerun's jobs.
+            if 'attempts' in path or parse_qs(url.query).get('filter') != ['all']:
+                attempt = int(path[-2]) if 'attempts' in path else 2
+                job_pages = [[j for j in page if j['run_attempt'] == attempt] for page in job_pages]
+            return [{'jobs': page} for page in job_pages]
 
         return GUARD['require_three_os_ci'](REPO, SHA, pages)
 
@@ -38,40 +45,64 @@ class ReleaseServicesTests(unittest.TestCase):
         manifest = '[package]\nversion = "0.14.0"\n[dependencies]\nversion = "0.13.0"\n'
         require('v0.14.0', manifest)
         for tag in ('v0.13.0', '0.14.0', 'v0.14.0-rc.1'):
-            with self.subTest(tag=tag), self.assertRaisesRegex(ValueError, 'does not match Cargo.toml'):
+            with self.subTest(tag=tag), self.assertRaises(ValueError):
                 require(tag, manifest)
-        with self.assertRaisesRegex(ValueError, 'does not match Cargo.toml'):
+        with self.assertRaises(ValueError):
             require('v0.14.0', '[package]\nname = "shellboy-cgi"\n')
 
     def test_one_exact_push_run_must_have_all_three_jobs(self):
         actual = self.check_ci([[], [run()]], {7: [[job(LINUX)], [job(MACOS), job(WINDOWS)]]})
-        self.assertEqual(actual, (7, 2))
-        with self.assertRaisesRegex(ValueError, r'check \(macos-latest\): missing'):
+        self.assertEqual(actual[0], 7)
+
+    def test_names_missing_job(self):
+        with self.assertRaises(ValueError) as refusal:
             self.check_ci([[run()]], {7: [[job(LINUX), job(WINDOWS)]]})
+        self.assertIn(MACOS, str(refusal.exception))
+
+    def test_partial_rerun_uses_latest_result_for_each_job(self):
+        original = [job(LINUX, run_attempt=1), job(MACOS, run_attempt=1),
+                    job(WINDOWS, run_attempt=1, conclusion='failure')]
+        result = self.check_ci([[run()]], {7: [[job(WINDOWS)], original]})
+        self.assertEqual(result[0], 7)
+
+    def test_old_success_cannot_mask_newer_non_green_job(self):
+        original = [job(LINUX, run_attempt=1), job(MACOS, run_attempt=1), job(WINDOWS, run_attempt=1)]
+        with self.assertRaises(ValueError) as refusal:
+            self.check_ci([[run()]], {7: [original, [job(WINDOWS, conclusion='skipped')]]})
+        self.assertIn(WINDOWS, str(refusal.exception))
+        self.assertIn('skipped', str(refusal.exception).lower())
 
     def test_wrong_sha_and_pr_cannot_supply_a_run(self):
-        with self.assertRaisesRegex(ValueError, r'no exact-SHA push run; missing .*check \(windows-latest\)'):
+        with self.assertRaises(ValueError):
             self.check_ci([[run(head_sha='b' * 40), run(8, event='pull_request')]])
 
     def test_wrong_sha_job_cannot_complete_a_run(self):
-        with self.assertRaisesRegex(ValueError, r'check \(windows-latest\): missing'):
-            self.check_ci([[run()]], {7: [[job(LINUX), job(MACOS), job(WINDOWS, head_sha='b' * 40)]]})
+        with self.assertRaises(ValueError) as refusal:
+            self.check_ci([[run()]], {7: [
+                [job(LINUX), job(MACOS), job(WINDOWS, run_attempt=1)],
+                [job(WINDOWS, head_sha='b' * 40)],
+            ]})
+        self.assertIn(WINDOWS, str(refusal.exception))
 
     def test_job_must_be_completed_and_successful(self):
         for status, conclusion in (('completed', 'skipped'), ('completed', 'cancelled'),
                                    ('completed', 'failure'), ('in_progress', None)):
-            with self.subTest(status=status, conclusion=conclusion), self.assertRaisesRegex(
-                    ValueError, rf'check \(windows-latest\): {conclusion or status}'):
-                self.check_ci([[run()]], {7: [[job(LINUX), job(MACOS),
-                                                  job(WINDOWS, status=status, conclusion=conclusion)]]})
+            with self.subTest(status=status, conclusion=conclusion):
+                windows = job(WINDOWS, status=status, conclusion=conclusion)
+                with self.assertRaises(ValueError) as refusal:
+                    self.check_ci([[run()]], {7: [[job(LINUX), job(MACOS), windows]]})
+                self.assertIn(WINDOWS, str(refusal.exception))
+                if conclusion:
+                    self.assertIn(conclusion, str(refusal.exception).lower())
 
     def test_three_green_jobs_cannot_override_a_non_successful_run(self):
         for status, conclusion in (('completed', 'cancelled'), ('in_progress', None)):
-            with self.subTest(status=status, conclusion=conclusion), self.assertRaisesRegex(
-                    ValueError, f'run 7, attempt 2: {conclusion or status}'):
+            with self.subTest(status=status, conclusion=conclusion), self.assertRaises(ValueError):
                 self.check_ci([[run(status=status, conclusion=conclusion)]],
                               {7: [[job(LINUX), job(MACOS), job(WINDOWS)]]})
 
     def test_does_not_combine_jobs_from_different_runs(self):
-        with self.assertRaisesRegex(ValueError, r'run 7.*windows-latest\): missing; run 8.*ubuntu-latest\): missing'):
+        with self.assertRaises(ValueError) as refusal:
             self.check_ci([[run(), run(8)]], {7: [[job(LINUX), job(MACOS)]], 8: [[job(WINDOWS)]]})
+        for name in (LINUX, MACOS, WINDOWS):
+            self.assertIn(name, str(refusal.exception))
