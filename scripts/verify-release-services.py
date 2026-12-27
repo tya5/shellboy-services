@@ -29,17 +29,25 @@ def require_three_os_ci(repo, sha, pages=gh_pages):
             if run['head_sha'] != sha or run['event'] != 'push':
                 continue
             run_id, attempt = run['id'], run['run_attempt']
-            jobs = [job for page in pages(f'{actions}/runs/{run_id}/attempts/{attempt}/jobs?per_page=100')
-                    for job in page['jobs'] if job['head_sha'] == sha]
+            # Re-running failed jobs leaves untouched jobs in earlier attempts of this run.
+            jobs = [job for page in pages(f'{actions}/runs/{run_id}/jobs?filter=all&per_page=100')
+                    for job in page['jobs']]
             failures = []
             for name in REQUIRED_JOBS:
                 matches = [job for job in jobs if job['name'] == name]
                 if not matches:
                     failures.append(f'{name}: missing')
-                elif len(matches) != 1:
+                    continue
+                latest_attempt = max(job['run_attempt'] for job in matches)
+                latest = [job for job in matches if job['run_attempt'] == latest_attempt]
+                if len(latest) != 1:
                     failures.append(f'{name}: ambiguous')
-                elif matches[0]['status'] != 'completed' or matches[0]['conclusion'] != 'success':
-                    failures.append(f"{name}: {matches[0]['conclusion'] or matches[0]['status']}")
+                    continue
+                job = latest[0]
+                if job['head_sha'] != sha:
+                    failures.append(f'{name}: wrong commit')
+                elif job['status'] != 'completed' or job['conclusion'] != 'success':
+                    failures.append(f"{name}: {job['conclusion'] or job['status']}")
             if not failures and run['status'] == 'completed' and run['conclusion'] == 'success':
                 return run_id, attempt
             result = ', '.join([run['conclusion'] or run['status'], *failures])
