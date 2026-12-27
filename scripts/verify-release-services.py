@@ -29,8 +29,8 @@ def require_three_os_ci(repo, sha, pages=gh_pages):
             if run['head_sha'] != sha or run['event'] != 'push':
                 continue
             run_id, attempt = run['id'], run['run_attempt']
-            # Re-running failed jobs leaves untouched jobs in earlier attempts of this run.
-            jobs = [job for page in pages(f'{actions}/runs/{run_id}/jobs?filter=all&per_page=100')
+            # GitHub's attempt includes results retained from jobs that were not rerun.
+            jobs = [job for page in pages(f'{actions}/runs/{run_id}/attempts/{attempt}/jobs?per_page=100')
                     for job in page['jobs']]
             failures = []
             for name in REQUIRED_JOBS:
@@ -38,12 +38,10 @@ def require_three_os_ci(repo, sha, pages=gh_pages):
                 if not matches:
                     failures.append(f'{name}: missing')
                     continue
-                latest_attempt = max(job['run_attempt'] for job in matches)
-                latest = [job for job in matches if job['run_attempt'] == latest_attempt]
-                if len(latest) != 1:
+                if len(matches) != 1:
                     failures.append(f'{name}: ambiguous')
                     continue
-                job = latest[0]
+                job = matches[0]
                 if job['head_sha'] != sha:
                     failures.append(f'{name}: wrong commit')
                 elif job['status'] != 'completed' or job['conclusion'] != 'success':
