@@ -2,7 +2,7 @@
 from pathlib import Path
 import runpy
 import unittest
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import urlsplit
 
 GUARD = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'verify-release-services.py'))
 SHA = 'a' * 40
@@ -24,19 +24,14 @@ def job(name, **changes):
 class ReleaseServicesTests(unittest.TestCase):
     def check_ci(self, run_pages, jobs=None):
         def pages(endpoint):
-            url = urlsplit(endpoint)
-            path = url.path.split('/')
+            path = urlsplit(endpoint).path.split('/')
             if path[-1] == 'runs':
                 return [{'workflow_runs': page} for page in run_pages]
-            if path[-1] != 'jobs':
-                self.fail(f'Unexpected request: {endpoint}')
+            if path[-1] != 'jobs' or 'attempts' not in path:
+                self.fail(f'Expected a run attempt job read, got: {endpoint}')
             run_id = int(path[path.index('runs') + 1])
-            job_pages = (jobs or {})[run_id]
-            # Partial reruns need the run's full history, not just the rerun's jobs.
-            if 'attempts' in path or parse_qs(url.query).get('filter') != ['all']:
-                attempt = int(path[-2]) if 'attempts' in path else 2
-                job_pages = [[j for j in page if j['run_attempt'] == attempt] for page in job_pages]
-            return [{'jobs': page} for page in job_pages]
+            attempt = int(path[path.index('attempts') + 1])
+            return [{'jobs': page} for page in (jobs or {})[run_id, attempt]]
 
         return GUARD['require_three_os_ci'](REPO, SHA, pages)
 
@@ -51,26 +46,32 @@ class ReleaseServicesTests(unittest.TestCase):
             require('v0.14.0', '[package]\nname = "shellboy-cgi"\n')
 
     def test_one_exact_push_run_must_have_all_three_jobs(self):
-        actual = self.check_ci([[], [run()]], {7: [[job(LINUX)], [job(MACOS), job(WINDOWS)]]})
+        actual = self.check_ci([[], [run()]], {(7, 2): [[job(LINUX)], [job(MACOS), job(WINDOWS)]]})
         self.assertEqual(actual[0], 7)
 
     def test_names_missing_job(self):
         with self.assertRaises(ValueError) as refusal:
-            self.check_ci([[run()]], {7: [[job(LINUX), job(WINDOWS)]]})
+            self.check_ci([[run()]], {(7, 2): [[job(LINUX), job(WINDOWS)]]})
         self.assertIn(MACOS, str(refusal.exception))
 
-    def test_partial_rerun_uses_latest_result_for_each_job(self):
-        original = [job(LINUX, run_attempt=1), job(MACOS, run_attempt=1),
-                    job(WINDOWS, run_attempt=1, conclusion='failure')]
-        result = self.check_ci([[run()]], {7: [[job(WINDOWS)], original]})
-        self.assertEqual(result[0], 7)
-
-    def test_old_success_cannot_mask_newer_non_green_job(self):
-        original = [job(LINUX, run_attempt=1), job(MACOS, run_attempt=1), job(WINDOWS, run_attempt=1)]
+    def test_partial_rerun_includes_retained_job_results(self):
+        # Recorded shape: run 52128247064, attempt 2. Ubuntu and Windows retain
+        # their original start times, but GitHub lists them in attempt 2.
+        retained = [job(LINUX, started_at='2026-12-27T10:00:00Z'),
+                    job(WINDOWS, started_at='2026-12-27T10:00:00Z')]
+        cancelled_mac = job(MACOS, started_at='2026-12-27T11:00:00Z', conclusion='cancelled')
         with self.assertRaises(ValueError) as refusal:
-            self.check_ci([[run()]], {7: [original, [job(WINDOWS, conclusion='skipped')]]})
+            self.check_ci([[run(conclusion='cancelled')]], {(7, 2): [retained, [cancelled_mac]]})
+        for name in (LINUX, WINDOWS):
+            self.assertNotIn(name, str(refusal.exception))
+        self.assertIn(MACOS, str(refusal.exception))
+        rerun_mac = cancelled_mac | {'conclusion': 'success'}
+        self.assertEqual(self.check_ci([[run()]], {(7, 2): [retained, [rerun_mac]]})[0], 7)
+
+    def test_duplicate_required_job_refuses_the_attempt(self):
+        with self.assertRaises(ValueError) as refusal:
+            self.check_ci([[run()]], {(7, 2): [[job(LINUX), job(MACOS), job(WINDOWS), job(WINDOWS)]]})
         self.assertIn(WINDOWS, str(refusal.exception))
-        self.assertIn('skipped', str(refusal.exception).lower())
 
     def test_wrong_sha_and_pr_cannot_supply_a_run(self):
         with self.assertRaises(ValueError):
@@ -78,10 +79,7 @@ class ReleaseServicesTests(unittest.TestCase):
 
     def test_wrong_sha_job_cannot_complete_a_run(self):
         with self.assertRaises(ValueError) as refusal:
-            self.check_ci([[run()]], {7: [
-                [job(LINUX), job(MACOS), job(WINDOWS, run_attempt=1)],
-                [job(WINDOWS, head_sha='b' * 40)],
-            ]})
+            self.check_ci([[run()]], {(7, 2): [[job(LINUX), job(MACOS), job(WINDOWS, head_sha='b' * 40)]]})
         self.assertIn(WINDOWS, str(refusal.exception))
 
     def test_job_must_be_completed_and_successful(self):
@@ -90,7 +88,7 @@ class ReleaseServicesTests(unittest.TestCase):
             with self.subTest(status=status, conclusion=conclusion):
                 windows = job(WINDOWS, status=status, conclusion=conclusion)
                 with self.assertRaises(ValueError) as refusal:
-                    self.check_ci([[run()]], {7: [[job(LINUX), job(MACOS), windows]]})
+                    self.check_ci([[run()]], {(7, 2): [[job(LINUX), job(MACOS), windows]]})
                 self.assertIn(WINDOWS, str(refusal.exception))
                 if conclusion:
                     self.assertIn(conclusion, str(refusal.exception).lower())
@@ -99,10 +97,10 @@ class ReleaseServicesTests(unittest.TestCase):
         for status, conclusion in (('completed', 'cancelled'), ('in_progress', None)):
             with self.subTest(status=status, conclusion=conclusion), self.assertRaises(ValueError):
                 self.check_ci([[run(status=status, conclusion=conclusion)]],
-                              {7: [[job(LINUX), job(MACOS), job(WINDOWS)]]})
+                              {(7, 2): [[job(LINUX), job(MACOS), job(WINDOWS)]]})
 
     def test_does_not_combine_jobs_from_different_runs(self):
         with self.assertRaises(ValueError) as refusal:
-            self.check_ci([[run(), run(8)]], {7: [[job(LINUX), job(MACOS)]], 8: [[job(WINDOWS)]]})
+            self.check_ci([[run(), run(8)]], {(7, 2): [[job(LINUX), job(MACOS)]], (8, 2): [[job(WINDOWS)]]})
         for name in (LINUX, MACOS, WINDOWS):
             self.assertIn(name, str(refusal.exception))

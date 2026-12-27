@@ -1,5 +1,8 @@
 name: CI
-on: [push, pull_request]
+on:
+  push:
+    branches: [land/batch]
+  pull_request:
 permissions:
   contents: read
 env:
