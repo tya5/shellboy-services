@@ -160,6 +160,9 @@ class Agent:
         result(request, stopReason=stop_reason, **usage)
 
     def cancel(self, session):
+        if task_id := self.script.get("cycleEndsOnCancel"):
+            update(session, {"sessionUpdate": "async_task_state_update", "asyncTaskId": task_id,
+                             "state": "cancelled"})
         active = self.active.pop(session, None)
         if active is not None:
             for key, (pending, _) in list(self.permissions.items()):

@@ -57,9 +57,26 @@ impl ThreadSession {
     /// Reads between Turns until the agent closes its output or something
     /// needs Core. Cancellation-safe between frames.
     pub async fn read_idle(&mut self) -> io::Result<IdleSignal> {
-        // A handed cycle whose Turn ended before its prompt reached the agent
-        // is running with no prompt in flight: ask Core again (rule 5).
-        if self.agent.take_unowned_cycle() {
+        if matches!(
+            self.agent.cycle_owner(),
+            Some(super::super::CycleOwner::Draining(_))
+        ) {
+            if let Err(error) = self.agent.drain_cycle().await {
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut
+                        | io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::BrokenPipe
+                ) {
+                    return Ok(IdleSignal::Closed);
+                }
+                return Err(error);
+            }
+            if let Some(pending) = self.agent.background_change() {
+                return Ok(IdleSignal::Background(pending));
+            }
+        }
+        if self.agent.cycle_owner() == Some(super::super::CycleOwner::Unclaimed) {
             return Ok(IdleSignal::CycleStarted);
         }
         loop {
@@ -131,10 +148,7 @@ impl ThreadSession {
 
     /// Cancels a handed cycle that no prompt carried, keeping the pending set.
     fn cancel_unowned_cycle(&mut self) -> io::Result<()> {
-        if self.agent.take_unowned_cycle() {
-            self.agent.cancel_cycle()?;
-        }
-        Ok(())
+        self.agent.cancel_cycle()
     }
 
     pub async fn shutdown(self) -> io::Result<crate::acp_client::ChildExit> {
@@ -157,8 +171,12 @@ pub async fn turn(
     // interrupt cancels it (rule 6) and keeps the set; otherwise the idle lane
     // asks Core for it again.
     let interrupted = !matches!(cancel.try_recv(), Err(oneshot::error::TryRecvError::Empty));
-    if interrupted && let Some(session) = kept.as_mut() {
-        session.cancel_unowned_cycle()?;
+    if let Some(session) = kept.as_mut() {
+        if interrupted {
+            session.cancel_unowned_cycle()?;
+        } else {
+            session.agent.release_cycle();
+        }
     }
     Ok(kept)
 }
@@ -171,6 +189,16 @@ async fn turn_grant(
     cancel: &mut oneshot::Receiver<()>,
     inputs: &mut mpsc::Receiver<InputBatch>,
 ) -> io::Result<Option<ThreadSession>> {
+    let session = if let Some(mut session) = session {
+        if session.agent.drain_cycle().await.is_ok() {
+            Some(session)
+        } else {
+            session.shutdown().await?;
+            None
+        }
+    } else {
+        None
+    };
     let mut session = match session {
         Some(session) if session.exited() => {
             session.shutdown().await?;
@@ -519,6 +547,7 @@ async fn run_prompt(
             return Ok(None);
         }
     }
+    session.agent.claim_cycle();
     let result = drive_prompt(
         owner,
         &mut session.agent,

@@ -658,6 +658,21 @@ struct Active {
     approval: Option<PendingApproval>,
 }
 
+const CANCEL_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+struct Cycle {
+    id: String,
+    owner: CycleOwner,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CycleOwner {
+    Unclaimed,
+    Handed,
+    Turn,
+    Draining(tokio::time::Instant),
+}
+
 /// What an AIR async-task frame changed (Core #713).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Autonomous {
@@ -733,11 +748,8 @@ pub struct Agent {
     pending: VecDeque<HeldPrompt>,
     active: Option<Active>,
     approval_serial: u64,
-    autonomous_task: Option<String>,
+    cycle: Option<Cycle>,
     background: Background,
-    /// Core gave the running cycle to the next grant, which has not yet
-    /// carried it: no wake cycle began and no prompt reached the agent.
-    cycle_handed: bool,
     /// The one `_session/steering` request awaiting its reply.
     steer: Option<u64>,
     /// The latest `usage_update` pair of the running prompt (Core #745). It starts empty with
@@ -839,9 +851,8 @@ impl Agent {
                 pending: VecDeque::new(),
                 active: None,
                 approval_serial: 0,
-                autonomous_task: None,
+                cycle: None,
                 background: Background::default(),
-                cycle_handed: false,
                 context: None,
                 steer: None,
             },
@@ -856,8 +867,17 @@ impl Agent {
     }
 
     fn handle_idle_frame(&mut self, frame: &Value) -> io::Result<Option<Autonomous>> {
+        let draining = matches!(self.cycle_owner(), Some(CycleOwner::Draining(_)));
         if let Some(observed) = self.observe_autonomous(frame) {
             return Ok(observed);
+        }
+        if draining
+            && frame["method"] == "session/request_permission"
+            && frame["params"]["sessionId"] == self.session_id
+        {
+            return self
+                .permission_response(frame["id"].clone(), None)
+                .map(|()| None);
         }
         if !self.apply_config_update(frame)? {
             self.wire.refuse_request(frame)?;
@@ -886,8 +906,11 @@ impl Agent {
         let state = update["state"].as_str();
         Some(match kind {
             Some("async_task_spawned") => match update["taskType"].as_str() {
-                Some("turn") if self.autonomous_task.is_none() => {
-                    self.autonomous_task = Some(id.to_owned());
+                Some("turn") if self.cycle.is_none() => {
+                    self.cycle = Some(Cycle {
+                        id: id.to_owned(),
+                        owner: CycleOwner::Unclaimed,
+                    });
                     // Finished tasks present now are the ones this cycle was told about.
                     self.background.consume_finished();
                     eprintln!("ACP autonomous foreground work started");
@@ -899,9 +922,9 @@ impl Agent {
                 }
                 _ => None,
             },
-            _ if self.autonomous_task.as_deref() == Some(id) => match state {
+            _ if self.cycle.as_ref().is_some_and(|cycle| cycle.id == id) => match state {
                 Some(state @ ("completed" | "failed" | "cancelled")) => {
-                    self.autonomous_task = None;
+                    self.cycle = None;
                     self.background.remove_consumed();
                     eprintln!("ACP autonomous foreground work ended");
                     Some(Autonomous::CycleEnded(state.to_owned()))
@@ -965,27 +988,78 @@ impl Agent {
         }
     }
 
-    /// Cancels a cycle that no Turn will carry. No prompt is active.
-    pub(crate) fn cancel_cycle(&mut self) -> io::Result<()> {
+    fn cycle_owner(&self) -> Option<CycleOwner> {
+        self.cycle.as_ref().map(|cycle| cycle.owner)
+    }
+
+    fn claim_cycle(&mut self) {
+        if let Some(cycle) = &mut self.cycle
+            && matches!(cycle.owner, CycleOwner::Unclaimed | CycleOwner::Handed)
+        {
+            cycle.owner = CycleOwner::Turn;
+        }
+    }
+
+    pub(crate) fn hand_cycle(&mut self) {
+        if let Some(cycle) = &mut self.cycle {
+            cycle.owner = CycleOwner::Handed;
+        }
+    }
+
+    fn release_cycle(&mut self) {
+        if let Some(cycle) = &mut self.cycle
+            && matches!(cycle.owner, CycleOwner::Handed | CycleOwner::Turn)
+        {
+            cycle.owner = CycleOwner::Unclaimed;
+        }
+    }
+
+    fn send_cancel(&mut self) -> io::Result<()> {
         self.wire.send(json!({"jsonrpc":"2.0", "method":"session/cancel", "params":{"sessionId":self.session_id}}))
     }
 
-    /// Core gave the running cycle to the next grant (`started` or `turn_active`).
-    pub(crate) fn hand_cycle(&mut self) {
-        self.cycle_handed = true;
+    pub(crate) fn cancel_cycle(&mut self) -> io::Result<()> {
+        match self.cycle_owner() {
+            Some(CycleOwner::Draining(_)) | None => Ok(()),
+            Some(_) => {
+                self.send_cancel()?;
+                self.mark_cycle_draining();
+                Ok(())
+            }
+        }
     }
 
-    /// Takes back a handed cycle that is still running with no Turn carrying it.
-    pub(crate) fn take_unowned_cycle(&mut self) -> bool {
-        std::mem::take(&mut self.cycle_handed) && self.autonomous_task.is_some()
+    fn mark_cycle_draining(&mut self) {
+        if let Some(cycle) = &mut self.cycle
+            && !matches!(cycle.owner, CycleOwner::Draining(_))
+        {
+            cycle.owner = CycleOwner::Draining(tokio::time::Instant::now() + CANCEL_LIMIT);
+        }
+    }
+
+    async fn drain_cycle(&mut self) -> io::Result<()> {
+        while let Some(CycleOwner::Draining(deadline)) = self.cycle_owner() {
+            let frame = tokio::time::timeout_at(deadline, self.wire.receive())
+                .await
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::TimedOut, "ACP cancellation did not settle")
+                })??;
+            self.handle_idle_frame(&frame)?;
+        }
+        Ok(())
     }
 
     /// Drives the agent-started cycle as a Turn without sending a prompt.
     pub(crate) fn begin_cycle(&mut self) -> io::Result<()> {
-        if self.active.is_some() || self.autonomous_task.is_none() {
+        if self.active.is_some()
+            || !matches!(
+                self.cycle_owner(),
+                Some(CycleOwner::Handed | CycleOwner::Turn)
+            )
+        {
             return Err(invalid("No agent-started cycle to drive"));
         }
-        self.cycle_handed = false;
+        self.claim_cycle();
         // A steer of an earlier prompt is never this cycle's; its late reply is dropped.
         self.steer = None;
         self.active = Some(Active {
@@ -1202,11 +1276,14 @@ impl Agent {
             && matches!(self.wire.retire_unsent(id), SendDisposition::UnsentRetired)
         {
             active.phase = PromptPhase::CancelledBeforeSend;
+            self.cancel_cycle()?;
             return Ok(PromptCancellation::NotSent);
         }
         active.phase = PromptPhase::Cancelling;
-        self.wire.send(json!({"jsonrpc":"2.0", "method":"session/cancel", "params":{"sessionId":self.session_id}}))?;
-        if let Some(pending) = active.approval.take() {
+        let pending = active.approval.take();
+        self.send_cancel()?;
+        self.mark_cycle_draining();
+        if let Some(pending) = pending {
             self.permission_response(pending.id, None)?;
         }
         Ok(PromptCancellation::MayHaveRun)
@@ -1248,11 +1325,7 @@ impl Agent {
                 .active
                 .as_ref()
                 .ok_or_else(|| invalid("No active prompt"))?;
-            // A cancelled agent-started cycle has no prompt response to wait for;
-            // its remaining frames are read between Turns.
-            if active.phase == PromptPhase::CancelledBeforeSend
-                || (active.id.is_none() && active.phase == PromptPhase::Cancelling)
-            {
+            if active.phase == PromptPhase::CancelledBeforeSend {
                 self.active = None;
                 // Nothing ran to report a selection for.
                 return Ok(Event::Finished {
@@ -1278,8 +1351,6 @@ impl Agent {
                 return Ok(Event::Steered { injected });
             }
             if let Some(reply) = id.and_then(|id| response(&frame, id)) {
-                // The prompt reached the agent, so it carried any handed cycle.
-                self.cycle_handed = false;
                 if frame["jsonrpc"] == "2.0"
                     && frame.get("result").is_none()
                     && let Some(failure) = handler::FailureReason::from_agent_error(&frame["error"])
@@ -1301,6 +1372,10 @@ impl Agent {
                 });
             }
             match self.observe_autonomous(&frame) {
+                Some(Some(Autonomous::CycleStarted)) if running => {
+                    self.claim_cycle();
+                    continue;
+                }
                 // The agent-started cycle ends with its task; usage is unknown.
                 Some(Some(Autonomous::CycleEnded(state))) if id.is_none() => {
                     self.active = None;

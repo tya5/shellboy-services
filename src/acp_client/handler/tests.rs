@@ -2025,6 +2025,7 @@ async fn turn_active_cycle_belongs_to_the_prompted_turn() {
 async fn interrupted_wake_turn_keeps_pending_work_and_process() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let wake = Wake::new(json!({
+            "cycleEndsOnCancel":"cycle-1",
             "prompts":{"start":[task("bg-1", "shell"), chunk("started")], "again":[chunk("again")]},
             "afterPrompt":{"start":[task("cycle-1", "turn"), chunk("partial")]},
         }));
@@ -2223,6 +2224,7 @@ async fn interrupted_turn_cancels_its_handed_cycle() {
                 "core answer {core_answer}"
             );
             assert!(wake.owner.reports.lock().unwrap().is_empty());
+            assert_eq!(wake.texts("again"), ["again"], "core answer {core_answer}");
         }
     })
     .await
