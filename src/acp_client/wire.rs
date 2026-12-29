@@ -279,7 +279,7 @@ impl Wire {
 
     pub(super) async fn receive(&mut self) -> io::Result<Value> {
         if self.exited() {
-            self.begin_drain();
+            Self::begin_drain(&mut self.drain_until);
         }
         loop {
             if self.last_chunk && self.output.buffer().is_empty() {
@@ -308,19 +308,19 @@ impl Wire {
                 tokio::select! {
                     biased;
                     _ = self.joined.wait_for(|joined| *joined) => {
-                        self.begin_drain();
+                        Self::begin_drain(&mut self.drain_until);
                         continue;
                     }
                     written = self.input.write(bytes), if !bytes.is_empty() => {
                         let written = match written {
                             Ok(0) => {
                                 self.write_failure = Some(io::ErrorKind::WriteZero.into());
-                                self.begin_drain();
+                                Self::begin_drain(&mut self.drain_until);
                                 continue;
                             }
                             Err(error) if matches!(error.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof) => {
                                 self.write_failure = Some(error);
-                                self.begin_drain();
+                                Self::begin_drain(&mut self.drain_until);
                                 continue;
                             }
                             other => other?,
@@ -365,9 +365,8 @@ impl Wire {
         }
     }
 
-    fn begin_drain(&mut self) {
-        self.drain_until
-            .get_or_insert_with(|| tokio::time::Instant::now() + SHUTDOWN_GRACE);
+    fn begin_drain(drain_until: &mut Option<tokio::time::Instant>) {
+        drain_until.get_or_insert_with(|| tokio::time::Instant::now() + SHUTDOWN_GRACE);
     }
 
     fn drain_error(&mut self) -> io::Error {
