@@ -11,7 +11,12 @@ use std::{ffi::OsString, io, path::Path, process::Command};
 type Environment = Vec<(OsString, OsString)>;
 
 #[derive(Parser)]
-#[command(version, about)]
+#[command(
+    name = "shellboy-acp-client",
+    version,
+    about = "Run a Core-managed ACP agent command",
+    after_help = "Docs: https://github.com/tya5/shellboy-services/blob/main/docs/acp-client.md\nRepository: https://github.com/tya5/shellboy-services"
+)]
 struct Args {
     /// Matching Shellboy executable for the owner-launched relay.
     #[arg(long, default_value = "shellboy")]
