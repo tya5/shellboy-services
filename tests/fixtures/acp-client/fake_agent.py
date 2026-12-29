@@ -95,6 +95,7 @@ class Agent:
         self.sessions = {}
         self.efforts = {}
         self.active = {}
+        self.setter_on_cancel = None
         self.permissions = {}
         self.serial = 0
         self.initialized = False
@@ -160,6 +161,15 @@ class Agent:
         result(request, stopReason=stop_reason, **usage)
 
     def cancel(self, session):
+        if self.setter_on_cancel is not None:
+            request, order = self.setter_on_cancel
+            self.setter_on_cancel = None
+            audit({"setter_cancel_drained": order})
+            for boundary in order:
+                if boundary == "reply":
+                    result(request, configOptions=self.declarations(session))
+                else:
+                    self.finish_autonomous(session)
         if task_id := self.script.get("cycleEndsOnCancel"):
             update(session, {"sessionUpdate": "async_task_state_update", "asyncTaskId": task_id,
                              "state": "cancelled"})
@@ -351,6 +361,17 @@ class Agent:
                     # Exercise a run of ordinary ordered notifications before the reply.
                     for _ in range(257):
                         update(session, {"sessionUpdate": "config_option_update", "configOptions": self.declarations(session)})
+                if config == "model" and value == "fake-large" and self.script.get("cycleDuringSetter"):
+                    update(session, {"sessionUpdate": "async_task_spawned", "asyncTaskId": "autonomous-fixture",
+                                     "taskType": "turn"})
+                    update(session, {"sessionUpdate": "agent_message_chunk",
+                                     "content": {"type": "text", "text": "during setter"}})
+                    if order := self.script.get("setterBoundariesOnCancel"):
+                        self.setter_on_cancel = request, order
+                        return
+                    result(request, configOptions=self.declarations(session))
+                    self.finish_autonomous(session)
+                    return
                 result(request, configOptions=self.declarations(session))
         elif method == "_session/steering":
             # claude-agent-acp's `_session/steering`: {sessionId, prompt, _meta}.

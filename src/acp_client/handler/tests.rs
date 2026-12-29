@@ -2231,6 +2231,136 @@ async fn interrupted_turn_cancels_its_handed_cycle() {
     .unwrap();
 }
 
+#[tokio::test]
+async fn selection_settles_after_the_handed_follow_up() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        for refused in [false, true] {
+            let mut script = handed_cycle_script();
+            script["refuseSelection"] = json!(refused);
+            let wake = Wake::new(script);
+            let session = hand_to_prompted_turn(&wake).await;
+            let mut grant = wake.grant("next", Some("again"));
+            grant.model = Some("fake-large".into());
+            let (_keep, cancel) = oneshot::channel();
+            let kept = wake.turn(grant, Some(session), cancel).await.unwrap();
+            kept.shutdown().await.unwrap();
+            let outcome = if refused {
+                Outcome::Failed
+            } else {
+                Outcome::Completed
+            };
+            assert_eq!(
+                wake.owner.finishes.lock().unwrap().last(),
+                Some(&("next".into(), outcome))
+            );
+            assert_eq!(wake.methods("session/set_config_option"), 1);
+            assert_eq!(wake.methods("session/prompt"), if refused { 1 } else { 2 });
+            assert_eq!(
+                wake.texts("next"),
+                if refused {
+                    vec!["woken"]
+                } else {
+                    vec!["woken", "again"]
+                }
+            );
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_cycle_that_starts_during_the_setter_belongs_to_its_turn() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let wake =
+            Wake::new(json!({"cycleDuringSetter":true, "prompts":{"again":[chunk("again")]}}));
+        let mut grant = wake.grant("next", Some("again"));
+        grant.model = Some("fake-large".into());
+        let (_keep, cancel) = oneshot::channel();
+        wake.turn(grant, None, cancel)
+            .await
+            .unwrap()
+            .shutdown()
+            .await
+            .unwrap();
+        assert_eq!(wake.texts("next"), ["during setter", "again"]);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn stop_while_reading_the_follow_up_sends_neither_setter_nor_prompt() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let wake = Wake::new(handed_cycle_script());
+        let session = hand_to_prompted_turn(&wake).await;
+        let mut grant = wake.grant("stopped", Some("again"));
+        grant.model = Some("fake-large".into());
+        let kept = stop_at_cycle_append(&wake, grant, session).await;
+        let session = wake.prompt("again", "again", kept).await;
+        session.shutdown().await.unwrap();
+        assert_eq!(wake.methods("session/set_config_option"), 0);
+        assert_eq!(wake.methods("session/cancel"), 1);
+        assert_eq!(wake.methods("session/prompt"), 2);
+        assert_eq!(wake.texts("again"), ["again"]);
+    })
+    .await
+    .unwrap();
+}
+
+async fn stop_at_cycle_append(
+    wake: &Wake,
+    grant: TurnGrant,
+    session: runtime::ThreadSession,
+) -> Option<runtime::ThreadSession> {
+    let (observed, append_in_flight) = oneshot::channel();
+    let (release, receipt) = oneshot::channel();
+    *wake.owner.held_append.lock().unwrap() = Some((observed, receipt));
+    let (stop, cancel) = oneshot::channel();
+    let (kept, ()) = tokio::join!(wake.turn(grant, Some(session), cancel), async {
+        append_in_flight.await.unwrap();
+        stop.send(()).unwrap();
+        release.send(Ok(AppendReply::Accepted)).unwrap();
+    });
+    assert_eq!(
+        wake.owner.finishes.lock().unwrap().last(),
+        Some(&("stopped".into(), Outcome::Cancelled))
+    );
+    kept
+}
+
+#[tokio::test]
+async fn stop_after_the_setter_waits_for_both_boundaries_in_either_order() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        for order in [["cycle", "reply"], ["reply", "cycle"]] {
+            let wake = Wake::new(json!({
+                "cycleDuringSetter":true, "setterBoundariesOnCancel":order,
+                "prompts":{"start":[chunk("ready")], "again":[chunk("again")]},
+            }));
+            let session = wake.prompt("first", "start", None).await;
+            let mut stopped = wake.grant("stopped", Some("again"));
+            stopped.model = Some("fake-large".into());
+            let kept = stop_at_cycle_append(&wake, stopped, session).await;
+            let mut next = wake.grant("next", Some("again"));
+            next.model = Some("fake-large".into());
+            let (_keep, cancel) = oneshot::channel();
+            wake.turn(next, kept, cancel)
+                .await
+                .unwrap()
+                .shutdown()
+                .await
+                .unwrap();
+            assert_eq!(wake.methods("initialize"), 1);
+            assert_eq!(wake.methods("session/set_config_option"), 1);
+            assert_eq!(wake.methods("session/cancel"), 1);
+            assert_eq!(wake.methods("session/prompt"), 2);
+            assert_eq!(wake.texts("next"), ["again"]);
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[test]
 fn decodes_turn_trigger_and_start_answers() {
     let grant = |trigger: Option<&str>| {

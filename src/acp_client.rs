@@ -652,10 +652,20 @@ enum PromptCancellation {
 }
 
 struct Active {
-    /// The prompt request, or `None` for a cycle the agent started on its own.
-    id: Option<u64>,
+    exchange: Exchange,
     phase: PromptPhase,
     approval: Option<PendingApproval>,
+}
+
+enum Exchange {
+    Cycle,
+    Preparing {
+        prompt: HeldPrompt,
+        next_option: usize,
+        setter: Option<u64>,
+        refusal: Option<io::Error>,
+    },
+    Prompt(u64),
 }
 
 const CANCEL_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -1063,7 +1073,7 @@ impl Agent {
         // A steer of an earlier prompt is never this cycle's; its late reply is dropped.
         self.steer = None;
         self.active = Some(Active {
-            id: None,
+            exchange: Exchange::Cycle,
             phase: PromptPhase::Running,
             approval: None,
         });
@@ -1109,44 +1119,77 @@ impl Agent {
         Ok(true)
     }
 
-    async fn set_option(&mut self, config_id: &str, value: &str) -> io::Result<()> {
-        let id = self.wire.request(
-            "session/set_config_option",
-            json!({"sessionId":self.session_id,"configId":config_id,"value":value}),
-        )?;
-        loop {
-            let frame = self.wire.receive().await?;
-            if let Some(reply) = response(&frame, id) {
-                self.config_options = reply?["configOptions"]
-                    .as_array()
-                    .ok_or_else(|| invalid("Invalid agent option declaration"))?
-                    .clone();
-                return Ok(());
-            }
-            self.handle_idle_frame(&frame)?;
-        }
-    }
-
-    async fn request_selections(
-        &mut self,
-        model: Option<&str>,
-        effort: Option<&str>,
-    ) -> io::Result<()> {
-        for (category, chosen) in [("model", model), ("thought_level", effort)] {
-            let target = chosen.filter(|value| !value.is_empty()).or_else(|| {
+    fn selection_change(
+        &self,
+        prompt: &HeldPrompt,
+        index: usize,
+    ) -> io::Result<Option<(String, String)>> {
+        let (category, chosen) =
+            [("model", &prompt.model), ("thought_level", &prompt.effort)][index];
+        let target = chosen
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
                 select_option(&self.initial_options, category).map(|option| option.current)
             });
-            let Some(target) = target else { continue };
-            let option = select_option(&self.config_options, category)
-                .filter(|option| option.offers(target))
-                .ok_or_else(|| selection_refused(category, &self.config_options))?;
-            if option.current != target {
-                let (id, target) = (option.id.to_owned(), target.to_owned());
-                self.set_option(&id, &target)
-                    .await
-                    .map_err(|error| StartProblem::exchange(AgentStartStep::Option, error))?;
+        let Some(target) = target else {
+            return Ok(None);
+        };
+        let option = select_option(&self.config_options, category)
+            .filter(|option| option.offers(target))
+            .ok_or_else(|| selection_refused(category, &self.config_options))?;
+        Ok((option.current != target).then(|| (option.id.to_owned(), target.to_owned())))
+    }
+
+    fn accept_setter(&mut self, frame: &Value, id: u64) -> Option<io::Result<()>> {
+        response(frame, id).map(|reply| {
+            self.config_options = reply?["configOptions"]
+                .as_array()
+                .ok_or_else(|| invalid("Invalid agent option declaration"))?
+                .clone();
+            Ok(())
+        })
+    }
+
+    /// Advance only at the two exchange boundaries: the cycle ends, or the setter replies.
+    fn advance_preparation(&mut self) -> io::Result<()> {
+        let Some(mut active) = self.active.take() else {
+            return Ok(());
+        };
+        let Exchange::Preparing {
+            prompt,
+            next_option,
+            setter,
+            refusal,
+        } = &mut active.exchange
+        else {
+            self.active = Some(active);
+            return Ok(());
+        };
+        if setter.is_some() || self.cycle.is_some() || active.phase != PromptPhase::Running {
+            self.active = Some(active);
+            return Ok(());
+        }
+        if let Some(error) = refusal.take() {
+            return Err(error);
+        }
+        while *next_option < 2 {
+            let index = *next_option;
+            *next_option += 1;
+            if let Some((config_id, value)) = self.selection_change(prompt, index)? {
+                *setter = Some(
+                    self.wire
+                        .request(
+                            "session/set_config_option",
+                            json!({"sessionId":self.session_id,"configId":config_id,"value":value}),
+                        )
+                        .map_err(|error| StartProblem::exchange(AgentStartStep::Option, error))?,
+                );
+                self.active = Some(active);
+                return Ok(());
             }
         }
+        self.reserve_prompt(&prompt.text)?;
         Ok(())
     }
 
@@ -1185,16 +1228,33 @@ impl Agent {
         if self.active.is_some() {
             return Ok(false);
         }
-        let Some(HeldPrompt {
-            text,
-            model,
-            effort,
-        }) = self.pending.pop_front()
-        else {
+        let Some(prompt) = self.pending.pop_front() else {
             return Ok(false);
         };
-        self.request_selections(model.as_deref(), effort.as_deref())
-            .await?;
+        let changed = self.selection_change(&prompt, 0)?.is_some()
+            || self.selection_change(&prompt, 1)?.is_some();
+        if changed {
+            self.claim_cycle();
+            self.context = None;
+            self.steer = None;
+            self.active = Some(Active {
+                exchange: Exchange::Preparing {
+                    prompt,
+                    next_option: 0,
+                    setter: None,
+                    refusal: None,
+                },
+                phase: PromptPhase::Running,
+                approval: None,
+            });
+            self.advance_preparation()?;
+        } else {
+            self.reserve_prompt(&prompt.text)?;
+        }
+        Ok(true)
+    }
+
+    fn reserve_prompt(&mut self, text: &str) -> io::Result<()> {
         // A pair belongs to the prompt that reported it.
         self.context = None;
         let id = self
@@ -1222,11 +1282,11 @@ impl Agent {
         // A steer of an earlier prompt is never this one's; its late reply is dropped.
         self.steer = None;
         self.active = Some(Active {
-            id: Some(id),
+            exchange: Exchange::Prompt(id),
             phase: PromptPhase::Running,
             approval: None,
         });
-        Ok(true)
+        Ok(())
     }
 
     pub fn cancel(&mut self) -> io::Result<()> {
@@ -1244,11 +1304,10 @@ impl Agent {
         if self.steer.is_some() {
             return Err(invalid("A steer is already outstanding"));
         }
-        if !self
-            .active
-            .as_ref()
-            .is_some_and(|active| active.phase == PromptPhase::Running)
-        {
+        if !self.active.as_ref().is_some_and(|active| {
+            active.phase == PromptPhase::Running
+                && !matches!(active.exchange, Exchange::Preparing { .. })
+        }) {
             return Err(invalid("No running prompt to steer"));
         }
         let id = self.wire.request(
@@ -1272,11 +1331,25 @@ impl Agent {
             PromptPhase::Cancelling => return Ok(PromptCancellation::MayHaveRun),
             PromptPhase::Running => {}
         }
-        if let Some(id) = active.id
+        if let Exchange::Prompt(id) = active.exchange
             && matches!(self.wire.retire_unsent(id), SendDisposition::UnsentRetired)
         {
             active.phase = PromptPhase::CancelledBeforeSend;
             self.cancel_cycle()?;
+            return Ok(PromptCancellation::NotSent);
+        }
+        if let Exchange::Preparing { setter, .. } = &mut active.exchange {
+            if setter.is_some_and(|id| {
+                matches!(self.wire.retire_unsent(id), SendDisposition::UnsentRetired)
+            }) {
+                *setter = None;
+            }
+            active.phase = PromptPhase::Cancelling;
+            let pending = active.approval.take();
+            self.cancel_cycle()?;
+            if let Some(pending) = pending {
+                self.permission_response(pending.id, None)?;
+            }
             return Ok(PromptCancellation::NotSent);
         }
         active.phase = PromptPhase::Cancelling;
@@ -1336,12 +1409,57 @@ impl Agent {
                     },
                 });
             }
-            let id = active.id;
+            let (id, preparing, setter) = match &active.exchange {
+                Exchange::Cycle => (None, false, None),
+                Exchange::Preparing { setter, .. } => (None, true, *setter),
+                Exchange::Prompt(id) => (Some(*id), false, None),
+            };
+            if preparing
+                && active.phase == PromptPhase::Cancelling
+                && setter.is_none()
+                && self.cycle.is_none()
+            {
+                self.active = None;
+                return Ok(Event::Finished {
+                    reason: "cancelled".into(),
+                    observation: self.finish_observation(None),
+                });
+            }
             let running = active.phase == PromptPhase::Running;
             let frame = match id {
                 Some(id) => self.wire.receive_prompt(id).await?,
-                None => self.wire.receive().await?,
+                None => self.wire.receive().await.map_err(|error| {
+                    if preparing && running && setter.is_some() {
+                        StartProblem::exchange(AgentStartStep::Option, error)
+                    } else {
+                        error
+                    }
+                })?,
             };
+            if let Some(reply) = setter.and_then(|id| self.accept_setter(&frame, id)) {
+                if let Some(Active {
+                    exchange:
+                        Exchange::Preparing {
+                            setter, refusal, ..
+                        },
+                    ..
+                }) = &mut self.active
+                {
+                    *setter = None;
+                    if let Err(error) = reply {
+                        let error = StartProblem::exchange(AgentStartStep::Option, error);
+                        if running {
+                            *refusal = Some(error);
+                        } else if !start_problem(&error).is_some_and(|problem| {
+                            matches!(problem.reason, AgentStartCause::AgentError { .. })
+                        }) {
+                            return Err(error);
+                        }
+                    }
+                }
+                self.advance_preparation()?;
+                continue;
+            }
             if let Some(steer) = self.steer
                 && let Some(reply) = response(&frame, steer)
             {
@@ -1372,16 +1490,27 @@ impl Agent {
                 });
             }
             match self.observe_autonomous(&frame) {
-                Some(Some(Autonomous::CycleStarted)) if running => {
-                    self.claim_cycle();
+                Some(Some(Autonomous::CycleStarted)) => {
+                    if running {
+                        self.claim_cycle();
+                    } else if preparing {
+                        self.cancel_cycle()?;
+                    } else {
+                        self.mark_cycle_draining();
+                    }
                     continue;
                 }
                 // The agent-started cycle ends with its task; usage is unknown.
+                Some(Some(Autonomous::CycleEnded(_))) if preparing => {
+                    self.advance_preparation()?;
+                    continue;
+                }
                 Some(Some(Autonomous::CycleEnded(state))) if id.is_none() => {
                     self.active = None;
                     // A cancelled cycle follows a Stop or interrupt: outcome
                     // cancelled, as for an interrupted Turn, never failed.
                     let reason = match state.as_str() {
+                        _ if !running => "cancelled".to_owned(),
                         "completed" => "end_turn".to_owned(),
                         "cancelled" => "cancelled".to_owned(),
                         other => format!("cycle_{other}"),
@@ -1399,7 +1528,11 @@ impl Agent {
             }
             let params = &frame["params"];
             match frame["method"].as_str() {
-                Some("session/update") if params["sessionId"] == self.session_id && running => {
+                Some("session/update")
+                    if params["sessionId"] == self.session_id
+                        && running
+                        && (!preparing || self.cycle_owner() == Some(CycleOwner::Turn)) =>
+                {
                     if params["update"]["sessionUpdate"] == "usage_update" {
                         // Only the latest valid pair is kept; the finish carries it.
                         if let Some(pair) =
@@ -1413,7 +1546,10 @@ impl Agent {
                         return Ok(event);
                     }
                 }
-                Some("session/request_permission") if params["sessionId"] == self.session_id => {
+                Some("session/request_permission")
+                    if params["sessionId"] == self.session_id
+                        && (!preparing || self.cycle.is_some()) =>
+                {
                     if let Some(event) = self.permission(&frame)? {
                         return Ok(event);
                     }

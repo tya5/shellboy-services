@@ -177,11 +177,22 @@ next cycle starts, because that cycle is how the agent is told about it.
 - If a prompted Turn is already on its way (`turn_active`), the cycle's output
   belongs to that Turn, and the handler reads nothing until that grant
   arrives. That Turn is live, so the person sees Stop meanwhile.
-  If that Turn ends before its prompt reaches the agent, an interrupt or Stop
-  cancels the cycle and keeps the pending work; any other end (a refusal) asks
-  Core for a Turn again, so the follow-up still appears in a wake Turn. If the Run has ended, is stopping or waits for
-  recovery, the handler cancels the cycle and reports no pending work.
-- Stop and interrupts work as for any Turn. An interrupt cancels the cycle;
+  Without an option change the prompt goes out immediately. With a change, the
+  Turn reads the follow-up to its end, sets the option, then sends the prompt.
+  A refused setter leaves the follow-up's output in the Turn and sends no
+  prompt. A refusal before the Turn starts reading can re-offer the cycle to
+  Core. If the Run has ended, is stopping or waits for recovery, the handler
+  cancels the cycle and reports no pending work.
+- The Turn reads the same wire during the setter: its reply belongs to the
+  setter, and any cycle that starts during it belongs to the Turn. Stop sends
+  no prompt. It discards late cycle output and denies old permissions, then
+  waits for the cycle end and any already-written setter's reply, in either
+  order. A successful reply updates the session's confirmed options. If a
+  boundary is missing at the existing cancellation limit, or the pipe closes,
+  the process is retired and the next grant continues the saved session.
+- A direct-child exit ends an active read without waiting for descendants to
+  close stdout. A complete matching response already readable still settles
+  the Turn. Otherwise no prompt is replayed. An interrupt cancels the cycle;
   background work survives it and stays reported. A process exit ends the
   work. Claude Code ScheduleWakeup and cron jobs give no pending signal and are
   not carried across the end of a Turn; use `shellboy schedule` instead.

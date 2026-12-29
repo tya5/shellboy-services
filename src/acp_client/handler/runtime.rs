@@ -477,8 +477,28 @@ async fn run_prompt(
             session.agent.start_next().await
         } => Some(result),
     };
-    match start {
-        Some(Ok(true)) => {}
+    let failed = match start {
+        Some(Ok(true)) => {
+            session.agent.claim_cycle();
+            let result = drive_prompt(
+                owner,
+                &mut session.agent,
+                &grant.attempt_id,
+                inputs,
+                async {
+                    let _ = (&mut *cancel).await;
+                },
+            )
+            .await;
+            match result {
+                Err(error) if super::is_start_refusal(&error) => Some(Err(error)),
+                result => return settle(owner, &grant.attempt_id, session, result).await,
+            }
+        }
+        result => result,
+    };
+    match failed {
+        Some(Ok(true)) => unreachable!(),
         Some(Err(error))
             if error
                 .get_ref()
@@ -542,23 +562,12 @@ async fn run_prompt(
             ));
         }
         None => {
-            session.shutdown().await?;
-            refuse_turn(owner, &grant.attempt_id).await?;
-            return Ok(None);
+            session.cancel_unowned_cycle()?;
+            let pending = session.agent.pending_at_finish();
+            super::finish_cancelled(owner, &grant.attempt_id, pending).await?;
+            Ok(Some(session))
         }
     }
-    session.agent.claim_cycle();
-    let result = drive_prompt(
-        owner,
-        &mut session.agent,
-        &grant.attempt_id,
-        inputs,
-        async {
-            let _ = (&mut *cancel).await;
-        },
-    )
-    .await;
-    settle(owner, &grant.attempt_id, session, result).await
 }
 
 /// A Turn for a cycle the agent started: no prompt, no session update and no
@@ -598,7 +607,8 @@ async fn settle(
         // the handler when the Run ends.
         Ok((receipt, outcome))
             if (receipt == FinishReply::Reported && outcome == Outcome::Completed)
-                || session.agent.background_pending() =>
+                || session.agent.background_pending()
+                || outcome == Outcome::Cancelled && !session.exited() =>
         {
             Ok(Some(session))
         }
@@ -618,6 +628,14 @@ async fn settle(
                 };
                 let reason = problem.reported(observed_exit(&cleanup));
                 report_retired_start(owner, attempt, Some(reason), cleanup).await?;
+                return Ok(None);
+            }
+            if error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<super::CancelledWithoutBoundary>())
+            {
+                let reported = super::finish_cancelled(owner, attempt, false).await;
+                cleanup.and(reported)?;
                 return Ok(None);
             }
             cleanup?;

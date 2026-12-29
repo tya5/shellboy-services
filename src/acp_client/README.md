@@ -25,11 +25,16 @@ reading until Core answers `agent.turn.start`, and a `trigger: agent` grant
 then drives that cycle without a prompt. It discards other idle traffic except
 config metadata and refuses requests while idle. The idle owner retires the lane on the direct
 child's exit signal even if a descendant still holds stdout open. The lane
-remains occupied until cleanup joins. The bookends do not gate an active v1 prompt: the
-agent may merge the prompt into that cycle, whose output, permission requests,
-and matching prompt result then belong to the prompted Turn. This slice does
-not enable prompted ACP v2. The transport pumps both pipes,
-including queued prompt, cancellation, and approval frames, and emits neutral events. In
+remains occupied until cleanup joins. Active reads also wake on direct-child
+exit; a complete matching reply already readable still counts. The Turn driver
+reads its cycle's output and the matching prompt response from that same wire.
+Without an option change the prompt can merge with the cycle; with a change the
+Turn finishes reading the handed cycle before sending the setter. A setter
+matches only its response, and a cycle that starts during it goes to the same
+Turn. Stop discards the cancelled cycle's remaining output, refuses its pending
+permissions, and waits for the cycle end and any written setter's reply before
+reuse. An incomplete cancellation retires the child. The transport pumps both
+pipes, including queued prompt, cancellation, and approval frames. In
 ask mode the caller answers the exact approval ID through `answer_permission`.
 Allow mode selects an offered allow option; the transport never executes the
 requested tool or implements client terminal or file-system callbacks.
