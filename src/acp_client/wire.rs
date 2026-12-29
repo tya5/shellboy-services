@@ -252,7 +252,7 @@ impl Wire {
     }
 
     pub(super) async fn receive_prompt(&mut self, id: u64) -> io::Result<Value> {
-        match self.receive_frame(Some(id)).await {
+        match self.receive().await {
             Err(error)
                 if matches!(
                     error.kind(),
@@ -268,40 +268,43 @@ impl Wire {
     }
 
     pub(super) async fn receive(&mut self) -> io::Result<Value> {
-        self.receive_frame(None).await
-    }
-
-    async fn receive_frame(&mut self, prompt: Option<u64>) -> io::Result<Value> {
+        let mut exited = self.exited();
         loop {
-            // Both operations are cancellation-safe; commit each completed partial I/O
-            // before yielding. A full stdin pipe must not stop us draining stdout.
-            let bytes = self
-                .outgoing
-                .front()
-                .map_or(&[][..], |frame| &frame.bytes[self.sent..]);
-            let unsent = prompt.is_some_and(|id| {
-                self.outgoing.iter().enumerate().any(|(index, frame)| {
-                    frame.request == Some(id) && (index != 0 || self.sent == 0)
-                })
-            });
-            let chunk = tokio::select! {
-                biased;
-                _ = self.joined.wait_for(|joined| *joined), if unsent => {
-                    return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+            // Once the child is gone, read only bytes already available. A
+            // descendant still holding stdout must not keep the Turn alive.
+            let chunk = if exited {
+                tokio::select! {
+                    biased;
+                    chunk = self.output.fill_buf() => chunk?,
+                    () = std::future::ready(()) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
                 }
-                written = self.input.write(bytes), if !bytes.is_empty() => {
-                    let written = written?;
-                    if written == 0 {
-                        return Err(io::Error::new(io::ErrorKind::WriteZero, "Agent closed stdin"));
+            } else {
+                // Both I/O operations are cancellation-safe. A full stdin pipe
+                // must not stop us draining stdout.
+                let bytes = self
+                    .outgoing
+                    .front()
+                    .map_or(&[][..], |frame| &frame.bytes[self.sent..]);
+                tokio::select! {
+                    biased;
+                    _ = self.joined.wait_for(|joined| *joined) => {
+                        exited = true;
+                        continue;
                     }
-                    self.sent += written;
-                    if written == bytes.len() {
-                        self.queued_bytes -= self.outgoing.pop_front().expect("written frame").bytes.len();
-                        self.sent = 0;
+                    written = self.input.write(bytes), if !bytes.is_empty() => {
+                        let written = written?;
+                        if written == 0 {
+                            return Err(io::Error::new(io::ErrorKind::WriteZero, "Agent closed stdin"));
+                        }
+                        self.sent += written;
+                        if written == bytes.len() {
+                            self.queued_bytes -= self.outgoing.pop_front().expect("written frame").bytes.len();
+                            self.sent = 0;
+                        }
+                        continue;
                     }
-                    continue;
+                    chunk = self.output.fill_buf() => chunk?,
                 }
-                chunk = self.output.fill_buf() => chunk?,
             };
             if chunk.is_empty() {
                 return Err(io::Error::new(

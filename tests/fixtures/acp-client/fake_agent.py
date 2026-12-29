@@ -83,6 +83,13 @@ def read_script(path):
 
 
 class Agent:
+    def hold_stdout(self, port):
+        import subprocess
+        # The descendant inherits stdout and releases it only when the test closes the gate.
+        subprocess.Popen([sys.executable, "-c",
+            "import socket, sys; s = socket.create_connection(('127.0.0.1', int(sys.argv[1])), 20); s.settimeout(25); s.recv(1)",
+            str(port)], stdin=subprocess.DEVNULL, stdout=sys.stdout)
+
     def __init__(self, script):
         self.script = script
         self.sessions = {}
@@ -131,6 +138,8 @@ class Agent:
                 })
                 return
             elif "exit" in step:
+                if port := self.script.get("holdStdoutOnPromptExit"):
+                    self.hold_stdout(port)
                 sys.exit(37)
             elif "prompt_error" in step:
                 body = step["prompt_error"]
@@ -216,11 +225,7 @@ class Agent:
                 assert frame["error"]["code"] == -32601
                 audit({"refused_request": request})
                 if port := self.script.get("holdStdoutAfterRefusal"):
-                    import subprocess
-                    # The descendant inherits stdout and releases it only when the test closes the gate.
-                    subprocess.Popen([sys.executable, "-c",
-                        "import socket, sys; s = socket.create_connection(('127.0.0.1', int(sys.argv[1])), 20); s.settimeout(25); s.recv(1)",
-                        str(port)], stdin=subprocess.DEVNULL, stdout=sys.stdout)
+                    self.hold_stdout(port)
                 sys.exit(0)
             elif request == "joined-permission":
                 assert frame["result"]["outcome"]["outcome"] == "cancelled"
@@ -415,6 +420,8 @@ class Agent:
                 self.after_prompt(session, text)
             if self.script.get("exitAfterPrompt") == text:
                 audit({"exit_after_prompt": text})
+                if port := self.script.get("holdStdoutOnPromptExit"):
+                    self.hold_stdout(port)
                 sys.exit(0)
         else:
             error(request, -32601, "Unknown method")

@@ -984,6 +984,55 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
+    async fn active_child_exit_settles_from_available_frames_while_stdout_is_held() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            for terminal in [false, true] {
+                let gate = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let mut fixture = ServingFixture::new();
+                let mut steps = vec![json!({"thread_identity":true})];
+                if !terminal {
+                    steps.push(json!({"exit":true}));
+                }
+                let config = fixture.config(json!({
+                    "holdStdoutOnPromptExit": gate.local_addr().unwrap().port(),
+                    "exitAfterPrompt": "leave", "prompts": {"leave": steps},
+                }));
+                let owner = fixture.owner.clone();
+                let (release, hold) = oneshot::channel();
+                owner.release.lock().await.push_back(hold);
+                let handler = run_with_session_budget(owner.clone(), config, 1, || {});
+                let drive = async {
+                    fixture.grant("A", "drain-active", "leave", None, None);
+                    let (held_stdout, _) = gate.accept().await.unwrap();
+                    let (mut appended, mut retired) = (false, false);
+                    while !appended || !retired {
+                        match next_lifecycle_event(&mut fixture.seen).await {
+                            Event::LiveAppend(id) if id == "drain-active" => appended = true,
+                            Event::ProcessRetired(id) if id == "active" => retired = true,
+                            event => panic!("unexpected event before releasing append: {event:?}"),
+                        }
+                    }
+                    release.send(()).unwrap();
+                    let expected = if terminal {
+                        Outcome::Completed
+                    } else {
+                        Outcome::Failed
+                    };
+                    fixture.finish("drain-active", expected, None).await;
+                    fixture.stop();
+                    held_stdout
+                };
+                let (result, held_stdout) = tokio::join!(handler, drive);
+                result.unwrap();
+                drop(held_stdout);
+                owner.relay.shutdown().await.unwrap();
+            }
+        })
+        .await
+        .expect("active child exit must settle without descendant EOF");
+    }
+
+    #[tokio::test]
     async fn cancelled_attempt_reaps_the_unadopted_child_before_the_next_grant() {
         tokio::time::timeout(Duration::from_secs(20), async {
             let mut fixture = ServingFixture::new();
