@@ -21,6 +21,8 @@ struct ShutdownIo {
     output: BufReader<ChildStdout>,
     outgoing: VecDeque<Outgoing>,
     sent: usize,
+    write_failure: Option<io::Error>,
+    drained: bool,
 }
 
 struct Outgoing {
@@ -162,6 +164,8 @@ impl Wire {
             outgoing: VecDeque::new(),
             queued_bytes: 0,
             sent: 0,
+            write_failure: None,
+            drained: false,
         })
     }
 
@@ -251,6 +255,10 @@ impl Wire {
         *self.joined.borrow()
     }
 
+    pub(super) fn reusable(&self) -> bool {
+        !self.exited() && self.write_failure.is_none() && !self.drained
+    }
+
     pub(super) async fn receive_prompt(&mut self, id: u64) -> io::Result<Value> {
         match self.receive().await {
             Err(error)
@@ -272,11 +280,20 @@ impl Wire {
         loop {
             // Once the child is gone, read only bytes already available. A
             // descendant still holding stdout must not keep the Turn alive.
-            let chunk = if exited {
+            let chunk = if exited || self.write_failure.is_some() {
                 tokio::select! {
                     biased;
-                    chunk = self.output.fill_buf() => chunk?,
-                    () = std::future::ready(()) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+                    chunk = self.output.fill_buf() => match chunk {
+                        Ok(chunk) if !chunk.is_empty() => chunk,
+                        other => {
+                            self.drained = true;
+                            return Err(self.write_failure.take().unwrap_or_else(|| other.err().unwrap_or_else(|| io::ErrorKind::UnexpectedEof.into())));
+                        },
+                    },
+                    () = std::future::ready(()) => {
+                        self.drained = true;
+                        return Err(self.write_failure.take().unwrap_or_else(|| io::ErrorKind::UnexpectedEof.into()));
+                    },
                 }
             } else {
                 // Both I/O operations are cancellation-safe. A full stdin pipe
@@ -292,10 +309,17 @@ impl Wire {
                         continue;
                     }
                     written = self.input.write(bytes), if !bytes.is_empty() => {
-                        let written = written?;
-                        if written == 0 {
-                            return Err(io::Error::new(io::ErrorKind::WriteZero, "Agent closed stdin"));
-                        }
+                        let written = match written {
+                            Ok(0) => {
+                                self.write_failure = Some(io::ErrorKind::WriteZero.into());
+                                continue;
+                            }
+                            Err(error) if matches!(error.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof) => {
+                                self.write_failure = Some(error);
+                                continue;
+                            }
+                            other => other?,
+                        };
                         self.sent += written;
                         if written == bytes.len() {
                             self.queued_bytes -= self.outgoing.pop_front().expect("written frame").bytes.len();
@@ -307,6 +331,7 @@ impl Wire {
                 }
             };
             if chunk.is_empty() {
+                self.drained = true;
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "Agent closed stdout",

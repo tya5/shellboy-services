@@ -31,9 +31,9 @@ reads its cycle's output and the matching prompt response from that same wire.
 Without an option change the prompt can merge with the cycle; with a change the
 Turn finishes reading the handed cycle before sending the setter. A setter
 matches only its response, and a cycle that starts during it goes to the same
-Turn. Stop discards the cancelled cycle's remaining output, refuses its pending
-permissions, and waits for the cycle end and any written setter's reply before
-reuse. An incomplete cancellation retires the child. The transport pumps both
+Turn. A prompt response does not release a cycle owned by that Turn. Stop
+discards remaining cycle output, refuses its pending permissions, and waits
+for the cycle end and any written request's matching reply before reuse. An incomplete cancellation retires the child. The transport pumps both
 pipes, including queued prompt, cancellation, and approval frames. In
 ask mode the caller answers the exact approval ID through `answer_permission`.
 Allow mode selects an offered allow option; the transport never executes the

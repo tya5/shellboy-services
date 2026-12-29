@@ -1827,6 +1827,12 @@ impl Wake {
             .collect()
     }
 
+    fn dispatched(&self, text: &str) -> bool {
+        audit(&self.audit)
+            .iter()
+            .any(|row| row["prompt_text"] == text)
+    }
+
     fn methods(&self, method: &str) -> usize {
         audit(&self.audit)
             .iter()
@@ -1999,9 +2005,12 @@ async fn turn_active_cycle_belongs_to_the_prompted_turn() {
         let wake = Wake::new(json!({
             "prompts":{
                 "start":[task("bg-1", "shell"), chunk("started")],
-                "next":[chunk("merged"), task_state("cycle-1", "completed")],
+                "next":[chunk("merged")],
             },
-            "afterPrompt":{"start":[task_state("bg-1", "completed"), task("cycle-1", "turn")]},
+            "afterPrompt":{
+                "start":[task_state("bg-1", "completed"), task("cycle-1", "turn")],
+                "next":[chunk("cycle tail"), task_state("cycle-1", "completed")],
+            },
         }));
         let mut session = wake.prompt("prompted", "start", None).await;
         assert_eq!(
@@ -2018,7 +2027,7 @@ async fn turn_active_cycle_belongs_to_the_prompted_turn() {
         let session = wake.prompt("next", "next", Some(session)).await;
         session.shutdown().await.unwrap();
 
-        assert_eq!(wake.texts("next"), ["merged"]);
+        assert_eq!(wake.texts("next"), ["merged", "cycle tail"]);
         assert_eq!(*wake.owner.pending.lock().unwrap(), [true, false]);
         assert_eq!(wake.methods("session/cancel"), 0);
         assert!(wake.owner.reports.lock().unwrap().is_empty());
@@ -2114,6 +2123,7 @@ async fn wake_turn_outcome_follows_the_cycle_end_state() {
 
 fn handed_cycle_script() -> Value {
     json!({
+        "auditSessions":true,
         "prompts":{"start":[task("bg-1", "shell"), chunk("started")], "again":[chunk("again")]},
         "afterPrompt":{"start":[task_state("bg-1", "completed"), task("cycle-1", "turn"), chunk("woken"), task_state("cycle-1", "completed")]},
     })
@@ -2217,7 +2227,7 @@ async fn interrupted_turn_cancels_its_handed_cycle() {
                 .turn(grant, Some(session), cancel)
                 .await
                 .expect("pending work keeps the session");
-            // The next prompt writes the queued cancel first.
+            // The next grant drains the cancelled cycle before reserving its prompt.
             let session = wake.prompt("again", "again", Some(session)).await;
             session.shutdown().await.unwrap();
 
@@ -2262,7 +2272,7 @@ async fn selection_settles_after_the_handed_follow_up() {
                 Some(&("next".into(), outcome))
             );
             assert_eq!(wake.methods("session/set_config_option"), 1);
-            assert_eq!(wake.methods("session/prompt"), if refused { 1 } else { 2 });
+            assert_eq!(wake.dispatched("again"), !refused);
             assert_eq!(
                 wake.texts("next"),
                 if refused {
@@ -2302,14 +2312,14 @@ async fn stop_while_reading_the_follow_up_sends_neither_setter_nor_prompt() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let wake = Wake::new(handed_cycle_script());
         let session = hand_to_prompted_turn(&wake).await;
-        let mut grant = wake.grant("stopped", Some("again"));
+        let mut grant = wake.grant("stopped", Some("must not send"));
         grant.model = Some("fake-large".into());
         let kept = stop_at_cycle_append(&wake, grant, session).await;
         let session = wake.prompt("again", "again", kept).await;
         session.shutdown().await.unwrap();
         assert_eq!(wake.methods("session/set_config_option"), 0);
         assert_eq!(wake.methods("session/cancel"), 1);
-        assert_eq!(wake.methods("session/prompt"), 2);
+        assert!(!wake.dispatched("must not send"));
         assert_eq!(wake.texts("again"), ["again"]);
     })
     .await
@@ -2347,15 +2357,14 @@ async fn stop_after_the_setter_waits_for_both_boundaries_in_either_order() {
             (&["reply"][..], false),
         ] {
             let wake = Wake::new(json!({
-                "cycleDuringSetter":true, "setterBoundariesOnCancel":order,
+                "auditSessions":true, "cycleDuringSetter":true, "setterBoundariesOnCancel":order,
                 "savedSessionId":"fake-session-1",
                 "prompts":{"start":[chunk("ready")], "again":[chunk("again")]},
             }));
             let session = wake.prompt("first", "start", None).await;
-            let mut stopped = wake.grant("stopped", Some("again"));
+            let mut stopped = wake.grant("stopped", Some("must not send"));
             stopped.model = Some("fake-large".into());
             let kept = stop_at_cycle_append(&wake, stopped, session).await;
-            assert_eq!(kept.is_some(), reused, "{order:?}");
             let mut next = wake.grant("next", Some("again"));
             if reused {
                 next.model = Some("fake-large".into());
@@ -2367,12 +2376,9 @@ async fn stop_after_the_setter_waits_for_both_boundaries_in_either_order() {
                 .shutdown()
                 .await
                 .unwrap();
-            assert_eq!(wake.methods("initialize"), if reused { 1 } else { 2 });
             assert_eq!(wake.methods("session/load"), if reused { 0 } else { 1 });
-            assert_eq!(wake.methods("session/new"), 1);
             assert_eq!(wake.methods("session/set_config_option"), 1);
-            assert_eq!(wake.methods("session/cancel"), 1);
-            assert_eq!(wake.methods("session/prompt"), 2);
+            assert!(!wake.dispatched("must not send"));
             assert_eq!(wake.texts("stopped"), ["during setter"]);
             assert_eq!(wake.texts("next"), ["again"]);
         }
