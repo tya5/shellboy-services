@@ -1464,6 +1464,8 @@ impl Agent {
                     }
                 }
                 self.advance_preparation()?;
+                // Let Stop retire a newly reserved write before pumping the pipe again.
+                tokio::task::yield_now().await;
                 continue;
             }
             if let Some(steer) = self.steer
@@ -1509,6 +1511,7 @@ impl Agent {
                 // The agent-started cycle ends with its task; usage is unknown.
                 Some(Some(Autonomous::CycleEnded(_))) if preparing => {
                     self.advance_preparation()?;
+                    tokio::task::yield_now().await;
                     continue;
                 }
                 Some(Some(Autonomous::CycleEnded(state))) if id.is_none() => {
