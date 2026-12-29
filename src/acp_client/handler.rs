@@ -1078,7 +1078,7 @@ async fn cancel_and_settle(agent: &mut Agent) -> io::Result<FinishObservation> {
     // owns the session and must join its child before returning. A steer reply
     // already on the wire is not the prompt's reply, so it is skipped: its batch
     // is never acknowledged and stays held for the next Turn.
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(super::CANCEL_LIMIT, async {
         loop {
             match agent.next_event().await.map_err(prompt_response_error)? {
                 Event::Finished { observation, .. } | Event::Refused { observation, .. } => {
