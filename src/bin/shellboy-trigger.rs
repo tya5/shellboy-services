@@ -245,11 +245,13 @@ async fn fresh_operation(shellboy: Command, data_dir: &Path) -> io::Result<Strin
     let mut command = core(shellboy, data_dir);
     command.args(["status", "--limit", "1"]);
     let reply = exchange(command, "").await?;
-    let epoch = reply
+    let Some(epoch) = reply
         .result()
         .and_then(|result| result["operation_epoch"].as_str())
         .filter(|epoch| !epoch.is_empty())
-        .ok_or(reply.failure)?;
+    else {
+        return Err(reply.failure);
+    };
     let mut nonce = [0u8; 16];
     getrandom::fill(&mut nonce)
         .map_err(|_| io::Error::other("Cannot create trigger operation ID"))?;
