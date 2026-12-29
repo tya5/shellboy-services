@@ -859,6 +859,41 @@ async fn refuse_turn_with_reason(
     }
 }
 
+async fn finish_cancelled(
+    owner: &impl HandlerClient,
+    attempt: &str,
+    background_pending: bool,
+) -> io::Result<()> {
+    let observation = FinishObservation {
+        background_pending,
+        ..FinishObservation::default()
+    };
+    match owner
+        .finish(None, attempt, Outcome::Cancelled, None, observation)
+        .await?
+    {
+        FinishReply::Reported => Ok(()),
+        FinishReply::Cancelled { attempt_id } if attempt_id == attempt => Ok(()),
+        _ => Err(io::Error::other("Wrong cancelled attempt")),
+    }
+}
+
+fn is_start_refusal(error: &io::Error) -> bool {
+    super::start_problem(error).is_some()
+        || error
+            .get_ref()
+            .is_some_and(|cause| cause.is::<super::SelectionRefused>())
+}
+
+#[derive(Debug)]
+struct CancelledWithoutBoundary;
+impl std::fmt::Display for CancelledWithoutBoundary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ACP cancellation did not settle")
+    }
+}
+impl std::error::Error for CancelledWithoutBoundary {}
+
 #[derive(Debug)]
 struct MissingPromptTerminal;
 
@@ -870,9 +905,10 @@ impl std::fmt::Display for MissingPromptTerminal {
 impl std::error::Error for MissingPromptTerminal {}
 
 fn prompt_response_error(error: io::Error) -> io::Error {
-    if error
-        .get_ref()
-        .is_some_and(|cause| cause.is::<super::wire::UnsentPrompt>())
+    if is_start_refusal(&error)
+        || error
+            .get_ref()
+            .is_some_and(|cause| cause.is::<super::wire::UnsentPrompt>())
     {
         error
     } else {
@@ -942,53 +978,61 @@ async fn drive_prompt(
                 }
                 continue;
             }
-            event = agent.next_event() => event.map_err(prompt_response_error)?,
+            event = agent.next_event() => event,
         };
+        let mut start_refusal = None;
         let mut end = None;
         let mut joined = None;
         let updates: Vec<Update> = match event {
-            Event::Steered { injected } => {
-                let (message_ids, settled) = steering
-                    .take()
-                    .ok_or_else(|| io::Error::other("Steer reply without a steer"))?;
-                if !injected {
-                    let _ = settled.send(false);
+            Err(error) if is_start_refusal(&error) => {
+                start_refusal = Some(error);
+                tools.flush()
+            }
+            Err(error) => return Err(prompt_response_error(error)),
+            Ok(event) => match event {
+                Event::Steered { injected } => {
+                    let (message_ids, settled) = steering
+                        .take()
+                        .ok_or_else(|| io::Error::other("Steer reply without a steer"))?;
+                    if !injected {
+                        let _ = settled.send(false);
+                        continue;
+                    }
+                    // Acknowledged only after the steer returned `injected`, in the
+                    // ordered append lane, so Core records the join after the text before it.
+                    joined = Some(settled);
+                    vec![Update::Input { message_ids }]
+                }
+                Event::Finished {
+                    reason,
+                    observation,
+                } => {
+                    let failure = FailureReason::from_stop(&reason);
+                    end = Some((reason, failure, observation));
+                    tools.flush()
+                }
+                Event::Refused {
+                    failure,
+                    observation,
+                } => {
+                    end = Some(("refused".into(), Some(failure), observation));
+                    tools.flush()
+                }
+                Event::TextDelta(delta) => vec![Update::Text { delta }],
+                Event::ToolCall(tool) | Event::ToolProgress(tool) | Event::ToolResult(tool) => {
+                    tools.observe(tool).into_iter().flatten().collect()
+                }
+                Event::Approval {
+                    id,
+                    automated: None,
+                    ..
+                } => {
+                    // Core has not granted this permission. Deny the exact ACP request.
+                    agent.answer_permission(id, None)?;
                     continue;
                 }
-                // Acknowledged only after the steer returned `injected`, in the
-                // ordered append lane, so Core records the join after the text before it.
-                joined = Some(settled);
-                vec![Update::Input { message_ids }]
-            }
-            Event::Finished {
-                reason,
-                observation,
-            } => {
-                let failure = FailureReason::from_stop(&reason);
-                end = Some((reason, failure, observation));
-                tools.flush()
-            }
-            Event::Refused {
-                failure,
-                observation,
-            } => {
-                end = Some(("refused".into(), Some(failure), observation));
-                tools.flush()
-            }
-            Event::TextDelta(delta) => vec![Update::Text { delta }],
-            Event::ToolCall(tool) | Event::ToolProgress(tool) | Event::ToolResult(tool) => {
-                tools.observe(tool).into_iter().flatten().collect()
-            }
-            Event::Approval {
-                id,
-                automated: None,
-                ..
-            } => {
-                // Core has not granted this permission. Deny the exact ACP request.
-                agent.answer_permission(id, None)?;
-                continue;
-            }
-            _ => continue,
+                _ => continue,
+            },
         };
         for update in updates {
             let mut append = std::pin::pin!(owner.append(None, attempt, update));
@@ -1036,6 +1080,9 @@ async fn drive_prompt(
         if let Some(settled) = joined {
             let _ = settled.send(true);
         }
+        if let Some(error) = start_refusal {
+            return Err(error);
+        }
         if let Some(end) = end {
             break end;
         }
@@ -1078,7 +1125,7 @@ async fn cancel_and_settle(agent: &mut Agent) -> io::Result<FinishObservation> {
     // owns the session and must join its child before returning. A steer reply
     // already on the wire is not the prompt's reply, so it is skipped: its batch
     // is never acknowledged and stays held for the next Turn.
-    tokio::time::timeout(super::CANCEL_LIMIT, async {
+    let result = tokio::time::timeout(super::CANCEL_LIMIT, async {
         loop {
             match agent.next_event().await.map_err(prompt_response_error)? {
                 Event::Finished { observation, .. } | Event::Refused { observation, .. } => {
@@ -1089,8 +1136,11 @@ async fn cancel_and_settle(agent: &mut Agent) -> io::Result<FinishObservation> {
             }
         }
     })
-    .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "ACP cancellation did not settle"))?
+    .await;
+    match result {
+        Ok(Ok(observation)) => Ok(observation),
+        Ok(Err(_)) | Err(_) => Err(io::Error::other(CancelledWithoutBoundary)),
+    }
 }
 
 /// The one owner of per-call state, keyed by ACP `toolCallId`. `tool_call`,
