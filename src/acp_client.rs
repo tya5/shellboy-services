@@ -135,6 +135,16 @@ fn start_problem(error: &io::Error) -> Option<&StartProblem> {
     error.get_ref()?.downcast_ref()
 }
 
+fn observed_exit(disposition: &io::Result<ChildExit>) -> Option<ChildExit> {
+    match disposition {
+        Ok(exit) => Some(*exit),
+        Err(error) => error
+            .get_ref()?
+            .downcast_ref::<wire::RetirementFailed>()
+            .map(|failure| failure.exit),
+    }
+}
+
 #[derive(Debug)]
 struct StartupFailure {
     cause: io::Error,
@@ -1077,8 +1087,15 @@ impl Agent {
         model: Option<String>,
         effort: Option<String>,
     ) -> io::Result<()> {
-        if text.len() > MAX_PROMPT_BYTES || self.pending.len() >= MAX_PENDING {
-            return Err(invalid("Agent prompt queue limit exceeded"));
+        if self.pending.len() >= MAX_PENDING {
+            return Err(invalid("Agent prompt queue is full"));
+        }
+        if text.len() > MAX_PROMPT_BYTES {
+            return Err(StartProblem::new_error(
+                io::ErrorKind::InvalidData,
+                AgentStartStep::Prompt,
+                AgentStartCause::InvalidSetup,
+            ));
         }
         self.pending.push_back(HeldPrompt {
             text,
@@ -1107,12 +1124,20 @@ impl Agent {
             .await?;
         // A pair belongs to the prompt that reported it.
         self.context = None;
-        let id = self.wire.request(
-            "session/prompt",
-            json!({
-                "sessionId":self.session_id, "prompt":[{"type":"text", "text":text}]
-            }),
-        )?;
+        let id = self
+            .wire
+            .request(
+                "session/prompt",
+                json!({"sessionId":self.session_id, "prompt":[{"type":"text", "text":text}]}),
+            )
+            .map_err(|error| {
+                // request only enqueues; a rejected reservation cannot have written bytes.
+                StartProblem::new_error(
+                    error.kind(),
+                    AgentStartStep::Prompt,
+                    AgentStartCause::InvalidSetup,
+                )
+            })?;
         // The prompt's cycle is told about every task finished before it.
         self.background.consume_finished();
         // A steer of an earlier prompt is never this one's; its late reply is dropped.

@@ -8,7 +8,7 @@ use super::{
 };
 use crate::acp_client::{
     Agent, Autonomous, ChildExit, Launch, PermissionPolicy, SelectionRefused, SessionRequest,
-    SessionStartup, StartProblem, StartupFailure, start_problem,
+    SessionStartup, StartProblem, StartupFailure, observed_exit, start_problem,
 };
 use serde_json::Value;
 use std::{ffi::OsString, io, path::PathBuf, sync::Arc};
@@ -326,7 +326,7 @@ async fn turn_grant(
                 .and_then(|cause| cause.downcast_ref::<StartupFailure>())
             {
                 let reason = start_problem(&failure.cause)
-                    .map(|problem| problem.reported(failure.disposition.as_ref().ok().copied()));
+                    .map(|problem| problem.reported(observed_exit(&failure.disposition)));
                 let reported =
                     refuse_turn_with_reason(&*owner, &grant.attempt_id, reason, false).await;
                 if failure.disposition.is_err() {
@@ -624,7 +624,7 @@ async fn report_retired_start(
     problem: &StartProblem,
     cleanup: io::Result<ChildExit>,
 ) -> io::Result<()> {
-    let reason = problem.reported(cleanup.as_ref().ok().copied());
+    let reason = problem.reported(observed_exit(&cleanup));
     let reported = refuse_turn_with_reason(owner, attempt, Some(reason), false).await;
     cleanup.and(reported)
 }
