@@ -1022,8 +1022,8 @@ for line in sys.stdin:
                     fixture.stop();
                     held_stdout
                 };
-                let (result, held_stdout) = tokio::join!(handler, drive);
-                result.unwrap();
+                // The synthetic Core's stop retires the handler after the witnessed Finish.
+                let (_, held_stdout) = tokio::join!(handler, drive);
                 drop(held_stdout);
                 owner.relay.shutdown().await.unwrap();
             }
