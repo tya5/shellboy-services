@@ -34,6 +34,16 @@ pub(super) enum SendDisposition {
 }
 
 #[derive(Debug)]
+pub(super) struct FrameTooLarge;
+
+impl std::fmt::Display for FrameTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Outgoing frame exceeds limit")
+    }
+}
+impl std::error::Error for FrameTooLarge {}
+
+#[derive(Debug)]
 pub(super) struct UnsentPrompt;
 
 impl std::fmt::Display for UnsentPrompt {
@@ -87,13 +97,10 @@ impl Wire {
         cwd: Option<&Path>,
         report_exit: impl std::future::Future<Output = io::Result<()>> + Send + 'static,
     ) -> io::Result<Self> {
-        let (program, args) = launch.argv.split_first().ok_or_else(|| {
-            super::StartProblem::new_error(
-                io::ErrorKind::InvalidData,
-                super::AgentStartStep::Program,
-                super::AgentStartCause::InvalidSetup,
-            )
-        })?;
+        let (program, args) = launch
+            .argv
+            .split_first()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Empty agent command"))?;
         let mut command = Command::new(program);
         if let Some(cwd) = cwd {
             command.current_dir(cwd);
@@ -196,7 +203,7 @@ impl Wire {
         let mut bytes =
             serde_json::to_vec(&frame).map_err(|_| invalid("Invalid outgoing frame"))?;
         if bytes.len() >= MAX_FRAME {
-            return Err(invalid("Outgoing frame exceeds limit"));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, FrameTooLarge));
         }
         bytes.push(b'\n');
         if self.queued_bytes + bytes.len() > MAX_OUTGOING {
