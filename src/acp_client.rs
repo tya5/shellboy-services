@@ -1506,7 +1506,7 @@ impl Agent {
                 if !running && id.is_none() && setter.is_none() {
                     let sent = !matches!(active.exchange, Exchange::PromptEnded(None));
                     let usage = match &active.exchange {
-                        Exchange::PromptEnded(Some(PromptEnd::Finished(_, usage))) => usage.clone(),
+                        Exchange::PromptEnded(Some(PromptEnd::Finished(_, usage))) => *usage,
                         _ => None,
                     };
                     self.active = None;
