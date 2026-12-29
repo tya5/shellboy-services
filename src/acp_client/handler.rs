@@ -841,6 +841,15 @@ async fn refuse_turn_with_reason(
         background_pending,
         ..FinishObservation::default()
     };
+    refuse_turn_with_observation(owner, attempt, reason, observation).await
+}
+
+async fn refuse_turn_with_observation(
+    owner: &impl HandlerClient,
+    attempt: &str,
+    reason: Option<FailureReason>,
+    observation: FinishObservation,
+) -> io::Result<()> {
     match owner
         .finish(None, attempt, Outcome::Failed, reason, observation.clone())
         .await?
@@ -989,50 +998,48 @@ async fn drive_prompt(
                 tools.flush()
             }
             Err(error) => return Err(prompt_response_error(error)),
-            Ok(event) => match event {
-                Event::Steered { injected } => {
-                    let (message_ids, settled) = steering
-                        .take()
-                        .ok_or_else(|| io::Error::other("Steer reply without a steer"))?;
-                    if !injected {
-                        let _ = settled.send(false);
-                        continue;
-                    }
-                    // Acknowledged only after the steer returned `injected`, in the
-                    // ordered append lane, so Core records the join after the text before it.
-                    joined = Some(settled);
-                    vec![Update::Input { message_ids }]
-                }
-                Event::Finished {
-                    reason,
-                    observation,
-                } => {
-                    let failure = FailureReason::from_stop(&reason);
-                    end = Some((reason, failure, observation));
-                    tools.flush()
-                }
-                Event::Refused {
-                    failure,
-                    observation,
-                } => {
-                    end = Some(("refused".into(), Some(failure), observation));
-                    tools.flush()
-                }
-                Event::TextDelta(delta) => vec![Update::Text { delta }],
-                Event::ToolCall(tool) | Event::ToolProgress(tool) | Event::ToolResult(tool) => {
-                    tools.observe(tool).into_iter().flatten().collect()
-                }
-                Event::Approval {
-                    id,
-                    automated: None,
-                    ..
-                } => {
-                    // Core has not granted this permission. Deny the exact ACP request.
-                    agent.answer_permission(id, None)?;
+            Ok(Event::Steered { injected }) => {
+                let (message_ids, settled) = steering
+                    .take()
+                    .ok_or_else(|| io::Error::other("Steer reply without a steer"))?;
+                if !injected {
+                    let _ = settled.send(false);
                     continue;
                 }
-                _ => continue,
-            },
+                // Acknowledged only after the steer returned `injected`, in the
+                // ordered append lane, so Core records the join after the text before it.
+                joined = Some(settled);
+                vec![Update::Input { message_ids }]
+            }
+            Ok(Event::Finished {
+                reason,
+                observation,
+            }) => {
+                let failure = FailureReason::from_stop(&reason);
+                end = Some((reason, failure, observation));
+                tools.flush()
+            }
+            Ok(Event::Refused {
+                failure,
+                observation,
+            }) => {
+                end = Some(("refused".into(), Some(failure), observation));
+                tools.flush()
+            }
+            Ok(Event::TextDelta(delta)) => vec![Update::Text { delta }],
+            Ok(Event::ToolCall(tool) | Event::ToolProgress(tool) | Event::ToolResult(tool)) => {
+                tools.observe(tool).into_iter().flatten().collect()
+            }
+            Ok(Event::Approval {
+                id,
+                automated: None,
+                ..
+            }) => {
+                // Core has not granted this permission. Deny the exact ACP request.
+                agent.answer_permission(id, None)?;
+                continue;
+            }
+            _ => continue,
         };
         for update in updates {
             let mut append = std::pin::pin!(owner.append(None, attempt, update));

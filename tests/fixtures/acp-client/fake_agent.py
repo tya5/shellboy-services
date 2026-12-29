@@ -164,7 +164,8 @@ class Agent:
         if self.setter_on_cancel is not None:
             request, order = self.setter_on_cancel
             self.setter_on_cancel = None
-            audit({"setter_cancel_drained": order})
+            update(session, {"sessionUpdate": "agent_message_chunk",
+                             "content": {"type": "text", "text": "late after Stop"}})
             for boundary in order:
                 if boundary == "reply":
                     result(request, configOptions=self.declarations(session))

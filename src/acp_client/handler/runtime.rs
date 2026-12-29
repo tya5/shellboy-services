@@ -479,6 +479,7 @@ async fn run_prompt(
     };
     let failed = match start {
         Some(Ok(true)) => {
+            let preparing = session.agent.preparing_prompt();
             session.agent.claim_cycle();
             let result = drive_prompt(
                 owner,
@@ -492,7 +493,9 @@ async fn run_prompt(
             .await;
             match result {
                 Err(error) if super::is_start_refusal(&error) => Some(Err(error)),
-                result => return settle(owner, &grant.attempt_id, session, result).await,
+                result => {
+                    return settle(owner, &grant.attempt_id, session, result, preparing).await;
+                }
             }
         }
         result => result,
@@ -533,12 +536,12 @@ async fn run_prompt(
                     && problem.step == AgentStartStep::Option
                     && matches!(problem.reason, AgentStartCause::AgentError { .. })
                 {
-                    let pending = session.agent.pending_at_finish();
-                    let reported = refuse_turn_with_reason(
+                    let observation = session.agent.finish_observation(None);
+                    let reported = super::refuse_turn_with_observation(
                         owner,
                         &grant.attempt_id,
                         Some(problem.reported(None)),
-                        pending,
+                        observation,
                     )
                     .await;
                     if let Err(error) = reported {
@@ -561,11 +564,16 @@ async fn run_prompt(
                 "Initial ACP prompt reservation did not start",
             ));
         }
-        None => {
+        None if session.agent.cycle_owner().is_some() => {
             session.cancel_unowned_cycle()?;
             let pending = session.agent.pending_at_finish();
             super::finish_cancelled(owner, &grant.attempt_id, pending).await?;
             Ok(Some(session))
+        }
+        None => {
+            session.shutdown().await?;
+            super::finish_cancelled(owner, &grant.attempt_id, false).await?;
+            Ok(None)
         }
     }
 }
@@ -593,7 +601,7 @@ async fn run_cycle(
         },
     )
     .await;
-    settle(owner, &grant.attempt_id, session, result).await
+    settle(owner, &grant.attempt_id, session, result, false).await
 }
 
 async fn settle(
@@ -601,6 +609,7 @@ async fn settle(
     attempt: &str,
     session: ThreadSession,
     result: io::Result<(FinishReply, Outcome)>,
+    retain_cancelled_preparation: bool,
 ) -> io::Result<Option<ThreadSession>> {
     match result {
         // Background work outlives an interrupt or a failed Turn; Core retires
@@ -608,7 +617,9 @@ async fn settle(
         Ok((receipt, outcome))
             if (receipt == FinishReply::Reported && outcome == Outcome::Completed)
                 || session.agent.background_pending()
-                || outcome == Outcome::Cancelled && !session.exited() =>
+                || retain_cancelled_preparation
+                    && outcome == Outcome::Cancelled
+                    && !session.exited() =>
         {
             Ok(Some(session))
         }
