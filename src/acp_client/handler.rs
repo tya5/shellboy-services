@@ -1027,34 +1027,34 @@ async fn drive_prompt(
         };
         for update in updates {
             let mut append = std::pin::pin!(owner.append(None, attempt, update));
-            let receipt = tokio::select! {
+            let (receipt, stopped) = tokio::select! {
                 biased;
                 () = &mut cancel => {
                     // The owner still owns this append, even while ACP is settling.
                     let (receipt, settlement) = tokio::join!(&mut append, settle_interrupted(agent, end.take()));
-                    check_append_attempt(receipt?, attempt)?;
-                    break 'prompt (settlement, Some(Outcome::Cancelled));
+                    end = Some(settlement);
+                    (receipt, true)
                 }
-                receipt = &mut append => receipt,
+                receipt = &mut append => (receipt, false),
             };
-            let rejected = match receipt.and_then(|reply| check_append_attempt(reply, attempt)) {
-                Ok(rejected) => rejected,
+            let outcome = match receipt.and_then(|reply| check_append_attempt(reply, attempt)) {
+                Ok(cancelled) if cancelled || stopped => Outcome::Cancelled,
+                Ok(_) => continue,
                 Err(error)
                     if error
                         .get_ref()
                         .is_some_and(|cause| cause.is::<AppendRefused>()) =>
                 {
-                    // A refused input ack leaves the messages held (Core #730): the
-                    // prompt goes on and they start the next Turn. Nothing else follows.
+                    // A refused input ack leaves the messages held (Core #730).
                     if let Some(settled) = joined.take() {
                         let _ = settled.send(false);
-                        break;
+                        if !stopped {
+                            break;
+                        }
+                        Outcome::Cancelled
+                    } else {
+                        Outcome::Failed
                     }
-                    // Core refused the append, independently of whether ACP can be reused.
-                    break 'prompt (
-                        settle_interrupted(agent, end.take()).await,
-                        Some(Outcome::Failed),
-                    );
                 }
                 Err(error) => {
                     // Do not manufacture a terminal Core receipt after an uncertain append.
@@ -1062,12 +1062,7 @@ async fn drive_prompt(
                     return Err(error);
                 }
             };
-            if rejected {
-                break 'prompt (
-                    settle_interrupted(agent, end.take()).await,
-                    Some(Outcome::Cancelled),
-                );
-            }
+            break 'prompt (settle_interrupted(agent, end.take()).await, Some(outcome));
         }
         if let Some(settled) = joined {
             let _ = settled.send(true);
