@@ -163,7 +163,28 @@ fn encode(outcome: Outcome) -> Vec<u8> {
 }
 
 fn main() -> ExitCode {
-    let outcome = if std::env::args_os().nth(1).is_none() {
+    let mut args = std::env::args_os().skip(1);
+    let first = args.next();
+    let discovery = match (first.as_deref().and_then(|arg| arg.to_str()), args.next()) {
+        (Some("--version"), None) => {
+            Some(concat!("shellboy-path-picker ", env!("CARGO_PKG_VERSION")))
+        }
+        (Some("--help"), None) => Some(concat!(
+            "Usage: shellboy-path-picker\n\n",
+            "Read a JSON path request from stdin.\n\n",
+            "Docs: https://github.com/tya5/shellboy-services/blob/main/docs/path-picker.md\n",
+            "Repository: https://github.com/tya5/shellboy-services",
+        )),
+        _ => None,
+    };
+    if let Some(text) = discovery {
+        return if writeln!(io::stdout().lock(), "{text}").is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+    let outcome = if first.is_none() {
         request(io::stdin().lock())
     } else {
         error(
