@@ -794,25 +794,24 @@ impl Agent {
         cancel: impl Future<Output = ()>,
         report_exit: impl Future<Output = io::Result<()>> + Send + 'static,
     ) -> io::Result<(Self, SessionStartup)> {
-        let session_cwd = cwd.to_str().filter(|_| cwd.is_absolute()).ok_or_else(|| {
-            StartProblem::new_error(
-                io::ErrorKind::InvalidData,
-                AgentStartStep::Program,
-                AgentStartCause::InvalidSetup,
-            )
-        })?;
-        let mut wire = Wire::spawn_with_exit(launch, Some(cwd), report_exit).map_err(|error| {
-            if start_problem(&error).is_some() {
-                error
-            } else {
+        let session_cwd = cwd
+            .to_str()
+            .filter(|_| cwd.is_absolute() && !launch.argv.is_empty())
+            .ok_or_else(|| {
                 StartProblem::new_error(
-                    error.kind(),
+                    io::ErrorKind::InvalidData,
                     AgentStartStep::Program,
-                    AgentStartCause::OsError {
-                        code: error.raw_os_error(),
-                    },
+                    AgentStartCause::InvalidSetup,
                 )
-            }
+            })?;
+        let mut wire = Wire::spawn_with_exit(launch, Some(cwd), report_exit).map_err(|error| {
+            StartProblem::new_error(
+                error.kind(),
+                AgentStartStep::Program,
+                AgentStartCause::OsError {
+                    code: error.raw_os_error(),
+                },
+            )
         })?;
         let startup = tokio::select! {
             biased;
@@ -1131,12 +1130,18 @@ impl Agent {
                 json!({"sessionId":self.session_id, "prompt":[{"type":"text", "text":text}]}),
             )
             .map_err(|error| {
-                // request only enqueues; a rejected reservation cannot have written bytes.
-                StartProblem::new_error(
-                    error.kind(),
-                    AgentStartStep::Prompt,
-                    AgentStartCause::InvalidSetup,
-                )
+                if error
+                    .get_ref()
+                    .is_some_and(|cause| cause.is::<wire::FrameTooLarge>())
+                {
+                    StartProblem::new_error(
+                        error.kind(),
+                        AgentStartStep::Prompt,
+                        AgentStartCause::InvalidSetup,
+                    )
+                } else {
+                    error
+                }
             })?;
         // The prompt's cycle is told about every task finished before it.
         self.background.consume_finished();
