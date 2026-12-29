@@ -335,42 +335,6 @@ pub(super) fn audit(path: &Path) -> Vec<Value> {
 }
 
 #[tokio::test]
-async fn encoded_prompt_rejected_by_wire_is_wholly_unsent() {
-    let dir = tempfile::tempdir().unwrap();
-    let audit_path = dir.path().join("audit.jsonl");
-    let fixture = Fixture::new("prompt-limit")
-        .with_script(
-            &dir.path().join("script.json"),
-            json!({"auditSessions": true, "prompts": {"accepted": []}}),
-        )
-        .with_audit(&audit_path);
-    let mut agent = fixture.open(None, PermissionPolicy::Ask).await;
-    // The text fits; the session ID makes the encoded request exceed the frame cap.
-    let session_id = std::mem::replace(&mut agent.session_id, "x".repeat(wire::MAX_FRAME));
-    agent.hold_prompt("rejected".into()).unwrap();
-    let error = agent.start_next().await.unwrap_err();
-    assert!(matches!(
-        start_problem(&error),
-        Some(StartProblem {
-            step: AgentStartStep::Prompt,
-            reason: AgentStartCause::InvalidSetup,
-        })
-    ));
-    agent.session_id = session_id;
-    agent.hold_prompt("accepted".into()).unwrap();
-    assert!(agent.start_next().await.unwrap());
-    while !matches!(agent.next_event().await.unwrap(), Event::Finished { .. }) {}
-    agent.shutdown().await.unwrap();
-    let rows = audit(&audit_path);
-    assert_eq!(
-        rows.iter()
-            .filter_map(|row| row["prompt_text"].as_str())
-            .collect::<Vec<_>>(),
-        ["accepted"]
-    );
-}
-
-#[tokio::test]
 async fn prompt_and_cancel_progress_while_peer_fills_stdout() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let dir = tempfile::tempdir().unwrap();

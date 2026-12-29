@@ -321,24 +321,21 @@ async fn turn_grant(
             startup,
         ),
         Err(error) => {
-            if let Some(failure) = error
-                .get_ref()
-                .and_then(|cause| cause.downcast_ref::<StartupFailure>())
-            {
-                let reason = start_problem(&failure.cause)
-                    .map(|problem| problem.reported(observed_exit(&failure.disposition)));
-                let reported =
-                    refuse_turn_with_reason(&*owner, &grant.attempt_id, reason, false).await;
-                if failure.disposition.is_err() {
-                    return Err(error);
+            match error.downcast::<StartupFailure>() {
+                Ok(failure) => {
+                    let reason = start_problem(&failure.cause)
+                        .map(|problem| problem.reported(observed_exit(&failure.disposition)));
+                    let reported =
+                        refuse_turn_with_reason(&*owner, &grant.attempt_id, reason, false).await;
+                    failure.disposition.and(reported)?;
                 }
-                reported?;
-            } else {
-                let cleanup = owner.retire_process(&launch_id).await;
-                let reason = start_problem(&error).map(|problem| problem.reported(None));
-                let reported =
-                    refuse_turn_with_reason(&*owner, &grant.attempt_id, reason, false).await;
-                cleanup.and(reported)?;
+                Err(error) => {
+                    let cleanup = owner.retire_process(&launch_id).await;
+                    let reason = start_problem(&error).map(|problem| problem.reported(None));
+                    let reported =
+                        refuse_turn_with_reason(&*owner, &grant.attempt_id, reason, false).await;
+                    cleanup.and(reported)?;
+                }
             }
             return Ok(None);
         }

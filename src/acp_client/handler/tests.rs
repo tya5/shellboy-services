@@ -74,7 +74,13 @@ impl HandlerClient for FakeOwner {
     }
     async fn retire_process(&self, launch: &str) -> io::Result<()> {
         if self.fail_retirement {
-            return Err(io::Error::other("Core did not confirm process retirement"));
+            return Err(io::Error::other(CoreRefusal {
+                operation_id: "fixture-retirement".into(),
+                launch_id: Some(launch.into()),
+                may_have_been_applied: false,
+                code: "invalid_state".into(),
+                reason: None,
+            }));
         }
         self.origins
             .lock()
@@ -1319,25 +1325,29 @@ async fn staged_prompt_is_reported_as_unsent_after_the_agent_exits() {
 
 #[tokio::test]
 async fn oversized_grant_settles_as_a_wholly_unsent_prompt() {
-    let owner = Arc::new(FakeOwner::default());
-    let text = "x".repeat(super::super::MAX_PROMPT_BYTES + 1);
-    let (result, rows) = attempt_session_turn_with_text(
-        &owner,
-        session_script(json!({})),
-        json!({"mode":"fresh"}),
-        json!([]),
-        &text,
-    )
-    .await;
-    result.unwrap();
-    assert!(audited(&rows, "prompt_text").is_empty());
-    assert_eq!(
-        *owner.failure_reasons.lock().unwrap(),
-        [Some(FailureReason::StartFailed {
-            step: AgentStartStep::Prompt,
-            cause: AgentStartCause::InvalidSetup,
-        })],
-    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let owner = Arc::new(FakeOwner::default());
+        let text = "x".repeat(super::super::MAX_PROMPT_BYTES + 1);
+        let (result, rows) = attempt_session_turn_with_text(
+            &owner,
+            session_script(json!({})),
+            json!({"mode":"fresh"}),
+            json!([]),
+            &text,
+        )
+        .await;
+        result.unwrap();
+        assert!(audited(&rows, "prompt_text").is_empty());
+        assert_eq!(
+            *owner.failure_reasons.lock().unwrap(),
+            [Some(FailureReason::StartFailed {
+                step: AgentStartStep::Prompt,
+                cause: AgentStartCause::InvalidSetup,
+            })],
+        );
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -1355,18 +1365,15 @@ async fn startup_failure_is_kept_when_process_retirement_fails() {
         )
         .await;
         let worker_error = result.unwrap_err();
-        let startup = worker_error
-            .get_ref()
-            .and_then(|error| error.downcast_ref::<super::super::StartupFailure>())
-            .unwrap();
+        let root: &(dyn std::error::Error + 'static) =
+            worker_error.get_ref().unwrap_or(&worker_error);
         assert!(
-            startup
-                .disposition
-                .as_ref()
-                .unwrap_err()
-                .get_ref()
-                .unwrap()
-                .is::<super::super::wire::RetirementFailed>()
+            std::iter::successors(Some(root), |cause| cause.source()).any(|cause| {
+                cause.downcast_ref::<CoreRefusal>().is_some_and(|refusal| {
+                    refusal.operation_id == "fixture-retirement"
+                        && refusal.launch_id.as_deref() == Some("fixture:session-attempt")
+                })
+            })
         );
         assert_eq!(
             *owner.failure_reasons.lock().unwrap(),

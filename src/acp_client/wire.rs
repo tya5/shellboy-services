@@ -8,7 +8,7 @@ use tokio::{
     task::JoinHandle,
 };
 
-pub(super) const MAX_FRAME: usize = 1024 * 1024;
+const MAX_FRAME: usize = 1024 * 1024;
 const MAX_OUTGOING: usize = 4 * MAX_FRAME;
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
@@ -57,7 +57,7 @@ impl std::fmt::Display for RetirementFailed {
 
 impl std::error::Error for RetirementFailed {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.cause)
+        Some(self.cause.get_ref().unwrap_or(&self.cause))
     }
 }
 
