@@ -2331,18 +2331,27 @@ async fn stop_at_cycle_append(
 
 #[tokio::test]
 async fn stop_after_the_setter_waits_for_both_boundaries_in_either_order() {
-    tokio::time::timeout(Duration::from_secs(20), async {
-        for order in [["cycle", "reply"], ["reply", "cycle"]] {
+    tokio::time::timeout(Duration::from_secs(40), async {
+        for (order, reused) in [
+            (&["cycle", "reply"][..], true),
+            (&["reply", "cycle"][..], true),
+            (&["cycle"][..], false),
+            (&["reply"][..], false),
+        ] {
             let wake = Wake::new(json!({
                 "cycleDuringSetter":true, "setterBoundariesOnCancel":order,
+                "savedSessionId":"fake-session-1",
                 "prompts":{"start":[chunk("ready")], "again":[chunk("again")]},
             }));
             let session = wake.prompt("first", "start", None).await;
             let mut stopped = wake.grant("stopped", Some("again"));
             stopped.model = Some("fake-large".into());
             let kept = stop_at_cycle_append(&wake, stopped, session).await;
+            assert_eq!(kept.is_some(), reused, "{order:?}");
             let mut next = wake.grant("next", Some("again"));
-            next.model = Some("fake-large".into());
+            if reused {
+                next.model = Some("fake-large".into());
+            }
             let (_keep, cancel) = oneshot::channel();
             wake.turn(next, kept, cancel)
                 .await
@@ -2350,10 +2359,13 @@ async fn stop_after_the_setter_waits_for_both_boundaries_in_either_order() {
                 .shutdown()
                 .await
                 .unwrap();
-            assert_eq!(wake.methods("initialize"), 1);
+            assert_eq!(wake.methods("initialize"), if reused { 1 } else { 2 });
+            assert_eq!(wake.methods("session/load"), if reused { 0 } else { 1 });
+            assert_eq!(wake.methods("session/new"), 1);
             assert_eq!(wake.methods("session/set_config_option"), 1);
             assert_eq!(wake.methods("session/cancel"), 1);
             assert_eq!(wake.methods("session/prompt"), 2);
+            assert_eq!(wake.texts("stopped"), ["during setter"]);
             assert_eq!(wake.texts("next"), ["again"]);
         }
     })

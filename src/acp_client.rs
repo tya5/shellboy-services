@@ -1254,6 +1254,12 @@ impl Agent {
         Ok(true)
     }
 
+    fn preparing_prompt(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|active| matches!(active.exchange, Exchange::Preparing { .. }))
+    }
+
     fn reserve_prompt(&mut self, text: &str) -> io::Result<()> {
         // A pair belongs to the prompt that reported it.
         self.context = None;
