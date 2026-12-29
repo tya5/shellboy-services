@@ -527,7 +527,7 @@ async fn run_prompt(
                 session.shutdown().await?;
                 return Err(error);
             }
-            return Ok(Some(session));
+            Ok(Some(session))
         }
         Some(Err(error)) => {
             if let Some(problem) = start_problem(&error) {
@@ -556,13 +556,13 @@ async fn run_prompt(
                 return Ok(None);
             }
             session.shutdown().await?;
-            return Err(error);
+            Err(error)
         }
         Some(Ok(false)) => {
             session.shutdown().await?;
-            return Err(io::Error::other(
+            Err(io::Error::other(
                 "Initial ACP prompt reservation did not start",
-            ));
+            ))
         }
         None if session.agent.cycle_owner().is_some() => {
             session.cancel_unowned_cycle()?;
