@@ -1024,32 +1024,35 @@ async fn attempt_session_turn(
     session: Value,
     attachments: Value,
 ) -> (io::Result<()>, Vec<Value>) {
-    attempt_session_turn_with_text(owner, script, session, attachments, "hello").await
+    attempt_session_turn_with(owner, script, session, attachments, "hello", |_, _| {}).await
 }
 
-async fn attempt_session_turn_with_text(
+async fn attempt_session_turn_with(
     owner: &Arc<FakeOwner>,
     script: Value,
     session: Value,
     attachments: Value,
     text: &str,
+    configure: impl FnOnce(&mut runtime::AgentCommand, &mut TurnGrant),
 ) -> (io::Result<()>, Vec<Value>) {
     let root = tempfile::tempdir().unwrap();
     let audit_path = root.path().join("audit.jsonl");
     let fixture = Fixture::new("session-thread")
         .with_script(&root.path().join("scenario.json"), script)
         .with_audit(&audit_path);
-    let grant: TurnGrant = serde_json::from_value(json!({
+    let mut grant: TurnGrant = serde_json::from_value(json!({
         "attempt_id":"session-attempt", "thread_id":"session-thread", "run_id":"run", "turn_id":"turn",
         "cwd":fixture.cwd, "session":session,
         "instructions":"GUIDE-HEAD\n\nLAYER-BODY\n\nHANDOFF-LINE",
         "input":[{"role":"user","content":[{"type":"input_text","text":text}]}], "attachments":attachments,
     }))
     .unwrap();
+    let mut command = fixture.command();
+    configure(&mut command, &mut grant);
     let (_keep, cancel) = oneshot::channel();
     let result = match runtime::turn(
         Arc::clone(owner),
-        &fixture.command(),
+        &command,
         grant,
         None,
         cancel,
@@ -1257,33 +1260,73 @@ async fn typed_not_found_or_missing_load_hands_off_in_the_same_turn() {
 #[tokio::test]
 async fn startup_reports_the_step_before_any_prompt() {
     tokio::time::timeout(Duration::from_secs(10), async {
-        for (extra, session, step, cause) in [
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("missing-fixture-program");
+        let os_code = std::fs::metadata(&missing)
+            .unwrap_err()
+            .raw_os_error()
+            .unwrap();
+        for (argv, extra, session, step, cause) in [
             (
+                Some(vec![]),
+                json!({}),
+                json!({"mode":"fresh"}),
+                AgentStartStep::Program,
+                AgentStartCause::InvalidSetup,
+            ),
+            (
+                Some(vec![missing.into_os_string()]),
+                json!({}),
+                json!({"mode":"fresh"}),
+                AgentStartStep::Program,
+                AgentStartCause::OsError {
+                    code: Some(os_code),
+                },
+            ),
+            (
+                None,
                 json!({"protocolVersion":2}),
                 json!({"mode":"fresh"}),
                 AgentStartStep::Handshake,
                 AgentStartCause::UnsupportedVersion,
             ),
             (
+                None,
                 json!({"exitDuringInitialize":37}),
                 json!({"mode":"fresh"}),
                 AgentStartStep::Handshake,
                 AgentStartCause::Exited(AgentStartExit::Code { code: 37 }),
             ),
             (
+                None,
                 json!({"emptyNewSession":true}),
                 json!({"mode":"continue","id":"gone"}),
                 AgentStartStep::NewSession,
                 AgentStartCause::InvalidReply,
             ),
             (
+                None,
                 json!({"refuseInitialize":true}),
                 json!({"mode":"fresh"}),
                 AgentStartStep::Handshake,
                 AgentStartCause::AgentError { code: -32603 },
             ),
         ] {
-            let (owner, rows) = session_turn(session_script(extra), session).await;
+            let owner = Arc::new(FakeOwner::default());
+            let (result, rows) = attempt_session_turn_with(
+                &owner,
+                session_script(extra),
+                session,
+                json!([]),
+                "hello",
+                |command, _| {
+                    if let Some(argv) = argv {
+                        command.argv = argv;
+                    }
+                },
+            )
+            .await;
+            result.unwrap();
             assert!(audited(&rows, "prompt_text").is_empty());
             assert_eq!(
                 *owner.failure_reasons.lock().unwrap(),
@@ -1328,12 +1371,13 @@ async fn oversized_grant_settles_as_a_wholly_unsent_prompt() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let owner = Arc::new(FakeOwner::default());
         let text = "x".repeat(super::super::MAX_PROMPT_BYTES + 1);
-        let (result, rows) = attempt_session_turn_with_text(
+        let (result, rows) = attempt_session_turn_with(
             &owner,
             session_script(json!({})),
             json!({"mode":"fresh"}),
             json!([]),
             &text,
+            |_, _| {},
         )
         .await;
         result.unwrap();
@@ -1350,6 +1394,18 @@ async fn oversized_grant_settles_as_a_wholly_unsent_prompt() {
     .unwrap();
 }
 
+fn assert_fixture_retirement_error(worker_error: &io::Error) {
+    let root: &(dyn std::error::Error + 'static) = worker_error.get_ref().unwrap_or(worker_error);
+    assert!(
+        std::iter::successors(Some(root), |cause| cause.source()).any(|cause| {
+            cause.downcast_ref::<CoreRefusal>().is_some_and(|refusal| {
+                refusal.operation_id == "fixture-retirement"
+                    && refusal.launch_id.as_deref() == Some("fixture:session-attempt")
+            })
+        })
+    );
+}
+
 #[tokio::test]
 async fn startup_failure_is_kept_when_process_retirement_fails() {
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -1364,17 +1420,7 @@ async fn startup_failure_is_kept_when_process_retirement_fails() {
             json!([]),
         )
         .await;
-        let worker_error = result.unwrap_err();
-        let root: &(dyn std::error::Error + 'static) =
-            worker_error.get_ref().unwrap_or(&worker_error);
-        assert!(
-            std::iter::successors(Some(root), |cause| cause.source()).any(|cause| {
-                cause.downcast_ref::<CoreRefusal>().is_some_and(|refusal| {
-                    refusal.operation_id == "fixture-retirement"
-                        && refusal.launch_id.as_deref() == Some("fixture:session-attempt")
-                })
-            })
-        );
+        assert_fixture_retirement_error(&result.unwrap_err());
         assert_eq!(
             *owner.failure_reasons.lock().unwrap(),
             [Some(FailureReason::StartFailed {
@@ -1387,6 +1433,41 @@ async fn startup_failure_is_kept_when_process_retirement_fails() {
             *owner.origins.lock().unwrap(),
             [(true, "session-attempt".into())]
         );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn refused_fresh_selection_is_reported_when_retirement_fails() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let owner = Arc::new(FakeOwner {
+            fail_retirement: true,
+            ..FakeOwner::default()
+        });
+        let (result, rows) = attempt_session_turn_with(
+            &owner,
+            session_script(json!({"selectionWitness":true})),
+            json!({"mode":"fresh"}),
+            json!([]),
+            "hello",
+            |_, grant| grant.effort = Some("not-offered".into()),
+        )
+        .await;
+        assert_fixture_retirement_error(&result.unwrap_err());
+        assert_eq!(
+            *owner.failure_reasons.lock().unwrap(),
+            [Some(FailureReason::SelectionRefused {
+                field: SelectionField::Effort,
+                accepted: ["low", "high"]
+                    .map(|value| AgentOption {
+                        value: value.into(),
+                        name: Some(value.into()),
+                    })
+                    .to_vec(),
+            })],
+        );
+        assert!(audited(&rows, "prompt_text").is_empty());
     })
     .await
     .unwrap();
