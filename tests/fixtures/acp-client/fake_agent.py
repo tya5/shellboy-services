@@ -90,6 +90,21 @@ class Agent:
             "import socket, sys; s = socket.create_connection(('127.0.0.1', int(sys.argv[1])), 20); s.settimeout(25); s.recv(1)",
             str(port)], stdin=subprocess.DEVNULL, stdout=sys.stdout)
 
+    def split_terminal(self, request, stop_reason, usage):
+        import subprocess
+        usage["_meta"] = {"fixturePadding": "x" * (16 * 1024)}
+        frame = json.dumps({"jsonrpc": "2.0", "id": request,
+                            "result": {"stopReason": stop_reason, **usage}})
+        read_end, write_end = os.pipe()
+        self.terminal_exit_gate = write_end  # Closed by process exit, not by the fixture.
+        with os.fdopen(read_end, "rb") as gate:
+            subprocess.Popen([sys.executable, "-c",
+                "import socket, sys; s = socket.create_connection(('127.0.0.1', int(sys.argv[1])), 20); "
+                "s.settimeout(25); sys.stdin.buffer.read(); "
+                "assert s.recv(1) == b'g'; print(sys.argv[2], flush=True); s.recv(1)",
+                str(self.script["holdStdoutOnPromptExit"]), frame[128:]], stdin=gate, stdout=sys.stdout)
+        print(frame[:128], end="", flush=True)
+
     def __init__(self, script):
         self.script = script
         self.sessions = {}
@@ -159,9 +174,9 @@ class Agent:
             self.sessions[session] = "fake-small"
             update(session, {"sessionUpdate": "config_option_update", "configOptions": self.declarations(session)})
         if self.script.get("longTerminalReply"):
-            self.hold_stdout(self.script["holdStdoutOnPromptExit"])
-            usage["_meta"] = {"fixturePadding": "x" * (16 * 1024)}
-        result(request, stopReason=stop_reason, **usage)
+            self.split_terminal(request, stop_reason, usage)
+        else:
+            result(request, stopReason=stop_reason, **usage)
 
     def cancel(self, session):
         if self.setter_on_cancel is not None:
@@ -351,6 +366,9 @@ class Agent:
             elif session in self.active:
                 error(request, -32602, "Session has an active prompt")
             elif config == "model" and value == "fake-large" and self.script.get("refuseSelection"):
+                if self.script.get("toolBeforeSelectionRefusal"):
+                    update(session, {"sessionUpdate": "tool_call", "toolCallId": "flush",
+                                     "title": "Flush witness", "status": "pending"})
                 error(request, -32602, "Selection refused")
             elif config == "model" and value == "fake-large" and self.script.get("substituteSelection"):
                 result(request, configOptions=self.declarations(session))

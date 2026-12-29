@@ -477,9 +477,8 @@ async fn run_prompt(
             session.agent.start_next().await
         } => Some(result),
     };
-    let failed = match start {
+    match start {
         Some(Ok(true)) => {
-            session.agent.claim_cycle();
             let result = drive_prompt(
                 owner,
                 &mut session.agent,
@@ -490,70 +489,15 @@ async fn run_prompt(
                 },
             )
             .await;
-            match result {
-                Err(error) if super::is_start_refusal(&error) => Some(Err(error)),
-                result => {
-                    return settle(owner, &grant.attempt_id, session, result).await;
-                }
-            }
+            settle(owner, &grant.attempt_id, session, result, fresh).await
         }
-        result => result,
-    };
-    match failed {
-        Some(Ok(true)) => unreachable!(),
-        Some(Err(error))
-            if error
-                .get_ref()
-                .is_some_and(|cause| cause.is::<SelectionRefused>()) =>
-        {
-            let refused = error
-                .into_inner()
-                .and_then(|cause| cause.downcast::<SelectionRefused>().ok())
-                .expect("checked selection refusal");
-            let reason = Some(FailureReason::SelectionRefused {
-                field: refused.field,
-                accepted: refused.accepted,
-            });
-            if fresh {
-                report_retired_start(owner, &grant.attempt_id, reason, session.shutdown().await)
-                    .await?;
-                return Ok(None);
-            }
-            let pending = session.agent.pending_at_finish();
-            if let Err(error) =
-                refuse_turn_with_reason(owner, &grant.attempt_id, reason, pending).await
-            {
-                session.shutdown().await?;
-                return Err(error);
-            }
-            Ok(Some(session))
+        Some(Err(error)) if super::is_start_refusal(&error) => {
+            let end = session
+                .agent
+                .finish_exchange(super::super::PromptEnd::Preparation(error), false);
+            settle(owner, &grant.attempt_id, session, Ok((end, None)), fresh).await
         }
         Some(Err(error)) => {
-            if let Some(problem) = start_problem(&error) {
-                // A rejected setter did not invalidate an adopted session.
-                if !fresh
-                    && problem.step == AgentStartStep::Option
-                    && matches!(problem.reason, AgentStartCause::AgentError { .. })
-                {
-                    let observation = session.agent.finish_observation(None);
-                    let reported = super::refuse_turn_with_observation(
-                        owner,
-                        &grant.attempt_id,
-                        Some(problem.reported(None)),
-                        observation,
-                    )
-                    .await;
-                    if let Err(error) = reported {
-                        session.shutdown().await?;
-                        return Err(error);
-                    }
-                    return Ok(Some(session));
-                }
-                let cleanup = session.shutdown().await;
-                let reason = problem.reported(observed_exit(&cleanup));
-                report_retired_start(owner, &grant.attempt_id, Some(reason), cleanup).await?;
-                return Ok(None);
-            }
             session.shutdown().await?;
             Err(error)
         }
@@ -564,12 +508,19 @@ async fn run_prompt(
             ))
         }
         None if session.agent.cycle_owner().is_some() => {
-            session.cancel_unowned_cycle()?;
-            let observation = super::FinishObservation {
-                background_pending: session.agent.pending_at_finish(),
-                ..super::FinishObservation::default()
-            };
-            super::finish_cancelled(owner, &grant.attempt_id, observation).await?;
+            let result = async {
+                session.cancel_unowned_cycle()?;
+                let observation = super::FinishObservation {
+                    background_pending: session.agent.pending_at_finish(),
+                    ..super::FinishObservation::default()
+                };
+                super::finish_cancelled(owner, &grant.attempt_id, observation).await
+            }
+            .await;
+            if let Err(error) = result {
+                session.shutdown().await?;
+                return Err(error);
+            }
             Ok(Some(session))
         }
         None => {
@@ -608,34 +559,68 @@ async fn run_cycle(
         },
     )
     .await;
-    settle(owner, &grant.attempt_id, session, result).await
+    settle(owner, &grant.attempt_id, session, result, false).await
 }
 
 async fn settle(
     owner: &impl HandlerClient,
     attempt: &str,
     session: ThreadSession,
-    result: io::Result<(FinishReply, Outcome, super::SessionDisposition)>,
+    result: io::Result<(super::super::ExchangeEnd, Option<Outcome>)>,
+    fresh: bool,
 ) -> io::Result<Option<ThreadSession>> {
+    use super::super::PromptEnd;
     match result {
-        // Background work outlives an interrupt or a failed Turn; Core retires
-        // the handler when the Run ends.
-        Ok((receipt, outcome, disposition))
-            if session.reusable()
-                && match disposition {
-                    super::SessionDisposition::Retire => false,
-                    super::SessionDisposition::Reuse => true,
-                    super::SessionDisposition::ByOutcome => {
-                        (receipt == FinishReply::Reported && outcome == Outcome::Completed)
-                            || session.agent.background_pending()
-                    }
-                } =>
-        {
+        Ok((end, None)) if matches!(end.outcome, PromptEnd::Preparation(_)) => {
+            let PromptEnd::Preparation(error) = end.outcome else {
+                unreachable!()
+            };
+            if !end.keep_pipe || fresh {
+                let cleanup = session.shutdown().await;
+                let reason = preparation_reason(error, observed_exit(&cleanup));
+                let observation = super::FinishObservation {
+                    background_pending: false,
+                    ..end.observation
+                };
+                report_retired_start_observed(owner, attempt, Some(reason), observation, cleanup)
+                    .await?;
+                return Ok(None);
+            }
+            let reported = super::refuse_turn_with_observation(
+                owner,
+                attempt,
+                Some(preparation_reason(error, None)),
+                end.observation,
+            )
+            .await;
+            if let Err(error) = reported {
+                session.shutdown().await?;
+                return Err(error);
+            }
             Ok(Some(session))
         }
-        Ok(_) => {
-            session.shutdown().await?;
-            Ok(None)
+        Ok((end, override_outcome)) => {
+            let keep = end.keep_pipe;
+            let pending = end.observation.background_pending;
+            let retain_cancelled = end.drained
+                || matches!(&end.outcome, PromptEnd::Preparation(error) if super::retains_preparation(error))
+                    && !fresh;
+            let reported = super::report_exchange(owner, attempt, end, override_outcome).await;
+            match reported {
+                Ok((receipt, outcome))
+                    if keep
+                        && (pending
+                            || (receipt == FinishReply::Reported
+                                && outcome == Outcome::Completed)
+                            || (outcome == Outcome::Cancelled && retain_cancelled)) =>
+                {
+                    Ok(Some(session))
+                }
+                result => {
+                    session.shutdown().await?;
+                    result.map(|_| None)
+                }
+            }
         }
         Err(error) => {
             let cleanup = session.shutdown().await;
@@ -666,6 +651,20 @@ async fn settle(
     }
 }
 
+fn preparation_reason(error: io::Error, exit: Option<super::super::ChildExit>) -> FailureReason {
+    if let Some(problem) = start_problem(&error) {
+        return problem.reported(exit);
+    }
+    let refused = error
+        .into_inner()
+        .and_then(|cause| cause.downcast::<SelectionRefused>().ok())
+        .expect("typed preparation refusal");
+    FailureReason::SelectionRefused {
+        field: refused.field,
+        accepted: refused.accepted,
+    }
+}
+
 /// Report the startup fact even if retirement failed; the worker must still fail closed.
 async fn report_retired_start<T>(
     owner: &impl HandlerClient,
@@ -673,7 +672,24 @@ async fn report_retired_start<T>(
     reason: Option<FailureReason>,
     cleanup: io::Result<T>,
 ) -> io::Result<()> {
-    let reported = refuse_turn_with_reason(owner, attempt, reason, false).await;
+    report_retired_start_observed(
+        owner,
+        attempt,
+        reason,
+        super::FinishObservation::default(),
+        cleanup,
+    )
+    .await
+}
+
+async fn report_retired_start_observed<T>(
+    owner: &impl HandlerClient,
+    attempt: &str,
+    reason: Option<FailureReason>,
+    observation: super::FinishObservation,
+    cleanup: io::Result<T>,
+) -> io::Result<()> {
+    let reported = super::refuse_turn_with_observation(owner, attempt, reason, observation).await;
     cleanup.and(reported)
 }
 

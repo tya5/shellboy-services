@@ -992,7 +992,12 @@ for line in sys.stdin:
             for terminal in [false, true] {
                 let gate = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let mut fixture = ServingFixture::new();
-                let mut steps = vec![json!({"thread_identity":true})];
+                let (calls, mut called) = mpsc::unbounded_channel();
+                *fixture.owner.wake.calls.lock().unwrap() = Some(calls);
+                let mut steps = vec![
+                    json!({"update":{"sessionUpdate":"async_task_spawned","asyncTaskId":"bg","taskType":"shell","description":"pending"}}),
+                    json!({"thread_identity":true}),
+                ];
                 if !terminal {
                     steps.push(json!({"exit":true}));
                 }
@@ -1006,15 +1011,17 @@ for line in sys.stdin:
                 let handler = run_with_session_budget(owner.clone(), config, 1, || {});
                 let drive = async {
                     fixture.grant("A", "drain-active", "leave", None, None);
-                    let (held_stdout, _) = gate.accept().await.unwrap();
+                    let (mut held_stdout, _) = gate.accept().await.unwrap();
                     let (mut appended, mut retired) = (false, false);
-                    // The large terminal can fill a platform's pipe before the child exits.
-                    while !appended || (!terminal && !retired) {
+                    while !appended || !retired {
                         match next_lifecycle_event(&mut fixture.seen).await {
                             Event::LiveAppend(id) if id == "drain-active" => appended = true,
                             Event::ProcessRetired(id) if id == "active" => retired = true,
                             event => panic!("unexpected event before releasing append: {event:?}"),
                         }
+                    }
+                    if terminal {
+                        tokio::io::AsyncWriteExt::write_all(&mut held_stdout, b"g").await.unwrap();
                     }
                     release.send(()).unwrap();
                     let expected = if terminal {
@@ -1023,6 +1030,7 @@ for line in sys.stdin:
                         Outcome::Failed
                     };
                     fixture.finish("drain-active", expected, None).await;
+                    assert_eq!(called.recv().await.unwrap(), "finish:drain-active:false");
                     fixture.stop();
                     held_stdout
                 };

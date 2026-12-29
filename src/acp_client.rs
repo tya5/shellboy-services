@@ -678,6 +678,19 @@ enum Exchange {
 enum PromptEnd {
     Finished(String, Option<AttemptUsage>),
     Refused(handler::FailureReason),
+    Preparation(io::Error),
+}
+
+enum Step<T> {
+    Event(Event),
+    End(T),
+}
+
+struct ExchangeEnd {
+    outcome: PromptEnd,
+    observation: handler::FinishObservation,
+    keep_pipe: bool,
+    drained: bool,
 }
 
 const CANCEL_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -1272,6 +1285,7 @@ impl Agent {
             self.advance_preparation()?;
         } else {
             self.reserve_prompt(&prompt.text)?;
+            self.claim_cycle();
         }
         Ok(true)
     }
@@ -1425,49 +1439,45 @@ impl Agent {
     /// handles cancellation; a cancelled prompt cannot publish late deltas.
     pub async fn next_event(&mut self) -> io::Result<Event> {
         loop {
-            if let Some((event, _)) = self.next_step().await? {
-                return Ok(event);
+            match self.next_step().await? {
+                Some(Step::Event(event)) => return Ok(event),
+                Some(Step::End(ExchangeEnd {
+                    outcome,
+                    observation,
+                    ..
+                })) => {
+                    return match outcome {
+                        PromptEnd::Finished(reason, _) => Ok(Event::Finished {
+                            reason,
+                            observation,
+                        }),
+                        PromptEnd::Refused(failure) => Ok(Event::Refused {
+                            failure,
+                            observation,
+                        }),
+                        PromptEnd::Preparation(error) => Err(error),
+                    };
+                }
+                None => {}
             }
         }
     }
 
-    // An exchange boundary returns to the driver before another write is reserved.
-    async fn next_step(&mut self) -> io::Result<Option<(Event, handler::SessionDisposition)>> {
-        use handler::SessionDisposition::{ByOutcome, Retire, Reuse};
-        let deadline = self.cancellation.as_ref().map(|drain| drain.deadline);
-        let step = match deadline {
-            Some(deadline) => tokio::time::timeout_at(deadline, self.read_step())
+    // A boundary returns control before another write is reserved.
+    async fn next_step(&mut self) -> io::Result<Option<Step<ExchangeEnd>>> {
+        let step = match self.cancellation.as_ref() {
+            Some(drain) => tokio::time::timeout_at(drain.deadline, self.read_step())
                 .await
                 .map_err(io::Error::other)
                 .and_then(|step| step),
             None => self.read_step().await,
         };
-        match step {
-            Ok(Some(event @ (Event::Finished { .. } | Event::Refused { .. }))) => {
-                let drained = self.cancellation.take().is_some_and(|drain| drain.reuse);
-                let completed =
-                    matches!(&event, Event::Finished { reason, .. } if reason == "end_turn");
-                let disposition = if drained || completed {
-                    Reuse
-                } else {
-                    ByOutcome
-                };
-                Ok(Some((event, disposition)))
-            }
-            Ok(step) => Ok(step.map(|event| (event, ByOutcome))),
-            Err(_) if self.cancellation.take().is_some() => {
-                self.active = None;
-                let observation = handler::FinishObservation {
-                    background_pending: false,
-                    ..self.finish_observation(None)
-                };
-                Ok(Some((
-                    Event::Finished {
-                        reason: "cancelled".into(),
-                        observation,
-                    },
-                    Retire,
-                )))
+        let (outcome, retire) = match step {
+            Ok(Some(Step::End(outcome))) => (outcome, false),
+            Ok(Some(Step::Event(event))) => return Ok(Some(Step::Event(event))),
+            Ok(None) => return Ok(None),
+            Err(_) if self.cancellation.is_some() => {
+                (PromptEnd::Finished("cancelled".into(), None), true)
             }
             Err(_)
                 if matches!(
@@ -1475,21 +1485,17 @@ impl Agent {
                     Some(Exchange::PromptEnded(Some(_)))
                 ) =>
             {
-                // The correlated terminal wins, but an unfinished cycle makes the pipe unusable.
-                let mut event = self.finish_prompt_end();
-                match &mut event {
-                    Event::Finished { observation, .. } | Event::Refused { observation, .. } => {
-                        observation.background_pending = false
-                    }
-                    _ => unreachable!("prompt terminal"),
-                }
-                Ok(Some((event, Retire)))
+                (self.take_prompt_end(), true)
             }
-            Err(error) => Err(error),
-        }
+            Err(error) if handler::is_start_refusal(&error) => {
+                (PromptEnd::Preparation(error), false)
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(Some(Step::End(self.finish_exchange(outcome, retire))))
     }
 
-    async fn read_step(&mut self) -> io::Result<Option<Event>> {
+    async fn read_step(&mut self) -> io::Result<Option<Step<PromptEnd>>> {
         self.advance_preparation()?;
         loop {
             let active = self
@@ -1504,23 +1510,17 @@ impl Agent {
             let running = self.cancellation.is_none();
             if self.cycle.is_none() {
                 if !running && id.is_none() && setter.is_none() {
-                    let sent = !matches!(active.exchange, Exchange::PromptEnded(None));
                     let usage = match &active.exchange {
                         Exchange::PromptEnded(Some(PromptEnd::Finished(_, usage))) => *usage,
                         _ => None,
                     };
-                    self.active = None;
-                    let mut observation = self.finish_observation(usage);
-                    if !sent {
-                        observation.reported_selection = None;
-                    }
-                    return Ok(Some(Event::Finished {
-                        reason: "cancelled".into(),
-                        observation,
-                    }));
+                    return Ok(Some(Step::End(PromptEnd::Finished(
+                        "cancelled".into(),
+                        usage,
+                    ))));
                 }
                 if matches!(active.exchange, Exchange::PromptEnded(Some(_))) {
-                    return Ok(Some(self.finish_prompt_end()));
+                    return Ok(Some(Step::End(self.take_prompt_end())));
                 }
             }
             let frame = match id {
@@ -1563,7 +1563,7 @@ impl Agent {
                 self.steer = None;
                 // A JSON-RPC error, `promptRequired` or any other result: not joined.
                 let injected = reply.is_ok_and(|reply| reply["outcome"] == "injected");
-                return Ok(Some(Event::Steered { injected }));
+                return Ok(Some(Step::Event(Event::Steered { injected })));
             }
             if let Some(reply) = id.and_then(|id| response(&frame, id)) {
                 let end = if frame.get("result").is_none()
@@ -1608,7 +1608,6 @@ impl Agent {
                     if !running {
                         continue;
                     }
-                    self.active = None;
                     // A cancelled cycle follows a Stop or interrupt: outcome
                     // cancelled, as for an interrupted Turn, never failed.
                     let reason = match state.as_str() {
@@ -1616,10 +1615,7 @@ impl Agent {
                         "cancelled" => "cancelled".to_owned(),
                         other => format!("cycle_{other}"),
                     };
-                    return Ok(Some(Event::Finished {
-                        reason,
-                        observation: self.finish_observation(None),
-                    }));
+                    return Ok(Some(Step::End(PromptEnd::Finished(reason, None))));
                 }
                 Some(_) => continue,
                 None => {}
@@ -1644,7 +1640,7 @@ impl Agent {
                         continue;
                     }
                     if let Some(event) = map_update(&params["update"])? {
-                        return Ok(Some(event));
+                        return Ok(Some(Step::Event(event)));
                     }
                 }
                 Some("session/request_permission")
@@ -1652,7 +1648,7 @@ impl Agent {
                         && (!preparing || self.cycle.is_some()) =>
                 {
                     if let Some(event) = self.permission(&frame)? {
-                        return Ok(Some(event));
+                        return Ok(Some(Step::Event(event)));
                     }
                 }
                 _ => self.wire.refuse_request(&frame)?,
@@ -1660,23 +1656,40 @@ impl Agent {
         }
     }
 
-    fn finish_prompt_end(&mut self) -> Event {
-        let Some(Active {
-            exchange: Exchange::PromptEnded(Some(end)),
-            ..
-        }) = self.active.take()
-        else {
-            unreachable!("prompt terminal already checked");
-        };
-        match end {
-            PromptEnd::Finished(reason, usage) => Event::Finished {
-                reason,
-                observation: self.finish_observation(usage),
-            },
-            PromptEnd::Refused(failure) => Event::Refused {
-                failure,
-                observation: self.finish_observation(None),
-            },
+    fn take_prompt_end(&mut self) -> PromptEnd {
+        match &mut self.active.as_mut().expect("active prompt").exchange {
+            Exchange::PromptEnded(end) => end.take().expect("parsed terminal"),
+            _ => unreachable!("parsed terminal"),
+        }
+    }
+
+    fn finish_exchange(&mut self, outcome: PromptEnd, retire: bool) -> ExchangeEnd {
+        let active = self.active.take();
+        let drain = self.cancellation.take();
+        let mut observation = self.finish_observation(match &outcome {
+            PromptEnd::Finished(_, usage) => *usage,
+            _ => None,
+        });
+        let keep_pipe = !retire
+            && self.wire.reusable()
+            && match &outcome {
+                PromptEnd::Preparation(error) => handler::retains_preparation(error),
+                _ => true,
+            };
+        if !keep_pipe {
+            observation.background_pending = false;
+            self.background.reported = Some(false);
+        }
+        if drain.is_some()
+            && active.is_some_and(|active| matches!(active.exchange, Exchange::PromptEnded(None)))
+        {
+            observation.reported_selection = None;
+        }
+        ExchangeEnd {
+            outcome,
+            observation,
+            keep_pipe,
+            drained: drain.is_some_and(|drain| drain.reuse),
         }
     }
 
