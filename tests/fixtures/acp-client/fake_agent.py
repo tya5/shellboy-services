@@ -357,12 +357,14 @@ class Agent:
         elif method == "session/set_config_option":
             config = params.get("configId")
             value = params.get("value")
+            if config == "model" and value == "fake-full" and self.script.get("acceptFullModel"):
+                value = "fake-large"
             offered = session in self.sessions and any(
                 declaration["id"] == config and any(item["value"] == value for item in declaration["options"])
                 for declaration in self.declarations(session)
             )
             if not offered:
-                error(request, -32602, "Unknown session or option")
+                error(request, self.script.get("unofferedSelectionError", -32602), "Unknown session or option")
             elif session in self.active:
                 error(request, -32602, "Session has an active prompt")
             elif config == "model" and value == "fake-large" and self.script.get("refuseSelection"):
@@ -377,6 +379,7 @@ class Agent:
             elif config == "model" and value == "fake-large" and self.script.get("substituteSelection"):
                 result(request, configOptions=self.declarations(session))
             else:
+                model_changed = config == "model" and self.sessions[session] != value
                 if config == "model":
                     self.sessions[session] = value
                 else:
@@ -387,7 +390,7 @@ class Agent:
                     # Exercise a run of ordinary ordered notifications before the reply.
                     for _ in range(257):
                         update(session, {"sessionUpdate": "config_option_update", "configOptions": self.declarations(session)})
-                if config == "model" and value == "fake-large" and self.script.get("cycleDuringSetter"):
+                if model_changed and value == "fake-large" and self.script.get("cycleDuringSetter"):
                     update(session, {"sessionUpdate": "async_task_spawned", "asyncTaskId": "autonomous-fixture",
                                      "taskType": "turn"})
                     update(session, {"sessionUpdate": "agent_message_chunk",

@@ -2443,17 +2443,17 @@ async fn stop_after_the_setter_waits_for_both_boundaries_in_either_order() {
             (&["reply"][..], false),
         ] {
             let wake = Wake::new(json!({
-                "auditSessions":true, "cycleDuringSetter":true, "setterBoundariesOnCancel":order,
+                "auditSessions":true, "acceptFullModel":true, "cycleDuringSetter":true, "setterBoundariesOnCancel":order,
                 "savedSessionId":"fake-session-1",
                 "prompts":{"start":[chunk("ready")], "again":[chunk("again")]},
             }));
             let session = wake.prompt("first", "start", None).await;
             let mut stopped = wake.grant("stopped", Some("must not send"));
-            stopped.model = Some("fake-large".into());
+            stopped.model = Some("fake-full".into());
             let kept = stop_at_cycle_append(&wake, stopped, session).await;
             let mut next = wake.grant("next", Some("again"));
             if reused {
-                next.model = Some("fake-large".into());
+                next.model = Some("fake-full".into());
             }
             let (_keep, cancel) = oneshot::channel();
             wake.turn(next, kept, cancel)
@@ -2463,7 +2463,7 @@ async fn stop_after_the_setter_waits_for_both_boundaries_in_either_order() {
                 .await
                 .unwrap();
             assert_eq!(wake.methods("session/load"), if reused { 0 } else { 1 });
-            assert_eq!(wake.methods("session/set_config_option"), 1);
+            assert_eq!(wake.methods("session/set_config_option"), 1 + usize::from(reused));
             assert!(!wake.dispatched("must not send"));
             assert_eq!(wake.texts("stopped"), ["during setter"]);
             assert_eq!(wake.texts("next"), ["again"]);

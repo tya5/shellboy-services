@@ -385,10 +385,6 @@ struct SelectOption<'a> {
 }
 
 impl<'a> SelectOption<'a> {
-    fn offers(&self, value: &str) -> bool {
-        self.values.iter().any(|(offered, _)| *offered == value)
-    }
-
     /// The agent's name for `value`, if it gave one.
     fn name_of(&self, value: &str) -> Option<&'a str> {
         self.values
@@ -612,6 +608,8 @@ impl std::fmt::Display for SelectionRefused {
 
 impl std::error::Error for SelectionRefused {}
 
+const SELECTION_CATEGORIES: [&str; 2] = ["model", "thought_level"];
+
 /// Selections go through the agent's own options, by ACP category.
 fn selection_field(category: &str) -> handler::SelectionField {
     match category {
@@ -668,11 +666,17 @@ enum Exchange {
     Preparing {
         prompt: HeldPrompt,
         next_option: usize,
-        setter: Option<u64>,
+        setter: Option<PendingSelection>,
         refusal: Option<io::Error>,
     },
     Prompt(u64),
     PromptEnded(Option<PromptEnd>),
+}
+
+struct PendingSelection {
+    id: u64,
+    index: usize,
+    asked: String,
 }
 
 enum PromptEnd {
@@ -783,6 +787,8 @@ pub struct Agent {
     config_options: Vec<Value>,
     /// The options as the session started, so an empty selection restores them.
     initial_options: Vec<Value>,
+    /// The last confirmed (requested, reported) pair in each category.
+    confirmed_selection: [Option<(String, String)>; 2],
     policy: PermissionPolicy,
     pending: VecDeque<HeldPrompt>,
     active: Option<Active>,
@@ -886,6 +892,7 @@ impl Agent {
                 handshake,
                 session_id,
                 initial_options: config_options.clone(),
+                confirmed_selection: [None, None],
                 config_options,
                 policy,
                 pending: VecDeque::new(),
@@ -1147,11 +1154,40 @@ impl Agent {
         {
             return Ok(false);
         }
-        self.config_options = update["configOptions"]
+        self.replace_config_options(&update["configOptions"])?;
+        Ok(true)
+    }
+
+    fn replace_config_options(&mut self, options: &Value) -> io::Result<()> {
+        self.config_options = options
             .as_array()
             .ok_or_else(|| invalid("Invalid agent option declaration"))?
             .clone();
-        Ok(true)
+        for (category, confirmed) in SELECTION_CATEGORIES
+            .into_iter()
+            .zip(&mut self.confirmed_selection)
+        {
+            if confirmed.as_ref().is_some_and(|(_, current)| {
+                select_option(&self.config_options, category)
+                    .is_none_or(|option| option.current != current)
+            }) {
+                *confirmed = None;
+            }
+        }
+        Ok(())
+    }
+
+    fn selection_target<'a>(
+        initial: &'a [Value],
+        prompt: &'a HeldPrompt,
+        index: usize,
+    ) -> Option<&'a str> {
+        [&prompt.model, &prompt.effort][index]
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                select_option(initial, SELECTION_CATEGORIES[index]).map(|option| option.current)
+            })
     }
 
     fn selection_change(
@@ -1159,31 +1195,21 @@ impl Agent {
         prompt: &HeldPrompt,
         index: usize,
     ) -> io::Result<Option<(String, String)>> {
-        let (category, chosen) =
-            [("model", &prompt.model), ("thought_level", &prompt.effort)][index];
-        let target = chosen
-            .as_deref()
-            .filter(|value| !value.is_empty())
-            .or_else(|| {
-                select_option(&self.initial_options, category).map(|option| option.current)
-            });
-        let Some(target) = target else {
+        let category = SELECTION_CATEGORIES[index];
+        let Some(target) = Self::selection_target(&self.initial_options, prompt, index) else {
             return Ok(None);
         };
         let option = select_option(&self.config_options, category)
-            .filter(|option| option.offers(target))
             .ok_or_else(|| selection_refused(category, &self.config_options))?;
-        Ok((option.current != target).then(|| (option.id.to_owned(), target.to_owned())))
+        let confirmed = self.confirmed_selection[index]
+            .as_ref()
+            .is_some_and(|(asked, current)| asked == target && current == option.current);
+        Ok((option.current != target && !confirmed)
+            .then(|| (option.id.to_owned(), target.to_owned())))
     }
 
     fn accept_setter(&mut self, frame: &Value, id: u64) -> Option<io::Result<()>> {
-        response(frame, id).map(|reply| {
-            self.config_options = reply?["configOptions"]
-                .as_array()
-                .ok_or_else(|| invalid("Invalid agent option declaration"))?
-                .clone();
-            Ok(())
-        })
+        response(frame, id).map(|reply| self.replace_config_options(&reply?["configOptions"]))
     }
 
     /// Advance only at the two exchange boundaries: the cycle ends, or the setter replies.
@@ -1212,14 +1238,18 @@ impl Agent {
             let index = *next_option;
             *next_option += 1;
             if let Some((config_id, value)) = self.selection_change(prompt, index)? {
-                *setter = Some(
-                    self.wire
-                        .request(
-                            "session/set_config_option",
-                            json!({"sessionId":self.session_id,"configId":config_id,"value":value}),
-                        )
-                        .map_err(|error| StartProblem::exchange(AgentStartStep::Option, error))?,
-                );
+                let id = self
+                    .wire
+                    .request(
+                        "session/set_config_option",
+                        json!({"sessionId":self.session_id,"configId":config_id,"value":value}),
+                    )
+                    .map_err(|error| StartProblem::exchange(AgentStartStep::Option, error))?;
+                *setter = Some(PendingSelection {
+                    id,
+                    index,
+                    asked: value,
+                });
                 self.active = Some(active);
                 return Ok(());
             }
@@ -1266,6 +1296,14 @@ impl Agent {
         let Some(prompt) = self.pending.pop_front() else {
             return Ok(false);
         };
+        for (index, confirmed) in self.confirmed_selection.iter_mut().enumerate() {
+            if confirmed.as_ref().is_some_and(|(asked, _)| {
+                Self::selection_target(&self.initial_options, &prompt, index)
+                    != Some(asked.as_str())
+            }) {
+                *confirmed = None;
+            }
+        }
         let changed = self.selection_change(&prompt, 0)?.is_some()
             || self.selection_change(&prompt, 1)?.is_some();
         if changed {
@@ -1372,8 +1410,11 @@ impl Agent {
                 (has_cycle, PromptCancellation::NotSent)
             }
             Exchange::Preparing { setter, .. } => {
-                if setter.is_some_and(|id| {
-                    matches!(self.wire.retire_unsent(id), SendDisposition::UnsentRetired)
+                if setter.as_ref().is_some_and(|pending| {
+                    matches!(
+                        self.wire.retire_unsent(pending.id),
+                        SendDisposition::UnsentRetired
+                    )
                 }) {
                     *setter = None;
                 }
@@ -1503,7 +1544,9 @@ impl Agent {
                 .ok_or_else(|| invalid("No active prompt"))?;
             let (id, preparing, setter) = match &active.exchange {
                 Exchange::Cycle | Exchange::PromptEnded(_) => (None, false, None),
-                Exchange::Preparing { setter, .. } => (None, true, *setter),
+                Exchange::Preparing { setter, .. } => {
+                    (None, true, setter.as_ref().map(|pending| pending.id))
+                }
                 Exchange::Prompt(id) => (Some(*id), false, None),
             };
             let running = self.cancellation.is_none();
@@ -1538,15 +1581,31 @@ impl Agent {
                     ..
                 }) = &mut self.active
                 {
-                    *setter = None;
-                    if let Err(error) = reply {
-                        let error = StartProblem::exchange(AgentStartStep::Option, error);
-                        if running {
-                            *refusal = Some(error);
-                        } else if !start_problem(&error).is_some_and(|problem| {
-                            matches!(problem.reason, AgentStartCause::AgentError { .. })
-                        }) {
-                            return Err(error);
+                    let pending = setter.take().expect("matched setter reply");
+                    let category = SELECTION_CATEGORIES[pending.index];
+                    match reply {
+                        Ok(()) if running => {
+                            self.confirmed_selection[pending.index] =
+                                select_option(&self.config_options, category)
+                                    .map(|option| (pending.asked, option.current.to_owned()));
+                        }
+                        Ok(()) => {}
+                        Err(error) => {
+                            let error = StartProblem::exchange(AgentStartStep::Option, error);
+                            let code =
+                                start_problem(&error).and_then(|problem| match problem.reason {
+                                    AgentStartCause::AgentError { code } => Some(code),
+                                    _ => None,
+                                });
+                            if running {
+                                *refusal = Some(if code == Some(-32602) {
+                                    selection_refused(category, &self.config_options)
+                                } else {
+                                    error
+                                });
+                            } else if code.is_none() {
+                                return Err(error);
+                            }
                         }
                     }
                 }
