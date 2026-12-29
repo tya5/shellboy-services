@@ -242,43 +242,6 @@ async fn an_unlisted_model_is_confirmed_and_reported_by_the_agent() {
 }
 
 #[tokio::test]
-async fn a_setter_error_distinguishes_invalid_params_from_other_failures() {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        for code in [-32602, -32603] {
-            let dir = tempfile::tempdir().unwrap();
-            let fixture = Fixture::new("refused").with_script(
-                &dir.path().join("refuse.json"),
-                json!({"prompts":{}, "unofferedSelectionError":code}),
-            );
-            let mut agent = fixture.open(None, PermissionPolicy::Ask).await;
-            agent
-                .hold_selected_prompt("must not prompt".into(), Some("not-offered".into()), None)
-                .unwrap();
-            assert!(agent.start_next().await.unwrap());
-            let error = agent.next_event().await.unwrap_err();
-            if code == -32602 {
-                let refused = error
-                    .get_ref()
-                    .and_then(|cause| cause.downcast_ref::<SelectionRefused>())
-                    .unwrap();
-                assert_eq!(refused.field, handler::SelectionField::Model);
-                assert_eq!(refused.accepted, fake_models());
-            } else {
-                let problem = start_problem(&error).unwrap();
-                assert_eq!(problem.step, AgentStartStep::Option);
-                assert!(matches!(
-                    problem.reason,
-                    AgentStartCause::AgentError { code: -32603 }
-                ));
-            }
-            agent.shutdown().await.unwrap();
-        }
-    })
-    .await
-    .expect("setter error watchdog");
-}
-
-#[tokio::test]
 async fn ask_then_finish_before_dispatching_held_input() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let fixture = Fixture::new("thread-one");

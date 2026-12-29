@@ -1119,9 +1119,14 @@ for line in sys.stdin:
     #[tokio::test]
     async fn selection_refusals_preserve_an_adopted_session() {
         tokio::time::timeout(Duration::from_secs(20), async {
-            for mode in ["ordinary", "refuseSelection", "substituteSelection", "invalidateModelOnEffort", "changeSelection"] {
+            for mode in ["ordinary", "refuseSelection", "otherError", "substituteSelection", "invalidateModelOnEffort", "changeSelection"] {
                 let mut fixture = ServingFixture::new();
-                let config = fixture.config(json!({"prompts":{},"selectionWitness":true,"savedSessionId":"fake-session-1",(mode):true}));
+                let mut script = json!({"prompts":{},"selectionWitness":true,"savedSessionId":"fake-session-1",(mode):true});
+                if mode == "otherError" {
+                    script["refuseSelection"] = json!(true);
+                    script["selectionErrorCode"] = json!(-32603);
+                }
+                let config = fixture.config(script);
                 let owner = fixture.owner.clone();
                 let handler = run_with_session_budget(owner.clone(), config, 1, || {});
                 let drive = async {
@@ -1134,16 +1139,16 @@ for line in sys.stdin:
                     }
                     let requested = if mode == "ordinary" { "not-offered" } else { "fake-large" };
                     fixture.grant("A", "requested", "requested", Some(&saved), Some(requested));
-                    if mode == "ordinary" {
+                    if matches!(mode, "ordinary" | "refuseSelection") {
                         let offered = [("fake-small", "Fake Small"), ("fake-large", "Fake Large")].map(|(value, name)| AgentOption { value: value.into(), name: Some(name.into()) });
                         fixture.finish("requested", Outcome::Failed, Some(FailureReason::SelectionRefused { field: SelectionField::Model, accepted: offered.into() })).await;
-                    } else if mode == "refuseSelection" {
+                    } else if mode == "otherError" {
                         use shellboy_cgi::acp_client::handler::{AgentStartCause, AgentStartStep};
-                        fixture.finish("requested", Outcome::Failed, Some(FailureReason::StartFailed { step: AgentStartStep::Option, cause: AgentStartCause::AgentError { code: -32602 } })).await;
+                        fixture.finish("requested", Outcome::Failed, Some(FailureReason::StartFailed { step: AgentStartStep::Option, cause: AgentStartCause::AgentError { code: -32603 } })).await;
                     } else {
                         assert_eq!(fixture.finish("requested", Outcome::Completed, None).await.as_deref(), Some(saved.as_str()));
                     }
-                    if mode == "ordinary" {
+                    if matches!(mode, "ordinary" | "refuseSelection" | "otherError") {
                         fixture.grant("A", "default", "default", Some(&saved), None);
                         assert_eq!(fixture.finish("default", Outcome::Completed, None).await.as_deref(), Some(saved.as_str()));
                     }
@@ -1156,7 +1161,7 @@ for line in sys.stdin:
                 let mut prompts: Vec<_> = rows.iter().filter_map(|row| Some((row["prompt"].as_str()?, row["model"].as_str()?, row["effort"].as_str()?))).collect();
                 let mut expected = match mode {
                     "ordinary" => vec![("first", "fake-large", "high"), ("same", "fake-large", "high"), ("default", "fake-small", "low")],
-                    "refuseSelection" => vec![("first", "fake-small", "low")],
+                    "refuseSelection" | "otherError" => vec![("first", "fake-small", "low"), ("default", "fake-small", "low")],
                     "changeSelection" => vec![("first", "fake-small", "low"), ("requested", "fake-large", "high")],
                     _ => vec![("first", "fake-small", "low"), ("requested", "fake-small", "high")],
                 };

@@ -267,7 +267,7 @@ pub enum SelectionField {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FailureReason {
-    /// The agent's live session did not offer the selected value (Core #739).
+    /// The live session rejected the selection or had no option for it (Core #739).
     /// `accepted` is what that session offered for `field`; empty when it offered no list.
     SelectionRefused {
         field: SelectionField,
