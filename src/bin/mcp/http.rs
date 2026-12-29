@@ -142,7 +142,7 @@ fn check_status(status: StatusCode) -> io::Result<()> {
 fn rpc_reply(bytes: &[u8], id: u64) -> io::Result<Option<Value>> {
     let value: Value =
         serde_json::from_slice(bytes).map_err(|_| io::Error::other("Invalid MCP HTTP response"))?;
-    if value["id"].as_u64() != Some(id) || value.get("method").is_some() {
+    if !super::is_reply_for(&value, id) {
         return Ok(None);
     }
     if value["jsonrpc"] != "2.0" || value.get("error").is_some() {

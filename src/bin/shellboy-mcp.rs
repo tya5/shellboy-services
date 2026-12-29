@@ -369,6 +369,10 @@ struct Session {
     output: BufReader<ChildStdout>,
 }
 
+fn is_reply_for(message: &Value, id: u64) -> bool {
+    message.get("method").is_none() && message["id"].as_u64() == Some(id)
+}
+
 impl Session {
     fn start(command: &[String], source: &Source) -> io::Result<(Self, Diagnostics)> {
         let (program, args) = command
@@ -409,11 +413,22 @@ impl Session {
                 ));
             }
             let message: Value = serde_json::from_str(line.trim()).map_err(io::Error::other)?;
-            if message.get("id").and_then(Value::as_u64) == Some(expected) {
+            if let Some(method) = message.get("method") {
+                if let Some(id) = message.get("id") {
+                    let response = if method == "ping" {
+                        json!({"jsonrpc":"2.0","id":id,"result":{}})
+                    } else {
+                        json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method not found"}})
+                    };
+                    self.send(&response)?;
+                }
+            } else if is_reply_for(&message, expected) {
                 if let Some(error) = message.get("error") {
                     return Err(io::Error::other(format!("MCP error: {error}")));
                 }
-                return Ok(message.get("result").cloned().unwrap_or(Value::Null));
+                return message.get("result").cloned().ok_or_else(|| {
+                    io::Error::other("MCP stdio response omitted both result and error")
+                });
             }
         }
     }
