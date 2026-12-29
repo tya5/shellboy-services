@@ -29,6 +29,9 @@ pub(super) struct FakeOwner {
     checks: Mutex<Vec<(String, CheckReport)>>,
     pub(super) origins: Mutex<Vec<(bool, String)>>,
     pub(super) held_append: Mutex<Option<HeldAppend>>,
+    fail_retirement: bool,
+    wait_for_retirement_on_bind: bool,
+    retired: tokio::sync::Notify,
     /// Core's definite refusal of a mid-turn input acknowledgement (#730).
     pub(super) refuse_input: std::sync::atomic::AtomicBool,
     /// `background_pending` of each finish, in order.
@@ -70,10 +73,14 @@ impl HandlerClient for FakeOwner {
         ))
     }
     async fn retire_process(&self, launch: &str) -> io::Result<()> {
+        if self.fail_retirement {
+            return Err(io::Error::other("Core did not confirm process retirement"));
+        }
         self.origins
             .lock()
             .unwrap()
             .push((false, launch.strip_prefix("fixture:").unwrap().into()));
+        self.retired.notify_one();
         Ok(())
     }
     async fn turn_start(&self) -> io::Result<TurnStart> {
@@ -92,6 +99,9 @@ impl HandlerClient for FakeOwner {
         attempt: &str,
         update: Update,
     ) -> io::Result<AppendReply> {
+        if self.wait_for_retirement_on_bind && matches!(update, Update::Session { .. }) {
+            self.retired.notified().await;
+        }
         let refuse = matches!(update, Update::Input { .. })
             && self.refuse_input.load(std::sync::atomic::Ordering::SeqCst);
         self.updates.lock().unwrap().push((
@@ -996,6 +1006,18 @@ async fn session_turn_with(
     session: Value,
     attachments: Value,
 ) -> (Arc<FakeOwner>, Vec<Value>) {
+    let owner = Arc::new(FakeOwner::default());
+    let (result, rows) = attempt_session_turn(&owner, script, session, attachments).await;
+    result.unwrap();
+    (owner, rows)
+}
+
+async fn attempt_session_turn(
+    owner: &Arc<FakeOwner>,
+    script: Value,
+    session: Value,
+    attachments: Value,
+) -> (io::Result<()>, Vec<Value>) {
     let root = tempfile::tempdir().unwrap();
     let audit_path = root.path().join("audit.jsonl");
     let fixture = Fixture::new("session-thread")
@@ -1008,10 +1030,9 @@ async fn session_turn_with(
         "input":[{"role":"user","content":[{"type":"input_text","text":"hello"}]}], "attachments":attachments,
     }))
     .unwrap();
-    let owner = Arc::new(FakeOwner::default());
     let (_keep, cancel) = oneshot::channel();
-    let kept = runtime::turn(
-        Arc::clone(&owner),
+    let result = match runtime::turn(
+        Arc::clone(owner),
         &fixture.command(),
         grant,
         None,
@@ -1019,17 +1040,18 @@ async fn session_turn_with(
         closed_inputs(),
     )
     .await
-    .unwrap();
-    if let Some(session) = kept {
-        session.shutdown().await.unwrap();
-    }
+    {
+        Ok(Some(session)) => session.shutdown().await.map(|_| ()),
+        Ok(None) => Ok(()),
+        Err(error) => Err(error),
+    };
     // An agent that was never spawned audited nothing.
     let rows = if audit_path.exists() {
         audit(&audit_path)
     } else {
         Vec::new()
     };
-    (owner, rows)
+    (result, rows)
 }
 
 fn session_script(extra: Value) -> Value {
@@ -1217,6 +1239,112 @@ async fn typed_not_found_or_missing_load_hands_off_in_the_same_turn() {
 }
 
 #[tokio::test]
+async fn startup_reports_the_step_before_any_prompt() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for (extra, session, step, cause) in [
+            (
+                json!({"protocolVersion":2}),
+                json!({"mode":"fresh"}),
+                AgentStartStep::Handshake,
+                AgentStartCause::UnsupportedVersion,
+            ),
+            (
+                json!({"exitDuringInitialize":37}),
+                json!({"mode":"fresh"}),
+                AgentStartStep::Handshake,
+                AgentStartCause::Exited(AgentStartExit::Code { code: 37 }),
+            ),
+            (
+                json!({"emptyNewSession":true}),
+                json!({"mode":"continue","id":"gone"}),
+                AgentStartStep::NewSession,
+                AgentStartCause::InvalidReply,
+            ),
+            (
+                json!({"refuseInitialize":true}),
+                json!({"mode":"fresh"}),
+                AgentStartStep::Handshake,
+                AgentStartCause::AgentError { code: -32603 },
+            ),
+        ] {
+            let (owner, rows) = session_turn(session_script(extra), session).await;
+            assert!(audited(&rows, "prompt_text").is_empty());
+            assert_eq!(
+                *owner.failure_reasons.lock().unwrap(),
+                [Some(FailureReason::StartFailed { step, cause })]
+            );
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn staged_prompt_is_reported_as_unsent_after_the_agent_exits() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let owner = Arc::new(FakeOwner {
+            wait_for_retirement_on_bind: true,
+            ..FakeOwner::default()
+        });
+        let (result, rows) = attempt_session_turn(
+            &owner,
+            session_script(json!({"exitAfterNew":37})),
+            json!({"mode":"fresh"}),
+            json!([]),
+        )
+        .await;
+        result.unwrap();
+        assert!(audited(&rows, "prompt_text").is_empty());
+        assert_eq!(
+            *owner.failure_reasons.lock().unwrap(),
+            [Some(FailureReason::StartFailed {
+                step: AgentStartStep::Prompt,
+                cause: AgentStartCause::Exited(AgentStartExit::Code { code: 37 }),
+            })]
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn startup_failure_is_kept_when_process_retirement_fails() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let owner = Arc::new(FakeOwner {
+            fail_retirement: true,
+            ..FakeOwner::default()
+        });
+        let (result, rows) = attempt_session_turn(
+            &owner,
+            session_script(json!({"protocolVersion":2})),
+            json!({"mode":"fresh"}),
+            json!([]),
+        )
+        .await;
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Core did not confirm process retirement")
+        );
+        assert_eq!(
+            *owner.failure_reasons.lock().unwrap(),
+            [Some(FailureReason::StartFailed {
+                step: AgentStartStep::Handshake,
+                cause: AgentStartCause::UnsupportedVersion
+            })]
+        );
+        assert!(audited(&rows, "prompt_text").is_empty());
+        assert_eq!(
+            *owner.origins.lock().unwrap(),
+            [(true, "session-attempt".into())]
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn ambiguous_load_failure_neither_replaces_nor_prompts() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let script = session_script(json!({"systemPrompt":true, "ambiguousLoad":true}));
@@ -1230,7 +1358,10 @@ async fn ambiguous_load_failure_neither_replaces_nor_prompts() {
         assert!(session_updates(&owner).is_empty());
         assert_eq!(
             *owner.failure_reasons.lock().unwrap(),
-            [Some(FailureReason::SessionResumeFailed)]
+            [Some(FailureReason::StartFailed {
+                step: AgentStartStep::LoadSession,
+                cause: AgentStartCause::AgentError { code: -32603 }
+            })]
         );
         assert_eq!(
             *owner.finishes.lock().unwrap(),
@@ -1439,8 +1570,12 @@ fn session_update_matches_the_core_wire() {
             "capabilities":{"load_session":false}})
     );
     assert_eq!(
-        serde_json::to_value(FailureReason::SessionResumeFailed).unwrap(),
-        json!("session_resume_failed")
+        serde_json::to_value(FailureReason::StartFailed {
+            step: AgentStartStep::Handshake,
+            cause: AgentStartCause::Exited(AgentStartExit::Signal { signal: 9 })
+        })
+        .unwrap(),
+        json!({"start_failed":{"step":"handshake","cause":{"exited":{"signal":9}}}})
     );
 }
 

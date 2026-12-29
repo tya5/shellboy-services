@@ -1073,9 +1073,12 @@ for line in sys.stdin:
                     }
                     let requested = if mode == "ordinary" { "not-offered" } else { "fake-large" };
                     fixture.grant("A", "requested", "requested", Some(&saved), Some(requested));
-                    if matches!(mode, "ordinary" | "refuseSelection") {
+                    if mode == "ordinary" {
                         let offered = [("fake-small", "Fake Small"), ("fake-large", "Fake Large")].map(|(value, name)| AgentOption { value: value.into(), name: Some(name.into()) });
                         fixture.finish("requested", Outcome::Failed, Some(FailureReason::SelectionRefused { field: SelectionField::Model, accepted: offered.into() })).await;
+                    } else if mode == "refuseSelection" {
+                        use shellboy_cgi::acp_client::handler::{AgentStartCause, AgentStartStep};
+                        fixture.finish("requested", Outcome::Failed, Some(FailureReason::StartFailed { step: AgentStartStep::Option, cause: AgentStartCause::AgentError { code: -32602 } })).await;
                     } else {
                         assert_eq!(fixture.finish("requested", Outcome::Completed, None).await.as_deref(), Some(saved.as_str()));
                     }

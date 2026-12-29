@@ -1,13 +1,14 @@
 //! One native ACP session per Thread; the coordinator owns settlement and routing.
 
 use super::{
-    AppendRefused, CoreRefusal, FailureReason, FinishReply, HandlerClient, InputBatch, Outcome,
-    ResumeUnavailable, SessionCapabilities, SessionGrant, SessionStart, StartRefusal, Trigger,
-    TurnGrant, TurnStart, Update, check_append_attempt, drive_prompt, refuse_turn,
-    refuse_turn_with_reason,
+    AgentStartCause, AgentStartStep, AppendRefused, CoreRefusal, FailureReason, FinishReply,
+    HandlerClient, InputBatch, Outcome, ResumeUnavailable, SessionCapabilities, SessionGrant,
+    SessionStart, StartRefusal, Trigger, TurnGrant, TurnStart, Update, check_append_attempt,
+    drive_prompt, refuse_turn, refuse_turn_with_reason,
 };
 use crate::acp_client::{
-    Agent, Autonomous, Launch, PermissionPolicy, SelectionRefused, SessionRequest, SessionStartup,
+    Agent, Autonomous, ChildExit, Launch, PermissionPolicy, SelectionRefused, SessionRequest,
+    SessionStartup, StartProblem, StartupFailure, start_problem,
 };
 use serde_json::Value;
 use std::{ffi::OsString, io, path::PathBuf, sync::Arc};
@@ -320,22 +321,25 @@ async fn turn_grant(
             startup,
         ),
         Err(error) => {
-            let reason = match error
+            if let Some(failure) = error
                 .get_ref()
-                .and_then(|cause| cause.downcast_ref::<super::super::StartupFailure>())
+                .and_then(|cause| cause.downcast_ref::<StartupFailure>())
             {
-                Some(failure) if failure.disposition.is_err() => return Err(error),
-                Some(failure) => failure
-                    .cause
-                    .get_ref()
-                    .is_some_and(|cause| cause.is::<super::super::SavedSessionLoadFailed>())
-                    .then_some(FailureReason::SessionResumeFailed),
-                None => {
-                    owner.retire_process(&launch_id).await?;
-                    None
+                let reason = start_problem(&failure.cause)
+                    .map(|problem| problem.reported(failure.disposition.as_ref().ok().copied()));
+                let reported =
+                    refuse_turn_with_reason(&*owner, &grant.attempt_id, reason, false).await;
+                if failure.disposition.is_err() {
+                    return Err(error);
                 }
-            };
-            refuse_turn_with_reason(&*owner, &grant.attempt_id, reason, false).await?;
+                reported?;
+            } else {
+                let cleanup = owner.retire_process(&launch_id).await;
+                let reason = start_problem(&error).map(|problem| problem.reported(None));
+                let reported =
+                    refuse_turn_with_reason(&*owner, &grant.attempt_id, reason, false).await;
+                cleanup.and(reported)?;
+            }
             return Ok(None);
         }
     };
@@ -487,7 +491,41 @@ async fn run_prompt(
             }
             return Ok(retained);
         }
-        Some(Ok(false) | Err(_)) | None => {
+        Some(Err(error)) => {
+            if let Some(problem) = start_problem(&error) {
+                // A rejected setter did not invalidate an adopted session.
+                if !fresh
+                    && problem.step == AgentStartStep::Option
+                    && matches!(problem.reason, AgentStartCause::AgentError { .. })
+                {
+                    let pending = session.agent.pending_at_finish();
+                    let reported = refuse_turn_with_reason(
+                        owner,
+                        &grant.attempt_id,
+                        Some(problem.reported(None)),
+                        pending,
+                    )
+                    .await;
+                    if let Err(error) = reported {
+                        session.shutdown().await?;
+                        return Err(error);
+                    }
+                    return Ok(Some(session));
+                }
+                report_retired_start(owner, &grant.attempt_id, problem, session.shutdown().await)
+                    .await?;
+                return Ok(None);
+            }
+            session.shutdown().await?;
+            return Err(error);
+        }
+        Some(Ok(false)) => {
+            session.shutdown().await?;
+            return Err(io::Error::other(
+                "Initial ACP prompt reservation did not start",
+            ));
+        }
+        None => {
             session.shutdown().await?;
             refuse_turn(owner, &grant.attempt_id).await?;
             return Ok(None);
@@ -552,12 +590,24 @@ async fn settle(
             Ok(None)
         }
         Err(error) => {
-            session.shutdown().await?;
-            if error.get_ref().is_some_and(|cause| {
-                cause.is::<super::MissingPromptTerminal>()
-                    || cause.is::<crate::acp_client::wire::UnsentPrompt>()
-            }) {
-                // No terminal result can adopt this session. Report once after retiring it.
+            let cleanup = session.shutdown().await;
+            if error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<crate::acp_client::wire::UnsentPrompt>())
+            {
+                let problem = StartProblem {
+                    step: AgentStartStep::Prompt,
+                    reason: AgentStartCause::Closed,
+                };
+                report_retired_start(owner, attempt, &problem, cleanup).await?;
+                return Ok(None);
+            }
+            cleanup?;
+            if error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<super::MissingPromptTerminal>())
+            {
+                // The prompt may have reached the agent; do not report this as startup.
                 refuse_turn(owner, attempt).await?;
                 Ok(None)
             } else {
@@ -565,6 +615,18 @@ async fn settle(
             }
         }
     }
+}
+
+/// Report the startup fact even if retirement failed; the worker must still fail closed.
+async fn report_retired_start(
+    owner: &impl HandlerClient,
+    attempt: &str,
+    problem: &StartProblem,
+    cleanup: io::Result<ChildExit>,
+) -> io::Result<()> {
+    let reason = problem.reported(cleanup.as_ref().ok().copied());
+    let reported = refuse_turn_with_reason(owner, attempt, Some(reason), false).await;
+    cleanup.and(reported)
 }
 
 fn text_prompt(grant: &TurnGrant) -> Option<String> {

@@ -216,26 +216,20 @@ async fn a_selected_model_is_reported_with_the_agents_name() {
 async fn a_refused_selection_carries_the_live_sessions_options() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let dir = tempfile::tempdir().unwrap();
-        // Not offered by the session, and offered but refused by the agent's setter.
-        for (script, model) in [
-            (json!({"prompts":{}}), "not-offered"),
-            (json!({"prompts":{}, "refuseSelection":true}), "fake-large"),
-        ] {
-            let fixture =
-                Fixture::new("refused").with_script(&dir.path().join("refuse.json"), script);
-            let mut agent = fixture.open(None, PermissionPolicy::Ask).await;
-            agent
-                .hold_selected_prompt("Reply with OK.".into(), Some(model.into()), None)
-                .unwrap();
-            let error = agent.start_next().await.unwrap_err();
-            let refused = error
-                .get_ref()
-                .and_then(|cause| cause.downcast_ref::<SelectionRefused>())
-                .expect("selection refusal");
-            assert_eq!(refused.field, handler::SelectionField::Model);
-            assert_eq!(refused.accepted, fake_models());
-            agent.shutdown().await.unwrap();
-        }
+        let fixture = Fixture::new("refused")
+            .with_script(&dir.path().join("refuse.json"), json!({"prompts":{}}));
+        let mut agent = fixture.open(None, PermissionPolicy::Ask).await;
+        agent
+            .hold_selected_prompt("Reply with OK.".into(), Some("not-offered".into()), None)
+            .unwrap();
+        let error = agent.start_next().await.unwrap_err();
+        let refused = error
+            .get_ref()
+            .and_then(|cause| cause.downcast_ref::<SelectionRefused>())
+            .expect("selection refusal");
+        assert_eq!(refused.field, handler::SelectionField::Model);
+        assert_eq!(refused.accepted, fake_models());
+        agent.shutdown().await.unwrap();
     })
     .await
     .expect("refused selection watchdog");
@@ -367,6 +361,52 @@ async fn prompt_and_cancel_progress_while_peer_fills_stdout() {
         assert!(matches!(agent.next_event().await.unwrap(), Event::Finished { reason, .. } if reason == "end_turn"));
         agent.shutdown().await.unwrap();
     }).await.expect("duplex pipe watchdog");
+}
+
+#[tokio::test]
+async fn startup_rejects_an_empty_command_before_spawning() {
+    let root = tempfile::tempdir().unwrap();
+    let error = Agent::open(
+        Launch::new(&[], &[]),
+        root.path(),
+        None,
+        PermissionPolicy::Ask,
+        pending(),
+    )
+    .await
+    .err()
+    .expect("empty command must fail");
+    assert_eq!(
+        start_problem(&error).unwrap().reported(None),
+        FailureReason::StartFailed {
+            step: AgentStartStep::Program,
+            cause: AgentStartCause::InvalidSetup,
+        }
+    );
+}
+
+#[tokio::test]
+async fn startup_keeps_the_os_spawn_error_without_the_command() {
+    let root = tempfile::tempdir().unwrap();
+    let argv = [root.path().join("missing-fixture-program").into_os_string()];
+    let error = Agent::open(
+        Launch::new(&argv, &[]),
+        root.path(),
+        None,
+        PermissionPolicy::Ask,
+        pending(),
+    )
+    .await
+    .err()
+    .expect("missing program must fail");
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    assert!(matches!(
+        start_problem(&error).unwrap().reported(None),
+        FailureReason::StartFailed {
+            step: AgentStartStep::Program,
+            cause: AgentStartCause::OsError { code: Some(_) },
+        }
+    ));
 }
 
 #[tokio::test]

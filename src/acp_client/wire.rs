@@ -69,10 +69,13 @@ impl Wire {
         cwd: Option<&Path>,
         report_exit: impl std::future::Future<Output = io::Result<()>> + Send + 'static,
     ) -> io::Result<Self> {
-        let (program, args) = launch
-            .argv
-            .split_first()
-            .ok_or_else(|| invalid("Missing agent command"))?;
+        let (program, args) = launch.argv.split_first().ok_or_else(|| {
+            super::StartProblem::new_error(
+                io::ErrorKind::InvalidData,
+                super::AgentStartStep::Program,
+                super::AgentStartCause::InvalidSetup,
+            )
+        })?;
         let mut command = Command::new(program);
         if let Some(cwd) = cwd {
             command.current_dir(cwd);

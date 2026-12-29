@@ -68,16 +68,18 @@ inherited API key over its subscription login.
   in the same Turn. "Cannot resume" means the agent does not advertise
   `loadSession`, or it answers the load with ACP `-32002` (Resource not found)
   and a `data.sessionId` equal to the requested ID. Any other load failure
-  fails the Turn with `session_resume_failed`. No replacement session is
+  fails the Turn with `start_failed` at `load_session`. No replacement session is
   opened and no prompt is sent; the person can reset the Thread's agent
   session to start from its History. An uncertain prompt is never replayed.
 - A Turn the client ends as failed carries Core's typed reason when it knows
-  one: `input_unsupported` for grant input it cannot give the agent
+  one: `start_failed` names the step and a bounded fact when the Turn's prompt
+  did not reach the agent. It does not trigger automatic retry.
+  Other reasons include `input_unsupported` for grant input it cannot give the agent
   (attachments, non-text input, a token setting), `agent_stopped` with the
   ACP stop reason (`max_tokens`, `max_turn_requests` or `refusal`), and
   `agent_error` with the code of the agent's JSON-RPC error reply to the
-  prompt, `selection_refused` (Core #734, #739) with the `field` the agent did
-  not accept (`model` or `effort`) and `accepted`, the live session's own options
+  prompt, `selection_refused` (Core #734, #739) with the `field` whose selected value the live session did
+  not offer (`model` or `effort`) and `accepted`, the live session's own options
   for it (below), and `usage_limit` (Core #737) when the error's `code` and `data`
   say the agent's plan or usage limit rejected the prompt, with `resets_at`
   (Unix seconds UTC) when the agent named the reset. That mapping lives in

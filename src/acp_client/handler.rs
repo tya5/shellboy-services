@@ -274,17 +274,17 @@ pub enum FailureReason {
         #[serde(skip_serializing_if = "Vec::is_empty")]
         accepted: Vec<AgentOption>,
     },
-    SessionResumeFailed,
+    /// The handler proved this Turn's prompt never reached the agent.
+    StartFailed {
+        step: AgentStartStep,
+        cause: AgentStartCause,
+    },
     /// The grant carries input this client cannot give the agent.
     InputUnsupported,
     /// The agent ended the prompt with an ACP stop reason that is not a completion.
-    AgentStopped {
-        stop_reason: AgentStopReason,
-    },
+    AgentStopped { stop_reason: AgentStopReason },
     /// The agent answered the prompt with a JSON-RPC error; only its code is kept.
-    AgentError {
-        code: i64,
-    },
+    AgentError { code: i64 },
     /// The agent's plan or usage limit stopped the prompt (Core #737). `resets_at` is
     /// Unix seconds UTC; `None` when the agent named no reset. Core validates it
     /// against its own clock.
@@ -292,6 +292,43 @@ pub enum FailureReason {
         #[serde(skip_serializing_if = "Option::is_none")]
         resets_at: Option<i64>,
     },
+}
+
+// Mirrors the Core #800 wire contract. Services owns only the sending side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentStartStep {
+    Program,
+    Handshake,
+    NewSession,
+    LoadSession,
+    Option,
+    Prompt,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentStartCause {
+    OsError {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        code: Option<i32>,
+    },
+    Exited(AgentStartExit),
+    Closed,
+    AgentError {
+        code: i64,
+    },
+    InvalidReply,
+    UnsupportedVersion,
+    InvalidSetup,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum AgentStartExit {
+    Code { code: i32 },
+    Signal { signal: i32 },
+    Unknown {},
 }
 
 /// The ACP stop reasons that end a prompt unfinished (`end_turn` and `cancelled` are not failures).
