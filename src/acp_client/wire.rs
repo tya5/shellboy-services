@@ -21,8 +21,6 @@ struct ShutdownIo {
     output: BufReader<ChildStdout>,
     outgoing: VecDeque<Outgoing>,
     sent: usize,
-    write_failure: Option<io::Error>,
-    drained: bool,
 }
 
 struct Outgoing {
@@ -87,6 +85,8 @@ pub(super) struct Wire {
     outgoing: VecDeque<Outgoing>,
     queued_bytes: usize,
     sent: usize,
+    write_failure: Option<io::Error>,
+    drained: bool,
 }
 
 impl Wire {
