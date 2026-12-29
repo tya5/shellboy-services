@@ -1,25 +1,8 @@
-use std::{collections::BTreeSet, path::Path, process::Command};
-
-fn binary_name(path: &str) -> &str {
-    Path::new(path).file_stem().unwrap().to_str().unwrap()
-}
+use std::{path::Path, process::Command};
 
 #[test]
 fn shipped_binaries_identify_themselves_and_their_docs_without_configuration() {
     let cwd = tempfile::tempdir().unwrap();
-    let bins = [
-        env!("CARGO_BIN_EXE_shellboy-acp"),
-        env!("CARGO_BIN_EXE_shellboy-acp-client"),
-        env!("CARGO_BIN_EXE_shellboy-cgi"),
-        env!("CARGO_BIN_EXE_shellboy-chat"),
-        env!("CARGO_BIN_EXE_shellboy-directory"),
-        env!("CARGO_BIN_EXE_shellboy-editor"),
-        env!("CARGO_BIN_EXE_shellboy-login"),
-        env!("CARGO_BIN_EXE_shellboy-mcp"),
-        env!("CARGO_BIN_EXE_shellboy-path-picker"),
-        env!("CARGO_BIN_EXE_shellboy-team"),
-        env!("CARGO_BIN_EXE_shellboy-trigger"),
-    ];
     // The release packaging workflow uses the same Cargo target inventory.
     let metadata = Command::new(env!("CARGO"))
         .args(["metadata", "--locked", "--no-deps", "--format-version", "1"])
@@ -31,7 +14,7 @@ fn shipped_binaries_identify_themselves_and_their_docs_without_configuration() {
         "Cargo bin inventory: {metadata:?}"
     );
     let metadata: serde_json::Value = serde_json::from_slice(&metadata.stdout).unwrap();
-    let shipped: BTreeSet<_> = metadata["packages"]
+    let shipped = metadata["packages"]
         .as_array()
         .unwrap()
         .iter()
@@ -44,17 +27,17 @@ fn shipped_binaries_identify_themselves_and_their_docs_without_configuration() {
                 .any(|kind| kind == "bin")
         })
         .map(|target| target["name"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        bins.map(binary_name).into_iter().collect::<BTreeSet<_>>(),
-        shipped
-    );
+        .collect::<Vec<_>>();
+    assert!(!shipped.is_empty(), "Cargo reports no shipped binaries");
+    // Cargo builds the integration test in the profile's deps/ and its bin targets beside deps/.
+    let test_exe = std::env::current_exe().unwrap();
+    let bin_dir = test_exe.parent().unwrap().parent().unwrap();
     let repo = "https://github.com/tya5/shellboy-services";
     let guide_prefix = format!("{repo}/blob/main/");
-    for bin in bins {
-        let name = binary_name(bin);
+    for name in shipped {
+        let bin = bin_dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
         let run = |arg| {
-            let out = Command::new(bin)
+            let out = Command::new(&bin)
                 .arg(arg)
                 .current_dir(cwd.path())
                 .output()
