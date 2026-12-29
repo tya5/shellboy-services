@@ -1509,13 +1509,9 @@ impl Agent {
             let running = self.cancellation.is_none();
             if self.cycle.is_none() {
                 if !running && id.is_none() && setter.is_none() {
-                    let usage = match &active.exchange {
-                        Exchange::PromptEnded(Some(PromptEnd::Finished(_, usage))) => *usage,
-                        _ => None,
-                    };
                     return Ok(Some(Step::End(PromptEnd::Finished(
                         "cancelled".into(),
-                        usage,
+                        None,
                     ))));
                 }
                 if matches!(active.exchange, Exchange::PromptEnded(Some(_))) {
@@ -1665,10 +1661,15 @@ impl Agent {
     fn finish_exchange(&mut self, outcome: PromptEnd, retire: bool) -> ExchangeEnd {
         let active = self.active.take();
         let drain = self.cancellation.take();
-        let mut observation = self.finish_observation(match &outcome {
+        let usage = match &outcome {
             PromptEnd::Finished(_, usage) => *usage,
             _ => None,
+        }
+        .or_else(|| match &active.as_ref()?.exchange {
+            Exchange::PromptEnded(Some(PromptEnd::Finished(_, usage))) => *usage,
+            _ => None,
         });
+        let mut observation = self.finish_observation(usage);
         let keep_pipe = !retire
             && self.wire.reusable()
             && match &outcome {

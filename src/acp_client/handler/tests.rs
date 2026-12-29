@@ -38,6 +38,7 @@ pub(super) struct FakeOwner {
     pub(super) refuse_input: std::sync::atomic::AtomicBool,
     /// `background_pending` of each finish, in order.
     pub(super) pending: Mutex<Vec<bool>>,
+    finish_usage: Mutex<Vec<Option<crate::acp_client::AttemptUsage>>>,
     /// Each `agent.background.report` value, in order.
     pub(super) reports: Mutex<Vec<bool>>,
     /// Core's failure to answer an `agent.background.report` with success (#105).
@@ -153,6 +154,7 @@ impl HandlerClient for FakeOwner {
             .lock()
             .unwrap()
             .push(observation.background_pending);
+        self.finish_usage.lock().unwrap().push(observation.usage);
         if reason.is_some() {
             self.failure_reasons.lock().unwrap().push(reason);
         }
@@ -2006,35 +2008,59 @@ async fn a_failed_clear_after_a_refused_start_is_offered_again() {
 #[tokio::test]
 async fn turn_active_cycle_belongs_to_the_prompted_turn() {
     tokio::time::timeout(Duration::from_secs(15), async {
-        let wake = Wake::new(json!({
-            "prompts":{
-                "start":[task("bg-1", "shell"), chunk("started")],
-                "next":[chunk("merged")],
-            },
-            "afterPrompt":{
-                "start":[task_state("bg-1", "completed"), task("cycle-1", "turn")],
-                "next":[chunk("cycle tail"), task_state("cycle-1", "completed")],
-            },
-        }));
-        let mut session = wake.prompt("prompted", "start", None).await;
-        assert_eq!(
-            session.read_idle().await.unwrap(),
-            runtime::IdleSignal::CycleStarted
-        );
-        let start = TurnStart::Refused {
-            reason: StartRefusal::TurnActive,
-        };
-        assert_eq!(
-            session.answer_cycle(&*wake.owner, Ok(start)).await.unwrap(),
-            runtime::CycleOwner::Grant
-        );
-        let session = wake.prompt("next", "next", Some(session)).await;
-        session.shutdown().await.unwrap();
+        for stop in [false, true] {
+            let next = if stop {
+                vec![json!({"finish_usage":{"inputTokens":7,"outputTokens":3,"totalTokens":10}})]
+            } else {
+                vec![chunk("merged")]
+            };
+            let mut tail = vec![chunk("cycle tail")];
+            if !stop {
+                tail.push(task_state("cycle-1", "completed"));
+            }
+            let wake = Wake::new(json!({
+                "prompts":{
+                    "start":[task("bg-1", "shell"), chunk("started")],
+                    "next":next,
+                },
+                "afterPrompt":{
+                    "start":[task_state("bg-1", "completed"), task("cycle-1", "turn")],
+                    "next":tail,
+                },
+            }));
+            let mut session = wake.prompt("prompted", "start", None).await;
+            assert_eq!(
+                session.read_idle().await.unwrap(),
+                runtime::IdleSignal::CycleStarted
+            );
+            let start = TurnStart::Refused {
+                reason: StartRefusal::TurnActive,
+            };
+            assert_eq!(
+                session.answer_cycle(&*wake.owner, Ok(start)).await.unwrap(),
+                runtime::CycleOwner::Grant
+            );
+            if stop {
+                let kept =
+                    stop_at_cycle_append(&wake, wake.grant("stopped", Some("next")), session).await;
+                assert!(kept.is_none(), "missing cycle end must retire the session");
+                assert_eq!(wake.texts("stopped"), ["cycle tail"]);
+                let usage = *wake.owner.finish_usage.lock().unwrap().last().unwrap();
+                assert_eq!(
+                    serde_json::to_value(usage).unwrap(),
+                    json!({"input_tokens":7,"output_tokens":3})
+                );
+                assert_eq!(wake.methods("session/cancel"), 1);
+                continue;
+            }
+            let session = wake.prompt("next", "next", Some(session)).await;
+            session.shutdown().await.unwrap();
 
-        assert_eq!(wake.texts("next"), ["merged", "cycle tail"]);
-        assert_eq!(*wake.owner.pending.lock().unwrap(), [true, false]);
-        assert_eq!(wake.methods("session/cancel"), 0);
-        assert!(wake.owner.reports.lock().unwrap().is_empty());
+            assert_eq!(wake.texts("next"), ["merged", "cycle tail"]);
+            assert_eq!(*wake.owner.pending.lock().unwrap(), [true, false]);
+            assert_eq!(wake.methods("session/cancel"), 0);
+            assert!(wake.owner.reports.lock().unwrap().is_empty());
+        }
     })
     .await
     .unwrap();
@@ -2294,7 +2320,7 @@ async fn selection_settles_after_the_handed_follow_up() {
 #[tokio::test]
 async fn final_tool_append_arbitrates_core_without_reopening_the_exchange() {
     tokio::time::timeout(Duration::from_secs(15), async {
-        for stop in [true, false] {
+        for (stop, refused) in [(true, false), (false, true), (true, true)] {
             let wake = Wake::new(json!({
                 "auditSessions":true, "refuseSelection":true, "toolBeforeSelectionRefusal":true,
                 "prompts":{"start":[chunk("start")], "next":[{"update":{
@@ -2303,7 +2329,7 @@ async fn final_tool_append_arbitrates_core_without_reopening_the_exchange() {
             }));
             let session = wake.prompt("adopt", "start", None).await;
             let mut grant = wake.grant("flush", Some("next"));
-            grant.model = stop.then(|| "fake-large".into());
+            grant.model = (!refused).then(|| "fake-large".into());
             let (observed, appending) = oneshot::channel();
             let (release, receipt) = oneshot::channel();
             *wake.owner.held_tool_append.lock().unwrap() = Some((observed, receipt));
@@ -2311,25 +2337,27 @@ async fn final_tool_append_arbitrates_core_without_reopening_the_exchange() {
             let drive = wake.turn(grant, Some(session), cancel);
             let arbitrate = async {
                 appending.await.unwrap();
-                if stop {
+                let interrupt = if stop {
                     interrupt.send(()).unwrap();
-                    release.send(Ok(AppendReply::Accepted)).unwrap();
+                    None
                 } else {
-                    release.send(Err(io::Error::other(AppendRefused {
-                        code: "invalid_argument".into(), message: None,
-                    }))).unwrap();
-                    // Keep the Stop sender open until the driver has settled.
-                    return Some(interrupt);
-                }
-                None
+                    Some(interrupt)
+                };
+                let answer = if refused {
+                    Err(io::Error::other(AppendRefused { code: "invalid_argument".into(), message: None }))
+                } else {
+                    Ok(AppendReply::Accepted)
+                };
+                release.send(answer).unwrap();
+                interrupt
             };
             let (session, _interrupt) = tokio::join!(drive, arbitrate);
-            let expected = if stop { Outcome::Cancelled } else { Outcome::Failed };
+            let expected = if refused { Outcome::Failed } else { Outcome::Cancelled };
             assert_eq!(wake.owner.finishes.lock().unwrap().last(), Some(&("flush".into(), expected)));
             let successor = wake.prompt("successor", "successor", session).await;
             successor.shutdown().await.unwrap();
-            assert_eq!(wake.methods("session/load"), usize::from(!stop));
-            assert_eq!(wake.dispatched("next"), !stop);
+            assert_eq!(wake.methods("session/load"), usize::from(refused));
+            assert_eq!(wake.dispatched("next"), refused);
         }
     }).await.unwrap();
 }
