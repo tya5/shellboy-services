@@ -325,16 +325,13 @@ async fn turn_grant(
                 Ok(failure) => {
                     let reason = start_problem(&failure.cause)
                         .map(|problem| problem.reported(observed_exit(&failure.disposition)));
-                    let reported =
-                        refuse_turn_with_reason(&*owner, &grant.attempt_id, reason, false).await;
-                    failure.disposition.and(reported)?;
+                    report_retired_start(&*owner, &grant.attempt_id, reason, failure.disposition)
+                        .await?;
                 }
                 Err(error) => {
                     let cleanup = owner.retire_process(&launch_id).await;
                     let reason = start_problem(&error).map(|problem| problem.reported(None));
-                    let reported =
-                        refuse_turn_with_reason(&*owner, &grant.attempt_id, reason, false).await;
-                    cleanup.and(reported)?;
+                    report_retired_start(&*owner, &grant.attempt_id, reason, cleanup).await?;
                 }
             }
             return Ok(None);
@@ -463,30 +460,23 @@ async fn run_prompt(
                 .into_inner()
                 .and_then(|cause| cause.downcast::<SelectionRefused>().ok())
                 .expect("checked selection refusal");
-            let (retained, pending) = if fresh {
-                session.shutdown().await?;
-                (None, false)
-            } else {
-                let pending = session.agent.pending_at_finish();
-                (Some(session), pending)
-            };
-            if let Err(error) = refuse_turn_with_reason(
-                owner,
-                &grant.attempt_id,
-                Some(FailureReason::SelectionRefused {
-                    field: refused.field,
-                    accepted: refused.accepted,
-                }),
-                pending,
-            )
-            .await
+            let reason = Some(FailureReason::SelectionRefused {
+                field: refused.field,
+                accepted: refused.accepted,
+            });
+            if fresh {
+                report_retired_start(owner, &grant.attempt_id, reason, session.shutdown().await)
+                    .await?;
+                return Ok(None);
+            }
+            let pending = session.agent.pending_at_finish();
+            if let Err(error) =
+                refuse_turn_with_reason(owner, &grant.attempt_id, reason, pending).await
             {
-                if let Some(session) = retained {
-                    session.shutdown().await?;
-                }
+                session.shutdown().await?;
                 return Err(error);
             }
-            return Ok(retained);
+            return Ok(Some(session));
         }
         Some(Err(error)) => {
             if let Some(problem) = start_problem(&error) {
@@ -509,8 +499,9 @@ async fn run_prompt(
                     }
                     return Ok(Some(session));
                 }
-                report_retired_start(owner, &grant.attempt_id, problem, session.shutdown().await)
-                    .await?;
+                let cleanup = session.shutdown().await;
+                let reason = problem.reported(observed_exit(&cleanup));
+                report_retired_start(owner, &grant.attempt_id, Some(reason), cleanup).await?;
                 return Ok(None);
             }
             session.shutdown().await?;
@@ -596,7 +587,8 @@ async fn settle(
                     step: AgentStartStep::Prompt,
                     reason: AgentStartCause::Closed,
                 };
-                report_retired_start(owner, attempt, &problem, cleanup).await?;
+                let reason = problem.reported(observed_exit(&cleanup));
+                report_retired_start(owner, attempt, Some(reason), cleanup).await?;
                 return Ok(None);
             }
             cleanup?;
@@ -618,11 +610,10 @@ async fn settle(
 async fn report_retired_start(
     owner: &impl HandlerClient,
     attempt: &str,
-    problem: &StartProblem,
-    cleanup: io::Result<ChildExit>,
+    reason: Option<FailureReason>,
+    cleanup: io::Result<impl Sized>,
 ) -> io::Result<()> {
-    let reason = problem.reported(observed_exit(&cleanup));
-    let reported = refuse_turn_with_reason(owner, attempt, Some(reason), false).await;
+    let reported = refuse_turn_with_reason(owner, attempt, reason, false).await;
     cleanup.and(reported)
 }
 

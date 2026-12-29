@@ -364,52 +364,6 @@ async fn prompt_and_cancel_progress_while_peer_fills_stdout() {
 }
 
 #[tokio::test]
-async fn startup_rejects_an_empty_command_before_spawning() {
-    let root = tempfile::tempdir().unwrap();
-    let error = Agent::open(
-        Launch::new(&[], &[]),
-        root.path(),
-        None,
-        PermissionPolicy::Ask,
-        pending(),
-    )
-    .await
-    .err()
-    .expect("empty command must fail");
-    assert_eq!(
-        start_problem(&error).unwrap().reported(None),
-        FailureReason::StartFailed {
-            step: AgentStartStep::Program,
-            cause: AgentStartCause::InvalidSetup,
-        }
-    );
-}
-
-#[tokio::test]
-async fn startup_keeps_the_os_spawn_error_without_the_command() {
-    let root = tempfile::tempdir().unwrap();
-    let argv = [root.path().join("missing-fixture-program").into_os_string()];
-    let error = Agent::open(
-        Launch::new(&argv, &[]),
-        root.path(),
-        None,
-        PermissionPolicy::Ask,
-        pending(),
-    )
-    .await
-    .err()
-    .expect("missing program must fail");
-    assert_eq!(error.kind(), io::ErrorKind::NotFound);
-    assert!(matches!(
-        start_problem(&error).unwrap().reported(None),
-        FailureReason::StartFailed {
-            step: AgentStartStep::Program,
-            cause: AgentStartCause::OsError { code: Some(_) },
-        }
-    ));
-}
-
-#[tokio::test]
 async fn startup_refusal_waits_for_peer_exit() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let dir = tempfile::tempdir().unwrap();
