@@ -367,8 +367,12 @@ class Agent:
                 error(request, -32602, "Session has an active prompt")
             elif config == "model" and value == "fake-large" and self.script.get("refuseSelection"):
                 if self.script.get("toolBeforeSelectionRefusal"):
+                    update(session, {"sessionUpdate": "async_task_spawned", "asyncTaskId": "setter-cycle",
+                                     "taskType": "turn"})
                     update(session, {"sessionUpdate": "tool_call", "toolCallId": "flush",
                                      "title": "Flush witness", "status": "pending"})
+                    update(session, {"sessionUpdate": "async_task_state_update", "asyncTaskId": "setter-cycle",
+                                     "state": "completed"})
                 error(request, -32602, "Selection refused")
             elif config == "model" and value == "fake-large" and self.script.get("substituteSelection"):
                 result(request, configOptions=self.declarations(session))
