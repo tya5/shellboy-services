@@ -2296,7 +2296,7 @@ async fn final_tool_append_arbitrates_core_without_reopening_the_exchange() {
     tokio::time::timeout(Duration::from_secs(15), async {
         for stop in [true, false] {
             let wake = Wake::new(json!({
-                "refuseSelection":true, "toolBeforeSelectionRefusal":true,
+                "auditSessions":true, "refuseSelection":true, "toolBeforeSelectionRefusal":true,
                 "prompts":{"start":[chunk("start")], "next":[{"update":{
                     "sessionUpdate":"tool_call", "toolCallId":"flush", "title":"Flush witness", "status":"pending"
                 }}], "successor":[chunk("successor")]},
