@@ -60,16 +60,80 @@ pub struct ChildExit {
     pub termination_requested: bool,
 }
 
-#[derive(Debug)]
-struct SavedSessionLoadFailed(io::Error);
+use handler::{AgentStartCause, AgentStartExit, AgentStartStep, FailureReason};
 
-impl std::fmt::Display for SavedSessionLoadFailed {
+#[derive(Debug)]
+struct StartProblem {
+    step: AgentStartStep,
+    reason: AgentStartCause,
+}
+
+impl std::fmt::Display for StartProblem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
+        write!(
+            f,
+            "ACP startup failed at {:?}: {:?}",
+            self.step, self.reason
+        )
     }
 }
 
-impl std::error::Error for SavedSessionLoadFailed {}
+impl std::error::Error for StartProblem {}
+
+impl StartProblem {
+    fn new_error(kind: io::ErrorKind, step: AgentStartStep, reason: AgentStartCause) -> io::Error {
+        io::Error::new(kind, Self { step, reason })
+    }
+
+    fn exchange(step: AgentStartStep, error: io::Error) -> io::Error {
+        let reason = if let Some(refusal) = error
+            .get_ref()
+            .and_then(|error| error.downcast_ref::<wire::AgentRefusal>())
+        {
+            refusal.code.map_or(AgentStartCause::InvalidReply, |code| {
+                AgentStartCause::AgentError { code }
+            })
+        } else {
+            match error.kind() {
+                io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::WriteZero => AgentStartCause::Closed,
+                io::ErrorKind::InvalidData => AgentStartCause::InvalidReply,
+                _ => error
+                    .raw_os_error()
+                    .map_or(AgentStartCause::Closed, |code| AgentStartCause::OsError {
+                        code: Some(code),
+                    }),
+            }
+        };
+        Self::new_error(error.kind(), step, reason)
+    }
+
+    fn reported(&self, exit: Option<ChildExit>) -> FailureReason {
+        let cause = match (self.reason, exit.filter(|exit| !exit.termination_requested)) {
+            (AgentStartCause::Closed, Some(exit)) => {
+                #[cfg(unix)]
+                let signal = std::os::unix::process::ExitStatusExt::signal(&exit.status);
+                #[cfg(not(unix))]
+                let signal = None;
+                AgentStartCause::Exited(match (exit.status.code(), signal) {
+                    (Some(code), _) => AgentStartExit::Code { code },
+                    (_, Some(signal)) => AgentStartExit::Signal { signal },
+                    _ => AgentStartExit::Unknown {},
+                })
+            }
+            (cause, _) => cause,
+        };
+        FailureReason::StartFailed {
+            step: self.step,
+            cause,
+        }
+    }
+}
+
+fn start_problem(error: &io::Error) -> Option<&StartProblem> {
+    error.get_ref()?.downcast_ref()
+}
 
 #[derive(Debug)]
 struct StartupFailure {
@@ -720,11 +784,26 @@ impl Agent {
         cancel: impl Future<Output = ()>,
         report_exit: impl Future<Output = io::Result<()>> + Send + 'static,
     ) -> io::Result<(Self, SessionStartup)> {
-        let session_cwd = cwd
-            .to_str()
-            .filter(|_| cwd.is_absolute())
-            .ok_or_else(|| invalid("Agent cwd must be absolute UTF-8"))?;
-        let mut wire = Wire::spawn_with_exit(launch, Some(cwd), report_exit)?;
+        let session_cwd = cwd.to_str().filter(|_| cwd.is_absolute()).ok_or_else(|| {
+            StartProblem::new_error(
+                io::ErrorKind::InvalidData,
+                AgentStartStep::Program,
+                AgentStartCause::InvalidSetup,
+            )
+        })?;
+        let mut wire = Wire::spawn_with_exit(launch, Some(cwd), report_exit).map_err(|error| {
+            if start_problem(&error).is_some() {
+                error
+            } else {
+                StartProblem::new_error(
+                    error.kind(),
+                    AgentStartStep::Program,
+                    AgentStartCause::OsError {
+                        code: error.raw_os_error(),
+                    },
+                )
+            }
+        })?;
         let startup = tokio::select! {
             biased;
             () = cancel => Err(io::Error::new(io::ErrorKind::Interrupted, "Agent startup cancelled")),
@@ -947,7 +1026,7 @@ impl Agent {
         Ok(true)
     }
 
-    async fn set_option(&mut self, category: &str, config_id: &str, value: &str) -> io::Result<()> {
+    async fn set_option(&mut self, config_id: &str, value: &str) -> io::Result<()> {
         let id = self.wire.request(
             "session/set_config_option",
             json!({"sessionId":self.session_id,"configId":config_id,"value":value}),
@@ -955,13 +1034,6 @@ impl Agent {
         loop {
             let frame = self.wire.receive().await?;
             if let Some(reply) = response(&frame, id) {
-                if frame["jsonrpc"] == "2.0"
-                    && frame.get("result").is_none()
-                    && frame["error"]["code"].as_i64().is_some()
-                    && frame["error"]["message"].is_string()
-                {
-                    return Err(selection_refused(category, &self.config_options));
-                }
                 self.config_options = reply?["configOptions"]
                     .as_array()
                     .ok_or_else(|| invalid("Invalid agent option declaration"))?
@@ -987,7 +1059,9 @@ impl Agent {
                 .ok_or_else(|| selection_refused(category, &self.config_options))?;
             if option.current != target {
                 let (id, target) = (option.id.to_owned(), target.to_owned());
-                self.set_option(category, &id, &target).await?;
+                self.set_option(&id, &target)
+                    .await
+                    .map_err(|error| StartProblem::exchange(AgentStartStep::Option, error))?;
             }
         }
         Ok(())
@@ -1316,15 +1390,25 @@ async fn open_session(
         replace_unavailable,
     }: SessionRequest<'_>,
 ) -> io::Result<(Handshake, String, Vec<Value>, SessionStartup)> {
-    let handshake = initialize(wire).await?;
+    let handshake = initialize(wire)
+        .await
+        .map_err(|error| StartProblem::exchange(AgentStartStep::Handshake, error))?;
     if handshake.version != 1 {
-        return Err(invalid("Unsupported agent protocol version"));
+        return Err(StartProblem::new_error(
+            io::ErrorKind::InvalidData,
+            AgentStartStep::Handshake,
+            AgentStartCause::UnsupportedVersion,
+        ));
     }
     let params = json!({"cwd":session_cwd, "mcpServers":[]});
     let mut replaced = false;
     if let Some(saved) = saved {
         if saved.is_empty() {
-            return Err(invalid("Empty saved agent session ID"));
+            return Err(StartProblem::new_error(
+                io::ErrorKind::InvalidData,
+                AgentStartStep::LoadSession,
+                AgentStartCause::InvalidSetup,
+            ));
         }
         if handshake.capabilities["loadSession"] == true {
             let mut load = params.clone();
@@ -1333,7 +1417,9 @@ async fn open_session(
             // keeps them with the session, so they are never sent again on load.
             match open_request(wire, "session/load", load).await {
                 Ok(reply) => {
-                    let options = config_options(&reply)?;
+                    let options = config_options(&reply).map_err(|error| {
+                        StartProblem::exchange(AgentStartStep::LoadSession, error)
+                    })?;
                     return Ok((handshake, saved.to_owned(), options, SessionStartup::Loaded));
                 }
                 Err(cause)
@@ -1343,14 +1429,18 @@ async fn open_session(
                     replaced = true;
                 }
                 Err(cause) => {
-                    return Err(io::Error::new(cause.kind(), SavedSessionLoadFailed(cause)));
+                    return Err(StartProblem::exchange(AgentStartStep::LoadSession, cause));
                 }
             }
         } else if replace_unavailable {
             // The missing capability is the agent's explicit answer: it cannot resume.
             replaced = true;
         } else {
-            return Err(invalid("Agent cannot load the saved session"));
+            return Err(StartProblem::new_error(
+                io::ErrorKind::InvalidData,
+                AgentStartStep::LoadSession,
+                AgentStartCause::UnsupportedVersion,
+            ));
         }
     }
     let mut params = params;
@@ -1362,12 +1452,15 @@ async fn open_session(
     if let Some(text) = system_prompt {
         params["systemPrompt"] = json!({"mode":"append","content":[{"type":"text","text":text}]});
     }
-    let reply = open_request(wire, "session/new", params).await?;
-    let session = text(&reply, "sessionId")?.to_owned();
+    let new_session = |error| StartProblem::exchange(AgentStartStep::NewSession, error);
+    let reply = open_request(wire, "session/new", params)
+        .await
+        .map_err(new_session)?;
+    let session = text(&reply, "sessionId").map_err(new_session)?.to_owned();
     if session.is_empty() {
-        return Err(invalid("Empty agent session ID"));
+        return Err(new_session(invalid("Empty agent session ID")));
     }
-    let options = config_options(&reply)?;
+    let options = config_options(&reply).map_err(new_session)?;
     Ok((
         handshake,
         session,

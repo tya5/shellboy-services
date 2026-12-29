@@ -238,6 +238,11 @@ class Agent:
             if self.script.get("quietInitialize") is True:
                 print("initialize received", file=sys.stderr, flush=True)
                 return
+            if "exitDuringInitialize" in self.script:
+                sys.exit(self.script["exitDuringInitialize"])
+            if self.script.get("refuseInitialize"):
+                error(request, -32603, "Initialize refused")
+                return
             self.initialized = True
             if self.script.get("autonomousAfterPrompt"):
                 assert params["protocolVersion"] == 1
@@ -252,7 +257,7 @@ class Agent:
             if self.script.get("steering"):
                 # claude-agent-acp's advertisement: top-level _meta, a sibling of agentCapabilities.
                 extra["_meta"] = {"steering": {"supported": True}}
-            result(request, protocolVersion=1, agentCapabilities=capabilities,
+            result(request, protocolVersion=self.script.get("protocolVersion", 1), agentCapabilities=capabilities,
                    agentInfo={"name": "shellboy-fake-agent", "version": "1"}, authMethods=[], **extra)
             if "exitAfterInitialize" in self.script:
                 sys.exit(self.script["exitAfterInitialize"])
@@ -278,7 +283,9 @@ class Agent:
                     print(session, file=stream)
                 audit({"new_session": session, "thread": os.environ.get(THREAD_ENV)})
             self.sessions[session] = "fake-small"
-            result(request, sessionId=session, configOptions=self.declarations(session))
+            result(request, sessionId="" if self.script.get("emptyNewSession") else session, configOptions=self.declarations(session))
+            if "exitAfterNew" in self.script:
+                sys.exit(self.script["exitAfterNew"])
             if self.script.get("blockCleanupWrite"):
                 audit({"catalog_sent_and_stdin_not_read": True})
                 import threading
