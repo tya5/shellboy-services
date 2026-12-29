@@ -236,7 +236,7 @@ class Agent:
             if isinstance(request, str) and request.startswith("after-permission-"):
                 audit({"after_permission": frame.get("result", {}).get("outcome", {}).get("outcome")})
             elif request == "autonomous-permission":
-                assert frame["error"]["code"] == -32601
+                assert frame["result"]["outcome"]["outcome"] == "cancelled"
                 audit({"refused_request": request})
                 if port := self.script.get("holdStdoutAfterRefusal"):
                     self.hold_stdout(port)

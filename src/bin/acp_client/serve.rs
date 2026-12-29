@@ -824,6 +824,9 @@ for line in sys.stdin:
                 let root = tempfile::tempdir().unwrap();
                 let relay = Client::scripted(root.path(), "import sys; sys.stdin.read()").unwrap();
                 let owner = Arc::new(Owner { work: Mutex::new(work), relay, events, release: Mutex::default(), cancel_first: Mutex::default(), sessions: Default::default(), wake: Wake::default() });
+                owner.wake.starts.lock().unwrap().push_back(TurnStart::Refused {
+                    reason: StartRefusal::TurnActive,
+                });
                 let path = root.path().join("scenario.json");
                 let audit = root.path().join("agents");
                 std::fs::create_dir(&audit).unwrap();
