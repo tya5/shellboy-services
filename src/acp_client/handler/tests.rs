@@ -30,6 +30,7 @@ pub(super) struct FakeOwner {
     pub(super) origins: Mutex<Vec<(bool, String)>>,
     held_text_append: Mutex<Option<HeldAppend>>,
     pub(super) held_append: Mutex<Option<HeldAppend>>,
+    held_tool_append: Mutex<Option<HeldAppend>>,
     fail_retirement: bool,
     wait_for_retirement_on_bind: bool,
     retired: tokio::sync::Notify,
@@ -110,6 +111,7 @@ impl HandlerClient for FakeOwner {
             self.retired.notified().await;
         }
         let text = matches!(update, Update::Text { .. });
+        let tool = matches!(&update, Update::ToolCall { call_id, .. } if call_id == "flush");
         let refuse = matches!(update, Update::Input { .. })
             && self.refuse_input.load(std::sync::atomic::Ordering::SeqCst);
         self.updates.lock().unwrap().push((
@@ -126,6 +128,8 @@ impl HandlerClient for FakeOwner {
         let held = self.held_append.lock().unwrap().take().or_else(|| {
             if text {
                 self.held_text_append.lock().unwrap().take()
+            } else if tool {
+                self.held_tool_append.lock().unwrap().take()
             } else {
                 None
             }
@@ -2302,7 +2306,7 @@ async fn final_tool_append_arbitrates_core_without_reopening_the_exchange() {
             grant.model = stop.then(|| "fake-large".into());
             let (observed, appending) = oneshot::channel();
             let (release, receipt) = oneshot::channel();
-            *wake.owner.held_append.lock().unwrap() = Some((observed, receipt));
+            *wake.owner.held_tool_append.lock().unwrap() = Some((observed, receipt));
             let (interrupt, cancel) = oneshot::channel();
             let drive = wake.turn(grant, Some(session), cancel);
             let arbitrate = async {
