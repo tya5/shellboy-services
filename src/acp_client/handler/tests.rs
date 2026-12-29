@@ -2019,9 +2019,11 @@ async fn turn_active_cycle_belongs_to_the_prompted_turn() {
                 tail.push(task_state("cycle-1", "completed"));
             }
             let wake = Wake::new(json!({
+                "savedSessionId":"fake-session-1",
                 "prompts":{
                     "start":[task("bg-1", "shell"), chunk("started")],
                     "next":next,
+                    "again":[chunk("again")],
                 },
                 "afterPrompt":{
                     "start":[task_state("bg-1", "completed"), task("cycle-1", "turn")],
@@ -2043,7 +2045,6 @@ async fn turn_active_cycle_belongs_to_the_prompted_turn() {
             if stop {
                 let kept =
                     stop_at_cycle_append(&wake, wake.grant("stopped", Some("next")), session).await;
-                assert!(kept.is_none(), "missing cycle end must retire the session");
                 assert_eq!(wake.texts("stopped"), ["cycle tail"]);
                 let usage = *wake.owner.finish_usage.lock().unwrap().last().unwrap();
                 assert_eq!(
@@ -2051,6 +2052,16 @@ async fn turn_active_cycle_belongs_to_the_prompted_turn() {
                     json!({"input_tokens":7,"output_tokens":3})
                 );
                 assert_eq!(wake.methods("session/cancel"), 1);
+                let saved = wake.session_id().unwrap();
+                wake.prompt("successor", "again", kept)
+                    .await
+                    .shutdown()
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    audited(&audit(&wake.audit), "load_session"),
+                    [&json!(saved)]
+                );
                 continue;
             }
             let session = wake.prompt("next", "next", Some(session)).await;
