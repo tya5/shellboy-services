@@ -7,8 +7,8 @@ use super::{
     drive_prompt, refuse_turn, refuse_turn_with_reason,
 };
 use crate::acp_client::{
-    Agent, Autonomous, ChildExit, Launch, PermissionPolicy, SelectionRefused, SessionRequest,
-    SessionStartup, StartProblem, StartupFailure, observed_exit, start_problem,
+    Agent, Autonomous, Launch, PermissionPolicy, SelectionRefused, SessionRequest, SessionStartup,
+    StartProblem, StartupFailure, observed_exit, start_problem,
 };
 use serde_json::Value;
 use std::{ffi::OsString, io, path::PathBuf, sync::Arc};
@@ -607,11 +607,11 @@ async fn settle(
 }
 
 /// Report the startup fact even if retirement failed; the worker must still fail closed.
-async fn report_retired_start(
+async fn report_retired_start<T>(
     owner: &impl HandlerClient,
     attempt: &str,
     reason: Option<FailureReason>,
-    cleanup: io::Result<impl Sized>,
+    cleanup: io::Result<T>,
 ) -> io::Result<()> {
     let reported = refuse_turn_with_reason(owner, attempt, reason, false).await;
     cleanup.and(reported)
