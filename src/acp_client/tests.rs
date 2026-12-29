@@ -180,31 +180,60 @@ async fn a_finish_carries_the_last_usage_pair_of_its_prompt_only() {
 }
 
 #[tokio::test]
-async fn a_selected_model_is_reported_with_the_agents_name() {
+async fn an_unlisted_model_is_confirmed_and_reported_by_the_agent() {
     tokio::time::timeout(Duration::from_secs(10), async {
-        let mut agent = Fixture::new("named")
-            .open(None, PermissionPolicy::Ask)
-            .await;
-        agent
-            .hold_selected_prompt("Reply with OK.".into(), Some("fake-large".into()), None)
-            .unwrap();
-        assert!(agent.start_next().await.unwrap());
-        loop {
-            match agent.next_event().await.unwrap() {
-                Event::TextDelta(_) => {}
-                Event::Finished { observation, .. } => {
-                    assert_eq!(
-                        observation.reported_selection,
-                        Some(handler::ReportedSelection {
-                            model: Some("fake-large".into()),
-                            model_name: Some("Fake Large".into()),
-                            effort: None,
-                        })
-                    );
-                    break;
+        let dir = tempfile::tempdir().unwrap();
+        let audit = dir.path().join("requests.jsonl");
+        let fixture = Fixture::new("named")
+            .with_script(
+                &dir.path().join("scenario.json"),
+                json!({"acceptFullModel":true, "selectionWitness":true, "prompts":{}}),
+            )
+            .with_audit(&audit);
+        let mut agent = fixture.open(None, PermissionPolicy::Ask).await;
+        for (choice, requests) in [
+            ("fake-full", 2),
+            ("fake-full", 3),
+            ("fake-large", 4),
+            ("fake-full", 6),
+        ] {
+            agent
+                .hold_selected_prompt("Reply with OK.".into(), Some(choice.into()), None)
+                .unwrap();
+            assert!(agent.start_next().await.unwrap());
+            loop {
+                match agent.next_event().await.unwrap() {
+                    Event::TextDelta(_) => {}
+                    Event::Finished { observation, .. } => {
+                        let selection = observation.reported_selection.unwrap();
+                        assert_eq!(selection.model.as_deref(), Some("fake-large"));
+                        assert_eq!(selection.model_name.as_deref(), Some("Fake Large"));
+                        break;
+                    }
+                    other => panic!("Unexpected event: {other:?}"),
                 }
-                other => panic!("Unexpected event: {other:?}"),
             }
+            let methods: Vec<_> = std::fs::read_to_string(&audit)
+                .unwrap()
+                .lines()
+                .map(|row| serde_json::from_str::<Value>(row).unwrap())
+                .filter_map(|row| row["method"].as_str().map(str::to_owned))
+                .filter(|method| {
+                    matches!(
+                        method.as_str(),
+                        "session/prompt" | "session/set_config_option"
+                    )
+                })
+                .collect();
+            let expected = [
+                "session/set_config_option",
+                "session/prompt",
+                "session/prompt",
+                "session/prompt",
+                "session/set_config_option",
+                "session/prompt",
+            ];
+            assert_eq!(methods, expected[..requests]);
         }
         agent.shutdown().await.unwrap();
     })
@@ -213,26 +242,40 @@ async fn a_selected_model_is_reported_with_the_agents_name() {
 }
 
 #[tokio::test]
-async fn a_refused_selection_carries_the_live_sessions_options() {
+async fn a_setter_error_distinguishes_invalid_params_from_other_failures() {
     tokio::time::timeout(Duration::from_secs(10), async {
-        let dir = tempfile::tempdir().unwrap();
-        let fixture = Fixture::new("refused")
-            .with_script(&dir.path().join("refuse.json"), json!({"prompts":{}}));
-        let mut agent = fixture.open(None, PermissionPolicy::Ask).await;
-        agent
-            .hold_selected_prompt("Reply with OK.".into(), Some("not-offered".into()), None)
-            .unwrap();
-        let error = agent.start_next().await.unwrap_err();
-        let refused = error
-            .get_ref()
-            .and_then(|cause| cause.downcast_ref::<SelectionRefused>())
-            .expect("selection refusal");
-        assert_eq!(refused.field, handler::SelectionField::Model);
-        assert_eq!(refused.accepted, fake_models());
-        agent.shutdown().await.unwrap();
+        for code in [-32602, -32603] {
+            let dir = tempfile::tempdir().unwrap();
+            let fixture = Fixture::new("refused").with_script(
+                &dir.path().join("refuse.json"),
+                json!({"prompts":{}, "unofferedSelectionError":code}),
+            );
+            let mut agent = fixture.open(None, PermissionPolicy::Ask).await;
+            agent
+                .hold_selected_prompt("must not prompt".into(), Some("not-offered".into()), None)
+                .unwrap();
+            assert!(agent.start_next().await.unwrap());
+            let error = agent.next_event().await.unwrap_err();
+            if code == -32602 {
+                let refused = error
+                    .get_ref()
+                    .and_then(|cause| cause.downcast_ref::<SelectionRefused>())
+                    .unwrap();
+                assert_eq!(refused.field, handler::SelectionField::Model);
+                assert_eq!(refused.accepted, fake_models());
+            } else {
+                let problem = start_problem(&error).unwrap();
+                assert_eq!(problem.step, AgentStartStep::Option);
+                assert!(matches!(
+                    problem.reason,
+                    AgentStartCause::AgentError { code: -32603 }
+                ));
+            }
+            agent.shutdown().await.unwrap();
+        }
     })
     .await
-    .expect("refused selection watchdog");
+    .expect("setter error watchdog");
 }
 
 #[tokio::test]

@@ -78,8 +78,7 @@ inherited API key over its subscription login.
   (attachments, non-text input, a token setting), `agent_stopped` with the
   ACP stop reason (`max_tokens`, `max_turn_requests` or `refusal`), and
   `agent_error` with the code of the agent's JSON-RPC error reply to the
-  prompt, `selection_refused` (Core #734, #739) with the `field` whose selected value the live session did
-  not offer (`model` or `effort`) and `accepted`, the live session's own options
+  prompt, `selection_refused` (Core #734, #739) with the rejected `field` (`model` or `effort`) and `accepted`, the live session's own options
   for it (below), and `usage_limit` (Core #737) when the error's `code` and `data`
   say the agent's plan or usage limit rejected the prompt, with `resets_at`
   (Unix seconds UTC) when the agent named the reset. That mapping lives in
@@ -134,11 +133,17 @@ inherited API key over its subscription login.
   saved session was unavailable). Core saves the session reference then and
   shows a History notice for every fresh start and handoff. Finish carries no
   session fields.
-- Thread model and effort are requests, not guarantees about what runs. If
-  the request differs from the last value the session reported, the client
-  waits for the setter reply before prompting. An explicit setter refusal
-  fails the Turn without prompting; a different reported value does not fail
-  or retry the Turn. Clearing a request restores the known starting value.
+- Thread model and effort are requests, not guarantees about what runs. The
+  agent decides which values it takes; its list is for display, not client-side
+  validation. The client sends a differing choice even if unlisted and waits
+  for the setter reply before prompting. A missing option category or a setter
+  response with `-32602` is `selection_refused` with the live list. That code
+  classifies the rejected choice, not its underlying cause; the client does
+  not read the agent's error text. Other setter failures are unchanged. A
+  successful setter may report a different value: the client asks again only
+  if the choice or reported current value changes, or the session is new.
+  The attempt reports the agent's own current selection and model name.
+  Clearing a request restores the known starting value.
 - Choose the working directory when creating the Thread. An ACP session cannot
   change cwd in place (`cwd_change=false`). The client does not reopen a session
   to work around a refused edit.
