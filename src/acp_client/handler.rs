@@ -883,18 +883,18 @@ async fn finish_cancelled(
     }
 }
 
-fn is_start_refusal(error: &io::Error) -> bool {
-    super::start_problem(error).is_some()
-        || error
-            .get_ref()
-            .is_some_and(|cause| cause.is::<super::SelectionRefused>())
+fn retains_preparation(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<super::SelectionRefused>())
+        || super::start_problem(error).is_some_and(|problem| {
+            problem.step == AgentStartStep::Option
+                && matches!(problem.reason, AgentStartCause::AgentError { .. })
+        })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum SessionDisposition {
-    ByOutcome,
-    Reuse,
-    Retire,
+fn is_start_refusal(error: &io::Error) -> bool {
+    super::start_problem(error).is_some() || retains_preparation(error)
 }
 
 #[derive(Debug)]
@@ -941,9 +941,8 @@ pub async fn run_prompt(
     if !agent.start_next().await? {
         return Err(io::Error::other("Agent prompt did not start"));
     }
-    drive_prompt(owner, agent, attempt, inputs, cancel)
-        .await
-        .map(|(receipt, outcome, _)| (receipt, outcome))
+    let (end, override_outcome) = drive_prompt(owner, agent, attempt, inputs, cancel).await?;
+    report_exchange(owner, attempt, end, override_outcome).await
 }
 
 async fn drive_prompt(
@@ -952,19 +951,19 @@ async fn drive_prompt(
     attempt: &str,
     inputs: &mut tokio::sync::mpsc::Receiver<InputBatch>,
     cancel: impl Future<Output = ()>,
-) -> io::Result<(FinishReply, Outcome, SessionDisposition)> {
+) -> io::Result<(super::ExchangeEnd, Option<Outcome>)> {
     let mut cancel = std::pin::pin!(cancel);
     let mut tools = ToolProjection::default();
     // The batch whose steer awaits the agent's reply: one at a time, in Core's send order.
     // Dropping it unanswered tells the observer the messages stay held.
     let mut steering: Option<(Vec<String>, tokio::sync::oneshot::Sender<bool>)> = None;
     let mut inputs_open = true;
-    let (reason, failure, observation, disposition) = 'prompt: loop {
+    use super::Step;
+    Ok('prompt: loop {
         let event = tokio::select! {
             biased;
             () = &mut cancel => {
-                let (observation, disposition) = cancel_and_settle(agent).await;
-                break ("cancelled".into(), None, observation, disposition);
+                break (cancel_and_settle(agent).await, Some(Outcome::Cancelled));
             }
             batch = inputs.recv(), if inputs_open && steering.is_none() => {
                 let Some(InputBatch { messages, settled }) = batch else {
@@ -990,16 +989,11 @@ async fn drive_prompt(
                 Err(error) => Err(error),
             },
         };
-        let mut start_refusal = None;
         let mut end = None;
         let mut joined = None;
         let updates: Vec<Update> = match event {
-            Err(error) if is_start_refusal(&error) => {
-                start_refusal = Some(error);
-                tools.flush()
-            }
             Err(error) => return Err(prompt_response_error(error)),
-            Ok((Event::Steered { injected }, _)) => {
+            Ok(Step::Event(Event::Steered { injected })) => {
                 let (message_ids, settled) = steering
                     .take()
                     .ok_or_else(|| io::Error::other("Steer reply without a steer"))?;
@@ -1012,59 +1006,34 @@ async fn drive_prompt(
                 joined = Some(settled);
                 vec![Update::Input { message_ids }]
             }
-            Ok((
-                Event::Finished {
-                    reason,
-                    observation,
-                },
-                disposition,
-            )) => {
-                let failure = FailureReason::from_stop(&reason);
-                end = Some((reason, failure, observation, disposition));
+            Ok(Step::End(settlement)) => {
+                end = Some(settlement);
                 tools.flush()
             }
-            Ok((
-                Event::Refused {
-                    failure,
-                    observation,
-                },
-                disposition,
-            )) => {
-                end = Some(("refused".into(), Some(failure), observation, disposition));
-                tools.flush()
-            }
-            Ok((Event::TextDelta(delta), _)) => vec![Update::Text { delta }],
-            Ok((
+            Ok(Step::Event(Event::TextDelta(delta))) => vec![Update::Text { delta }],
+            Ok(Step::Event(
                 Event::ToolCall(tool) | Event::ToolProgress(tool) | Event::ToolResult(tool),
-                _,
             )) => tools.observe(tool).into_iter().flatten().collect(),
-            Ok((
-                Event::Approval {
-                    id,
-                    automated: None,
-                    ..
-                },
-                _,
-            )) => {
+            Ok(Step::Event(Event::Approval {
+                id,
+                automated: None,
+                ..
+            })) => {
                 // Core has not granted this permission. Deny the exact ACP request.
                 agent.answer_permission(id, None)?;
                 continue;
             }
             _ => continue,
         };
-        let settled = end
-            .as_ref()
-            .map(|(_, _, observation, disposition)| (observation, *disposition));
         for update in updates {
             let mut append = std::pin::pin!(owner.append(None, attempt, update));
             let receipt = tokio::select! {
                 biased;
                 () = &mut cancel => {
                     // The owner still owns this append, even while ACP is settling.
-                    let (receipt, settlement) = tokio::join!(&mut append, settle_interrupted(agent, settled));
+                    let (receipt, settlement) = tokio::join!(&mut append, settle_interrupted(agent, end.take()));
                     check_append_attempt(receipt?, attempt)?;
-                    let (observation, disposition) = settlement;
-                    break 'prompt ("cancelled".into(), None, observation, disposition);
+                    break 'prompt (settlement, Some(Outcome::Cancelled));
                 }
                 receipt = &mut append => receipt,
             };
@@ -1082,35 +1051,57 @@ async fn drive_prompt(
                         break;
                     }
                     // Core refused the append, independently of whether ACP can be reused.
-                    let (observation, disposition) = settle_interrupted(agent, settled).await;
-                    break 'prompt ("append_refused".into(), None, observation, disposition);
+                    break 'prompt (
+                        settle_interrupted(agent, end.take()).await,
+                        Some(Outcome::Failed),
+                    );
                 }
                 Err(error) => {
                     // Do not manufacture a terminal Core receipt after an uncertain append.
-                    let _ = settle_interrupted(agent, settled).await;
+                    let _ = settle_interrupted(agent, end.take()).await;
                     return Err(error);
                 }
             };
             if rejected {
-                let (observation, disposition) = settle_interrupted(agent, settled).await;
-                break 'prompt ("cancelled".into(), None, observation, disposition);
+                break 'prompt (
+                    settle_interrupted(agent, end.take()).await,
+                    Some(Outcome::Cancelled),
+                );
             }
         }
         if let Some(settled) = joined {
             let _ = settled.send(true);
         }
-        if let Some(error) = start_refusal {
-            return Err(error);
-        }
         if let Some(end) = end {
-            break end;
+            break (end, None);
+        }
+    })
+}
+
+async fn report_exchange(
+    owner: &impl HandlerClient,
+    attempt: &str,
+    end: super::ExchangeEnd,
+    override_outcome: Option<Outcome>,
+) -> io::Result<(FinishReply, Outcome)> {
+    use super::PromptEnd;
+    let (outcome, failure) = if let Some(outcome) = override_outcome {
+        (outcome, None)
+    } else {
+        match end.outcome {
+            PromptEnd::Finished(reason, _) => (
+                match reason.as_str() {
+                    "cancelled" => Outcome::Cancelled,
+                    "end_turn" => Outcome::Completed,
+                    _ => Outcome::Failed,
+                },
+                FailureReason::from_stop(&reason),
+            ),
+            PromptEnd::Refused(failure) => (Outcome::Failed, Some(failure)),
+            PromptEnd::Preparation(error) => return Err(error),
         }
     };
-    let outcome = match reason.as_str() {
-        "cancelled" => Outcome::Cancelled,
-        "end_turn" => Outcome::Completed,
-        _ => Outcome::Failed,
-    };
+    let observation = end.observation;
     let mut receipt = owner
         .finish(None, attempt, outcome, failure, observation.clone())
         .await?;
@@ -1125,7 +1116,7 @@ async fn drive_prompt(
     if matches!(&receipt, FinishReply::Cancelled { attempt_id } if attempt_id != attempt) {
         return Err(io::Error::other("Wrong cancelled attempt"));
     }
-    Ok((receipt, outcome, disposition))
+    Ok((receipt, outcome))
 }
 
 fn check_append_attempt(reply: AppendReply, attempt: &str) -> io::Result<bool> {
@@ -1140,34 +1131,26 @@ fn check_append_attempt(reply: AppendReply, attempt: &str) -> io::Result<bool> {
 
 async fn settle_interrupted(
     agent: &mut Agent,
-    settled: Option<(&FinishObservation, SessionDisposition)>,
-) -> (FinishObservation, SessionDisposition) {
+    settled: Option<super::ExchangeEnd>,
+) -> super::ExchangeEnd {
     match settled {
-        Some((observation, disposition)) => (observation.clone(), disposition),
+        Some(end) => end,
         None => cancel_and_settle(agent).await,
     }
 }
 
-async fn cancel_and_settle(agent: &mut Agent) -> (FinishObservation, SessionDisposition) {
+async fn cancel_and_settle(agent: &mut Agent) -> super::ExchangeEnd {
+    use super::{PromptEnd, Step};
     if agent.cancel().is_ok() {
         loop {
             match agent.next_step().await {
-                Ok(Some((
-                    Event::Finished { observation, .. } | Event::Refused { observation, .. },
-                    disposition,
-                ))) => return (observation, disposition),
-                Ok(None | Some((Event::Steered { .. }, _))) => {}
+                Ok(Some(Step::End(end))) => return end,
+                Ok(None | Some(Step::Event(Event::Steered { .. }))) => {}
                 _ => break,
             }
         }
     }
-    (
-        FinishObservation {
-            background_pending: false,
-            ..agent.finish_observation(None)
-        },
-        SessionDisposition::Retire,
-    )
+    agent.finish_exchange(PromptEnd::Finished("cancelled".into(), None), true)
 }
 
 /// The one owner of per-call state, keyed by ACP `toolCallId`. `tool_call`,

@@ -2288,6 +2288,49 @@ async fn selection_settles_after_the_handed_follow_up() {
 }
 
 #[tokio::test]
+async fn final_tool_append_arbitrates_core_without_reopening_the_exchange() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        for stop in [true, false] {
+            let wake = Wake::new(json!({
+                "refuseSelection":true, "toolBeforeSelectionRefusal":true,
+                "prompts":{"start":[chunk("start")], "next":[{"update":{
+                    "sessionUpdate":"tool_call", "toolCallId":"flush", "title":"Flush witness", "status":"pending"
+                }}], "successor":[chunk("successor")]},
+            }));
+            let session = wake.prompt("adopt", "start", None).await;
+            let mut grant = wake.grant("flush", Some("next"));
+            grant.model = stop.then(|| "fake-large".into());
+            let (observed, appending) = oneshot::channel();
+            let (release, receipt) = oneshot::channel();
+            *wake.owner.held_append.lock().unwrap() = Some((observed, receipt));
+            let (interrupt, cancel) = oneshot::channel();
+            let drive = wake.turn(grant, Some(session), cancel);
+            let arbitrate = async {
+                appending.await.unwrap();
+                if stop {
+                    interrupt.send(()).unwrap();
+                    release.send(Ok(AppendReply::Accepted)).unwrap();
+                } else {
+                    release.send(Err(io::Error::other(AppendRefused {
+                        code: "invalid_argument".into(), message: None,
+                    }))).unwrap();
+                    // Keep the Stop sender open until the driver has settled.
+                    return Some(interrupt);
+                }
+                None
+            };
+            let (session, _interrupt) = tokio::join!(drive, arbitrate);
+            let expected = if stop { Outcome::Cancelled } else { Outcome::Failed };
+            assert_eq!(wake.owner.finishes.lock().unwrap().last(), Some(&("flush".into(), expected)));
+            let successor = wake.prompt("successor", "successor", session).await;
+            successor.shutdown().await.unwrap();
+            assert_eq!(wake.methods("session/load"), usize::from(!stop));
+            assert_eq!(wake.dispatched("next"), !stop);
+        }
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn a_cycle_that_starts_during_the_setter_belongs_to_its_turn() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let wake =
