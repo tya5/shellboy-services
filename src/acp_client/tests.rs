@@ -341,7 +341,7 @@ async fn encoded_prompt_rejected_by_wire_is_wholly_unsent() {
     let fixture = Fixture::new("prompt-limit")
         .with_script(
             &dir.path().join("script.json"),
-            json!({"auditSessions": true}),
+            json!({"auditSessions": true, "prompts": {"accepted": []}}),
         )
         .with_audit(&audit_path);
     let mut agent = fixture.open(None, PermissionPolicy::Ask).await;
