@@ -998,7 +998,7 @@ for line in sys.stdin:
                 }
                 let config = fixture.config(json!({
                     "holdStdoutOnPromptExit": gate.local_addr().unwrap().port(),
-                    "exitAfterPrompt": "leave", "prompts": {"leave": steps},
+                    "longTerminalReply": true, "exitAfterPrompt": "leave", "prompts": {"leave": steps},
                 }));
                 let owner = fixture.owner.clone();
                 let (release, hold) = oneshot::channel();
@@ -1008,7 +1008,8 @@ for line in sys.stdin:
                     fixture.grant("A", "drain-active", "leave", None, None);
                     let (held_stdout, _) = gate.accept().await.unwrap();
                     let (mut appended, mut retired) = (false, false);
-                    while !appended || !retired {
+                    // The large terminal can fill a platform's pipe before the child exits.
+                    while !appended || (!terminal && !retired) {
                         match next_lifecycle_event(&mut fixture.seen).await {
                             Event::LiveAppend(id) if id == "drain-active" => appended = true,
                             Event::ProcessRetired(id) if id == "active" => retired = true,

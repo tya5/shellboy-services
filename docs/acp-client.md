@@ -190,9 +190,9 @@ next cycle starts, because that cycle is how the agent is told about it.
   order. A successful reply updates the session's confirmed options. If a
   boundary is missing at the existing cancellation limit, or the pipe closes,
   the process is retired and the next grant continues the saved session.
-- A direct-child exit ends an active read without waiting for descendants to
-  close stdout. A complete matching response already readable still settles
-  the Turn. Otherwise no prompt is replayed. An interrupt cancels the cycle;
+- On direct-child exit or stdin closure, the same reader drains stdout to EOF
+  or the existing shutdown grace, whichever comes first. A complete matching
+  response still settles the Turn, even if it spans several reads. Otherwise no prompt is replayed. An interrupt cancels the cycle;
   background work survives it and stays reported. A process exit ends the
   work. Claude Code ScheduleWakeup and cron jobs give no pending signal and are
   not carried across the end of a Turn; use `shellboy schedule` instead.

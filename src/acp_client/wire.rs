@@ -86,7 +86,8 @@ pub(super) struct Wire {
     queued_bytes: usize,
     sent: usize,
     write_failure: Option<io::Error>,
-    drained: bool,
+    drain_until: Option<tokio::time::Instant>,
+    last_chunk: bool,
 }
 
 impl Wire {
@@ -165,7 +166,8 @@ impl Wire {
             queued_bytes: 0,
             sent: 0,
             write_failure: None,
-            drained: false,
+            drain_until: None,
+            last_chunk: false,
         })
     }
 
@@ -256,7 +258,7 @@ impl Wire {
     }
 
     pub(super) fn reusable(&self) -> bool {
-        !self.exited() && self.write_failure.is_none() && !self.drained
+        !self.exited() && self.drain_until.is_none() && !self.last_chunk
     }
 
     pub(super) async fn receive_prompt(&mut self, id: u64) -> io::Result<Value> {
@@ -276,24 +278,25 @@ impl Wire {
     }
 
     pub(super) async fn receive(&mut self) -> io::Result<Value> {
-        let mut exited = self.exited();
+        if self.exited() {
+            self.begin_drain();
+        }
         loop {
-            // Once the child is gone, read only bytes already available. A
-            // descendant still holding stdout must not keep the Turn alive.
-            let chunk = if exited || self.write_failure.is_some() {
+            if self.last_chunk && self.output.buffer().is_empty() {
+                return Err(self.drain_error());
+            }
+            let chunk = if let Some(deadline) = self.drain_until {
+                // Buffered frames from the final read still belong to this pipe.
+                if self.output.buffer().is_empty() && tokio::time::Instant::now() >= deadline {
+                    self.last_chunk = true;
+                }
                 tokio::select! {
                     biased;
-                    chunk = self.output.fill_buf() => match chunk {
-                        Ok(chunk) if !chunk.is_empty() => chunk,
-                        other => {
-                            self.drained = true;
-                            return Err(self.write_failure.take().unwrap_or_else(|| other.err().unwrap_or_else(|| io::ErrorKind::UnexpectedEof.into())));
-                        },
-                    },
-                    () = std::future::ready(()) => {
-                        self.drained = true;
-                        return Err(self.write_failure.take().unwrap_or_else(|| io::ErrorKind::UnexpectedEof.into()));
-                    },
+                    chunk = self.output.fill_buf() => chunk,
+                    () = tokio::time::sleep_until(deadline) => {
+                        self.last_chunk = true;
+                        return Err(self.drain_error());
+                    }
                 }
             } else {
                 // Both I/O operations are cancellation-safe. A full stdin pipe
@@ -305,17 +308,19 @@ impl Wire {
                 tokio::select! {
                     biased;
                     _ = self.joined.wait_for(|joined| *joined) => {
-                        exited = true;
+                        self.begin_drain();
                         continue;
                     }
                     written = self.input.write(bytes), if !bytes.is_empty() => {
                         let written = match written {
                             Ok(0) => {
                                 self.write_failure = Some(io::ErrorKind::WriteZero.into());
+                                self.begin_drain();
                                 continue;
                             }
                             Err(error) if matches!(error.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof) => {
                                 self.write_failure = Some(error);
+                                self.begin_drain();
                                 continue;
                             }
                             other => other?,
@@ -327,16 +332,20 @@ impl Wire {
                         }
                         continue;
                     }
-                    chunk = self.output.fill_buf() => chunk?,
+                    chunk = self.output.fill_buf() => chunk,
                 }
             };
-            if chunk.is_empty() {
-                self.drained = true;
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "Agent closed stdout",
-                ));
-            }
+            let chunk = match chunk {
+                Ok(chunk) if !chunk.is_empty() => chunk,
+                other => {
+                    self.last_chunk = true;
+                    return Err(self
+                        .write_failure
+                        .take()
+                        .or_else(|| other.err())
+                        .unwrap_or_else(|| io::ErrorKind::UnexpectedEof.into()));
+                }
+            };
             let newline = chunk.iter().position(|&byte| byte == b'\n');
             let count = newline.map_or(chunk.len(), |index| index + 1);
             if self.partial.len() + count > MAX_FRAME {
@@ -354,6 +363,17 @@ impl Wire {
                 return Ok(value);
             }
         }
+    }
+
+    fn begin_drain(&mut self) {
+        self.drain_until
+            .get_or_insert_with(|| tokio::time::Instant::now() + SHUTDOWN_GRACE);
+    }
+
+    fn drain_error(&mut self) -> io::Error {
+        self.write_failure
+            .take()
+            .unwrap_or_else(|| io::ErrorKind::UnexpectedEof.into())
     }
 
     pub(super) fn refuse_request(&mut self, frame: &Value) -> io::Result<()> {

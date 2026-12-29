@@ -158,6 +158,9 @@ class Agent:
         if self.script.get("changeSelection") and self.sessions[session] == "fake-large":
             self.sessions[session] = "fake-small"
             update(session, {"sessionUpdate": "config_option_update", "configOptions": self.declarations(session)})
+        if self.script.get("longTerminalReply"):
+            self.hold_stdout(self.script["holdStdoutOnPromptExit"])
+            usage["_meta"] = {"fixturePadding": "x" * (16 * 1024)}
         result(request, stopReason=stop_reason, **usage)
 
     def cancel(self, session):
@@ -445,7 +448,7 @@ class Agent:
                 self.after_prompt(session, text)
             if self.script.get("exitAfterPrompt") == text:
                 audit({"exit_after_prompt": text})
-                if port := self.script.get("holdStdoutOnPromptExit"):
+                if not self.script.get("longTerminalReply") and (port := self.script.get("holdStdoutOnPromptExit")):
                     self.hold_stdout(port)
                 sys.exit(0)
         else:
