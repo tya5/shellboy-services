@@ -364,7 +364,7 @@ class Agent:
                 for declaration in self.declarations(session)
             )
             if not offered:
-                error(request, self.script.get("unofferedSelectionError", -32602), "Unknown session or option")
+                error(request, -32602, "Unknown session or option")
             elif session in self.active:
                 error(request, -32602, "Session has an active prompt")
             elif config == "model" and value == "fake-large" and self.script.get("refuseSelection"):
@@ -375,7 +375,7 @@ class Agent:
                                      "title": "Flush witness", "status": "pending"})
                     update(session, {"sessionUpdate": "async_task_state_update", "asyncTaskId": "setter-cycle",
                                      "state": "completed"})
-                error(request, -32602, "Selection refused")
+                error(request, self.script.get("selectionErrorCode", -32602), "Selection refused")
             elif config == "model" and value == "fake-large" and self.script.get("substituteSelection"):
                 result(request, configOptions=self.declarations(session))
             else:
