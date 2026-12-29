@@ -25,8 +25,9 @@ reading until Core answers `agent.turn.start`, and a `trigger: agent` grant
 then drives that cycle without a prompt. It discards other idle traffic except
 config metadata and refuses requests while idle. The idle owner retires the lane on the direct
 child's exit signal even if a descendant still holds stdout open. The lane
-remains occupied until cleanup joins. Active reads also wake on direct-child
-exit; a complete matching reply already readable still counts. The Turn driver
+remains occupied until cleanup joins. On direct-child exit or stdin closure,
+Wire drains to EOF or the existing shutdown grace. A complete matching reply
+still counts if it spans several reads. The Turn driver
 reads its cycle's output and the matching prompt response from that same wire.
 Without an option change the prompt can merge with the cycle; with a change the
 Turn finishes reading the handed cycle before sending the setter. A setter
