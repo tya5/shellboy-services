@@ -566,13 +566,21 @@ async fn run_prompt(
         }
         None if session.agent.cycle_owner().is_some() => {
             session.cancel_unowned_cycle()?;
-            let pending = session.agent.pending_at_finish();
-            super::finish_cancelled(owner, &grant.attempt_id, pending).await?;
+            let observation = super::FinishObservation {
+                background_pending: session.agent.pending_at_finish(),
+                ..super::FinishObservation::default()
+            };
+            super::finish_cancelled(owner, &grant.attempt_id, observation).await?;
             Ok(Some(session))
         }
         None => {
             session.shutdown().await?;
-            super::finish_cancelled(owner, &grant.attempt_id, false).await?;
+            super::finish_cancelled(
+                owner,
+                &grant.attempt_id,
+                super::FinishObservation::default(),
+            )
+            .await?;
             Ok(None)
         }
     }
@@ -628,6 +636,20 @@ async fn settle(
             Ok(None)
         }
         Err(error) => {
+            if error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<super::CancelledWithoutBoundary>())
+            {
+                let mut session = session;
+                let observation = super::FinishObservation {
+                    background_pending: false,
+                    ..session.agent.finish_observation(None)
+                };
+                let cleanup = session.shutdown().await;
+                let reported = super::finish_cancelled(owner, attempt, observation).await;
+                cleanup.and(reported)?;
+                return Ok(None);
+            }
             let cleanup = session.shutdown().await;
             if error
                 .get_ref()
@@ -639,14 +661,6 @@ async fn settle(
                 };
                 let reason = problem.reported(observed_exit(&cleanup));
                 report_retired_start(owner, attempt, Some(reason), cleanup).await?;
-                return Ok(None);
-            }
-            if error
-                .get_ref()
-                .is_some_and(|cause| cause.is::<super::CancelledWithoutBoundary>())
-            {
-                let reported = super::finish_cancelled(owner, attempt, false).await;
-                cleanup.and(reported)?;
                 return Ok(None);
             }
             cleanup?;

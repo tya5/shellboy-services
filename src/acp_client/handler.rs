@@ -871,12 +871,8 @@ async fn refuse_turn_with_observation(
 async fn finish_cancelled(
     owner: &impl HandlerClient,
     attempt: &str,
-    background_pending: bool,
+    observation: FinishObservation,
 ) -> io::Result<()> {
-    let observation = FinishObservation {
-        background_pending,
-        ..FinishObservation::default()
-    };
     match owner
         .finish(None, attempt, Outcome::Cancelled, None, observation)
         .await?
