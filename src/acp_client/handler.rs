@@ -891,7 +891,7 @@ fn is_start_refusal(error: &io::Error) -> bool {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SessionDisposition {
+pub(super) enum SessionDisposition {
     ByOutcome,
     Reuse,
     Retire,
