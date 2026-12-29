@@ -999,7 +999,7 @@ async fn drive_prompt(
                 tools.flush()
             }
             Err(error) => return Err(prompt_response_error(error)),
-            Ok(Event::Steered { injected }) => {
+            Ok((Event::Steered { injected }, _)) => {
                 let (message_ids, settled) = steering
                     .take()
                     .ok_or_else(|| io::Error::other("Steer reply without a steer"))?;
@@ -1012,48 +1012,56 @@ async fn drive_prompt(
                 joined = Some(settled);
                 vec![Update::Input { message_ids }]
             }
-            Ok(Event::Finished {
-                reason,
-                observation,
-            }) => {
-                let failure = FailureReason::from_stop(&reason);
-                end = Some((reason, failure, observation, SessionDisposition::ByOutcome));
-                tools.flush()
-            }
-            Ok(Event::Refused {
-                failure,
-                observation,
-            }) => {
-                end = Some((
-                    "refused".into(),
-                    Some(failure),
+            Ok((
+                Event::Finished {
+                    reason,
                     observation,
-                    SessionDisposition::ByOutcome,
-                ));
+                },
+                disposition,
+            )) => {
+                let failure = FailureReason::from_stop(&reason);
+                end = Some((reason, failure, observation, disposition));
                 tools.flush()
             }
-            Ok(Event::TextDelta(delta)) => vec![Update::Text { delta }],
-            Ok(Event::ToolCall(tool) | Event::ToolProgress(tool) | Event::ToolResult(tool)) => {
-                tools.observe(tool).into_iter().flatten().collect()
+            Ok((
+                Event::Refused {
+                    failure,
+                    observation,
+                },
+                disposition,
+            )) => {
+                end = Some(("refused".into(), Some(failure), observation, disposition));
+                tools.flush()
             }
-            Ok(Event::Approval {
-                id,
-                automated: None,
-                ..
-            }) => {
+            Ok((Event::TextDelta(delta), _)) => vec![Update::Text { delta }],
+            Ok((
+                Event::ToolCall(tool) | Event::ToolProgress(tool) | Event::ToolResult(tool),
+                _,
+            )) => tools.observe(tool).into_iter().flatten().collect(),
+            Ok((
+                Event::Approval {
+                    id,
+                    automated: None,
+                    ..
+                },
+                _,
+            )) => {
                 // Core has not granted this permission. Deny the exact ACP request.
                 agent.answer_permission(id, None)?;
                 continue;
             }
             _ => continue,
         };
+        let settled = end
+            .as_ref()
+            .map(|(_, _, observation, disposition)| (observation, *disposition));
         for update in updates {
             let mut append = std::pin::pin!(owner.append(None, attempt, update));
             let receipt = tokio::select! {
                 biased;
                 () = &mut cancel => {
                     // The owner still owns this append, even while ACP is settling.
-                    let (receipt, settlement) = tokio::join!(&mut append, cancel_and_settle(agent));
+                    let (receipt, settlement) = tokio::join!(&mut append, settle_interrupted(agent, settled));
                     check_append_attempt(receipt?, attempt)?;
                     let (observation, disposition) = settlement;
                     break 'prompt ("cancelled".into(), None, observation, disposition);
@@ -1074,17 +1082,17 @@ async fn drive_prompt(
                         break;
                     }
                     // Core refused the append, independently of whether ACP can be reused.
-                    let (observation, disposition) = cancel_and_settle(agent).await;
+                    let (observation, disposition) = settle_interrupted(agent, settled).await;
                     break 'prompt ("append_refused".into(), None, observation, disposition);
                 }
                 Err(error) => {
                     // Do not manufacture a terminal Core receipt after an uncertain append.
-                    let _ = cancel_and_settle(agent).await;
+                    let _ = settle_interrupted(agent, settled).await;
                     return Err(error);
                 }
             };
             if rejected {
-                let (observation, disposition) = cancel_and_settle(agent).await;
+                let (observation, disposition) = settle_interrupted(agent, settled).await;
                 break 'prompt ("cancelled".into(), None, observation, disposition);
             }
         }
@@ -1130,41 +1138,36 @@ fn check_append_attempt(reply: AppendReply, attempt: &str) -> io::Result<bool> {
     }
 }
 
+async fn settle_interrupted(
+    agent: &mut Agent,
+    settled: Option<(&FinishObservation, SessionDisposition)>,
+) -> (FinishObservation, SessionDisposition) {
+    match settled {
+        Some((observation, disposition)) => (observation.clone(), disposition),
+        None => cancel_and_settle(agent).await,
+    }
+}
+
 async fn cancel_and_settle(agent: &mut Agent) -> (FinishObservation, SessionDisposition) {
-    let settled = async {
-        agent.cancel()?;
-        let (deadline, mut reuse) = agent
-            .cancellation()
-            .ok_or_else(|| io::Error::other("No active cancellation"))?;
+    if agent.cancel().is_ok() {
         loop {
-            match tokio::time::timeout_at(deadline, agent.next_step()).await?? {
-                Some(Event::Finished { observation, .. } | Event::Refused { observation, .. }) => {
-                    return Ok::<_, io::Error>((
-                        observation,
-                        if reuse {
-                            SessionDisposition::Reuse
-                        } else {
-                            SessionDisposition::ByOutcome
-                        },
-                    ));
-                }
-                None | Some(Event::Steered { .. }) => {
-                    reuse = agent.cancellation().is_some_and(|(_, reuse)| reuse);
-                }
-                _ => return Err(io::Error::other("Unexpected ACP event after cancellation")),
+            match agent.next_step().await {
+                Ok(Some((
+                    Event::Finished { observation, .. } | Event::Refused { observation, .. },
+                    disposition,
+                ))) => return (observation, disposition),
+                Ok(None | Some((Event::Steered { .. }, _))) => {}
+                _ => break,
             }
         }
     }
-    .await;
-    settled.unwrap_or_else(|_| {
-        (
-            FinishObservation {
-                background_pending: false,
-                ..agent.finish_observation(None)
-            },
-            SessionDisposition::Retire,
-        )
-    })
+    (
+        FinishObservation {
+            background_pending: false,
+            ..agent.finish_observation(None)
+        },
+        SessionDisposition::Retire,
+    )
 }
 
 /// The one owner of per-call state, keyed by ACP `toolCallId`. `tool_call`,

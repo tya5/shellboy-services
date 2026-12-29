@@ -59,7 +59,7 @@ impl ThreadSession {
     pub async fn read_idle(&mut self) -> io::Result<IdleSignal> {
         if matches!(
             self.agent.cycle_owner(),
-            Some(super::super::CycleOwner::Draining(_))
+            Some(super::super::CycleOwner::Draining)
         ) {
             if let Err(error) = self.agent.drain_cycle().await {
                 if matches!(

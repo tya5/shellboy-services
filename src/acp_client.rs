@@ -638,13 +638,18 @@ struct PendingApproval {
     options: Vec<String>,
 }
 
-#[derive(PartialEq, Eq)]
-enum PromptPhase {
-    Running,
-    Cancelling {
-        deadline: tokio::time::Instant,
-        reuse: bool,
-    },
+struct Cancellation {
+    deadline: tokio::time::Instant,
+    reuse: bool,
+}
+
+impl Cancellation {
+    fn new(reuse: bool) -> Self {
+        Self {
+            deadline: tokio::time::Instant::now() + CANCEL_LIMIT,
+            reuse,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -655,7 +660,6 @@ enum PromptCancellation {
 
 struct Active {
     exchange: Exchange,
-    phase: PromptPhase,
     approval: Option<PendingApproval>,
 }
 
@@ -688,7 +692,7 @@ enum CycleOwner {
     Unclaimed,
     Handed,
     Turn,
-    Draining(tokio::time::Instant),
+    Draining,
 }
 
 /// What an AIR async-task frame changed (Core #713).
@@ -765,6 +769,7 @@ pub struct Agent {
     policy: PermissionPolicy,
     pending: VecDeque<HeldPrompt>,
     active: Option<Active>,
+    cancellation: Option<Cancellation>,
     approval_serial: u64,
     cycle: Option<Cycle>,
     background: Background,
@@ -868,6 +873,7 @@ impl Agent {
                 policy,
                 pending: VecDeque::new(),
                 active: None,
+                cancellation: None,
                 approval_serial: 0,
                 cycle: None,
                 background: Background::default(),
@@ -885,7 +891,7 @@ impl Agent {
     }
 
     fn handle_idle_frame(&mut self, frame: &Value) -> io::Result<Option<Autonomous>> {
-        let draining = matches!(self.cycle_owner(), Some(CycleOwner::Draining(_)));
+        let draining = matches!(self.cycle_owner(), Some(CycleOwner::Draining));
         if let Some(observed) = self.observe_autonomous(frame) {
             return Ok(observed);
         }
@@ -1040,31 +1046,39 @@ impl Agent {
 
     pub(crate) fn cancel_cycle(&mut self) -> io::Result<()> {
         match self.cycle_owner() {
-            Some(CycleOwner::Draining(_)) | None => Ok(()),
+            Some(CycleOwner::Draining) | None => Ok(()),
             Some(_) => {
                 self.send_cancel()?;
-                self.mark_cycle_draining(tokio::time::Instant::now() + CANCEL_LIMIT);
+                self.cancellation = Some(Cancellation::new(true));
+                self.mark_cycle_draining();
                 Ok(())
             }
         }
     }
 
-    fn mark_cycle_draining(&mut self, deadline: tokio::time::Instant) {
+    fn mark_cycle_draining(&mut self) {
         if let Some(cycle) = &mut self.cycle
-            && !matches!(cycle.owner, CycleOwner::Draining(_))
+            && !matches!(cycle.owner, CycleOwner::Draining)
         {
-            cycle.owner = CycleOwner::Draining(deadline);
+            cycle.owner = CycleOwner::Draining;
         }
     }
 
     async fn drain_cycle(&mut self) -> io::Result<()> {
-        while let Some(CycleOwner::Draining(deadline)) = self.cycle_owner() {
-            let frame = tokio::time::timeout_at(deadline, self.wire.receive())
+        while self.cycle_owner() == Some(CycleOwner::Draining) {
+            let drain = self
+                .cancellation
+                .as_ref()
+                .expect("cycle drain has a deadline");
+            let frame = tokio::time::timeout_at(drain.deadline, self.wire.receive())
                 .await
                 .map_err(|_| {
                     io::Error::new(io::ErrorKind::TimedOut, "ACP cancellation did not settle")
                 })??;
             self.handle_idle_frame(&frame)?;
+            if self.cycle.is_none() {
+                self.cancellation = None;
+            }
         }
         Ok(())
     }
@@ -1084,7 +1098,6 @@ impl Agent {
         self.steer = None;
         self.active = Some(Active {
             exchange: Exchange::Cycle,
-            phase: PromptPhase::Running,
             approval: None,
         });
         Ok(())
@@ -1176,7 +1189,7 @@ impl Agent {
             self.active = Some(active);
             return Ok(());
         };
-        if setter.is_some() || self.cycle.is_some() || active.phase != PromptPhase::Running {
+        if setter.is_some() || self.cycle.is_some() || self.cancellation.is_some() {
             self.active = Some(active);
             return Ok(());
         }
@@ -1254,7 +1267,6 @@ impl Agent {
                     setter: None,
                     refusal: None,
                 },
-                phase: PromptPhase::Running,
                 approval: None,
             });
             self.advance_preparation()?;
@@ -1293,7 +1305,6 @@ impl Agent {
         self.steer = None;
         self.active = Some(Active {
             exchange: Exchange::Prompt(id),
-            phase: PromptPhase::Running,
             approval: None,
         });
         Ok(())
@@ -1315,7 +1326,7 @@ impl Agent {
             return Err(invalid("A steer is already outstanding"));
         }
         if !self.active.as_ref().is_some_and(|active| {
-            active.phase == PromptPhase::Running
+            self.cancellation.is_none()
                 && matches!(active.exchange, Exchange::Cycle | Exchange::Prompt(_))
         }) {
             return Err(invalid("No running prompt to steer"));
@@ -1336,10 +1347,9 @@ impl Agent {
         let Some(active) = self.active.as_mut() else {
             return Ok(PromptCancellation::MayHaveRun);
         };
-        if active.phase != PromptPhase::Running {
+        if self.cancellation.is_some() {
             return Ok(PromptCancellation::MayHaveRun);
         }
-        let deadline = tokio::time::Instant::now() + CANCEL_LIMIT;
         let has_cycle = self.cycle.is_some();
         let (send, disposition) = match &mut active.exchange {
             Exchange::Prompt(id)
@@ -1362,9 +1372,8 @@ impl Agent {
             ),
             Exchange::PromptEnded(None) => (has_cycle, PromptCancellation::NotSent),
         };
-        active.phase = PromptPhase::Cancelling {
-            deadline,
-            reuse: has_cycle
+        self.cancellation = Some(Cancellation::new(
+            has_cycle
                 || matches!(
                     active.exchange,
                     Exchange::Preparing {
@@ -1372,23 +1381,16 @@ impl Agent {
                         ..
                     }
                 ),
-        };
+        ));
         let pending = active.approval.take();
         if send {
             self.send_cancel()?;
-            self.mark_cycle_draining(deadline);
+            self.mark_cycle_draining();
         }
         if let Some(pending) = pending {
             self.permission_response(pending.id, None)?;
         }
         Ok(disposition)
-    }
-
-    fn cancellation(&self) -> Option<(tokio::time::Instant, bool)> {
-        match self.active.as_ref()?.phase {
-            PromptPhase::Cancelling { deadline, reuse } => Some((deadline, reuse)),
-            PromptPhase::Running => None,
-        }
     }
 
     pub fn answer_permission(&mut self, key: u64, option: Option<&str>) -> io::Result<()> {
@@ -1423,14 +1425,71 @@ impl Agent {
     /// handles cancellation; a cancelled prompt cannot publish late deltas.
     pub async fn next_event(&mut self) -> io::Result<Event> {
         loop {
-            if let Some(event) = self.next_step().await? {
+            if let Some((event, _)) = self.next_step().await? {
                 return Ok(event);
             }
         }
     }
 
     // An exchange boundary returns to the driver before another write is reserved.
-    async fn next_step(&mut self) -> io::Result<Option<Event>> {
+    async fn next_step(&mut self) -> io::Result<Option<(Event, handler::SessionDisposition)>> {
+        use handler::SessionDisposition::{ByOutcome, Retire, Reuse};
+        let deadline = self.cancellation.as_ref().map(|drain| drain.deadline);
+        let step = match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, self.read_step())
+                .await
+                .map_err(io::Error::other)
+                .and_then(|step| step),
+            None => self.read_step().await,
+        };
+        match step {
+            Ok(Some(event @ (Event::Finished { .. } | Event::Refused { .. }))) => {
+                let drained = self.cancellation.take().is_some_and(|drain| drain.reuse);
+                let completed =
+                    matches!(&event, Event::Finished { reason, .. } if reason == "end_turn");
+                let disposition = if drained || completed {
+                    Reuse
+                } else {
+                    ByOutcome
+                };
+                Ok(Some((event, disposition)))
+            }
+            Ok(step) => Ok(step.map(|event| (event, ByOutcome))),
+            Err(_) if self.cancellation.take().is_some() => {
+                self.active = None;
+                let observation = handler::FinishObservation {
+                    background_pending: false,
+                    ..self.finish_observation(None)
+                };
+                Ok(Some((
+                    Event::Finished {
+                        reason: "cancelled".into(),
+                        observation,
+                    },
+                    Retire,
+                )))
+            }
+            Err(_)
+                if matches!(
+                    self.active.as_ref().map(|active| &active.exchange),
+                    Some(Exchange::PromptEnded(Some(_)))
+                ) =>
+            {
+                // The correlated terminal wins, but an unfinished cycle makes the pipe unusable.
+                let mut event = self.finish_prompt_end();
+                match &mut event {
+                    Event::Finished { observation, .. } | Event::Refused { observation, .. } => {
+                        observation.background_pending = false
+                    }
+                    _ => unreachable!("prompt terminal"),
+                }
+                Ok(Some((event, Retire)))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn read_step(&mut self) -> io::Result<Option<Event>> {
         self.advance_preparation()?;
         loop {
             let active = self
@@ -1442,12 +1501,16 @@ impl Agent {
                 Exchange::Preparing { setter, .. } => (None, true, *setter),
                 Exchange::Prompt(id) => (Some(*id), false, None),
             };
-            let running = active.phase == PromptPhase::Running;
+            let running = self.cancellation.is_none();
             if self.cycle.is_none() {
                 if !running && id.is_none() && setter.is_none() {
                     let sent = !matches!(active.exchange, Exchange::PromptEnded(None));
+                    let usage = match &active.exchange {
+                        Exchange::PromptEnded(Some(PromptEnd::Finished(_, usage))) => usage.clone(),
+                        _ => None,
+                    };
                     self.active = None;
-                    let mut observation = self.finish_observation(None);
+                    let mut observation = self.finish_observation(usage);
                     if !sent {
                         observation.reported_selection = None;
                     }
@@ -1468,9 +1531,6 @@ impl Agent {
                 Ok(frame) => frame,
                 Err(error) if preparing && running && setter.is_some() => {
                     return Err(StartProblem::exchange(AgentStartStep::Option, error));
-                }
-                Err(_) if running && matches!(active.exchange, Exchange::PromptEnded(Some(_))) => {
-                    return Ok(Some(self.finish_prompt_end()));
                 }
                 Err(error) => return Err(error),
             };
@@ -1506,9 +1566,7 @@ impl Agent {
                 return Ok(Some(Event::Steered { injected }));
             }
             if let Some(reply) = id.and_then(|id| response(&frame, id)) {
-                let end = if !running {
-                    Some(PromptEnd::Finished("cancelled".into(), None))
-                } else if frame.get("result").is_none()
+                let end = if frame.get("result").is_none()
                     && let Some(failure) = handler::FailureReason::from_agent_error(&frame["error"])
                     && frame["error"]["message"].is_string()
                 {
@@ -1527,17 +1585,12 @@ impl Agent {
                 Some(Some(Autonomous::CycleStarted)) => {
                     if running {
                         self.claim_cycle();
-                    } else if let Some((deadline, _)) = self.cancellation() {
+                    } else {
                         if preparing {
                             self.send_cancel()?;
                         }
-                        self.mark_cycle_draining(deadline);
-                        if let Some(active) = &mut self.active {
-                            active.phase = PromptPhase::Cancelling {
-                                deadline,
-                                reuse: true,
-                            };
-                        }
+                        self.mark_cycle_draining();
+                        self.cancellation.as_mut().expect("active drain").reuse = true;
                         return Ok(None);
                     }
                     continue;
@@ -1634,7 +1687,7 @@ impl Agent {
             .ok_or_else(|| invalid("Missing permission request ID"))?
             .clone();
         let active = self.active.as_mut().expect("permission with active prompt");
-        if active.phase != PromptPhase::Running {
+        if self.cancellation.is_some() {
             self.permission_response(id, None)?;
             return Ok(None);
         }
