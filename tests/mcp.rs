@@ -3,15 +3,14 @@ use std::{
     fs,
     path::PathBuf,
     process::{Command, Output, Stdio},
-    thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
-fn run_bridge(config: &PathBuf, args: &[&str], secret_log: &PathBuf) -> std::process::Output {
+async fn run_bridge(config: &PathBuf, args: &[&str], secret_log: &PathBuf) -> Output {
     let capture = tempfile::tempdir().unwrap();
     let stdout = capture.path().join("stdout");
     let stderr = capture.path().join("stderr");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_shellboy-mcp"))
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_shellboy-mcp"))
         .arg("--config")
         .arg(config)
         .args(args)
@@ -21,21 +20,18 @@ fn run_bridge(config: &PathBuf, args: &[&str], secret_log: &PathBuf) -> std::pro
         .stdin(Stdio::null())
         .stdout(fs::File::create(&stdout).unwrap())
         .stderr(fs::File::create(&stderr).unwrap())
+        .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
-            result => {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!(
-                    "MCP CLI did not complete: {result:?}; stderr: {}",
-                    fs::read_to_string(&stderr).unwrap_or_default()
-                );
-            }
+    let status = match tokio::time::timeout(Duration::from_secs(60), child.wait()).await {
+        Ok(Ok(status)) => status,
+        result => {
+            let _ = child.start_kill();
+            child.wait().await.expect("reap MCP CLI");
+            panic!(
+                "MCP CLI did not complete: {result:?}; stderr: {}",
+                fs::read_to_string(&stderr).unwrap_or_default()
+            );
         }
     };
     Output {
@@ -45,8 +41,8 @@ fn run_bridge(config: &PathBuf, args: &[&str], secret_log: &PathBuf) -> std::pro
     }
 }
 
-#[test]
-fn stdio_commands_are_one_shot_pinned_and_receive_only_allowlisted_environment() {
+#[tokio::test]
+async fn stdio_commands_are_one_shot_pinned_and_receive_only_allowlisted_environment() {
     let root = tempfile::tempdir().unwrap();
     let server = root.path().join("fake-mcp.py");
     let launches = root.path().join("launches");
@@ -82,7 +78,7 @@ for line in sys.stdin:
     )
     .unwrap();
 
-    let listed = run_bridge(&config, &["list-servers"], &audit);
+    let listed = run_bridge(&config, &["list-servers"], &audit).await;
     assert!(
         listed.status.success(),
         "{}",
@@ -91,14 +87,14 @@ for line in sys.stdin:
     assert!(String::from_utf8_lossy(&listed.stdout).contains("fake\t1.2.3"));
     assert!(!launches.exists(), "list-servers does not launch a server");
 
-    let tools = run_bridge(&config, &["list-tools", "fake"], &audit);
+    let tools = run_bridge(&config, &["list-tools", "fake"], &audit).await;
     assert!(
         tools.status.success(),
         "{}",
         String::from_utf8_lossy(&tools.stderr)
     );
     assert!(String::from_utf8_lossy(&tools.stdout).contains("sum\tAdd two numbers safely"));
-    let schema = run_bridge(&config, &["schema", "fake", "sum"], &audit);
+    let schema = run_bridge(&config, &["schema", "fake", "sum"], &audit).await;
     assert!(
         schema.status.success(),
         "{}",
@@ -109,7 +105,8 @@ for line in sys.stdin:
         &config,
         &["call", "fake", "sum", r#"{"a":2,"b":3}"#],
         &audit,
-    );
+    )
+    .await;
     assert!(
         call.status.success(),
         "stdout={}\nstderr={}",
@@ -137,7 +134,7 @@ for line in sys.stdin:
         "prefer the current protocol while accepting an older server fallback"
     );
     fs::write(&server, script.replace("2024-11-05", "2026-01-01")).unwrap();
-    let refused = run_bridge(&config, &["list-tools", "fake"], &root.path().join("audit"));
+    let refused = run_bridge(&config, &["list-tools", "fake"], &root.path().join("audit")).await;
     assert!(!refused.status.success());
     assert!(refused.stdout.is_empty());
     let error = String::from_utf8_lossy(&refused.stderr);
@@ -203,8 +200,8 @@ fn http_negotiation_uses_the_fallback_header_and_refuses_unsupported_selection()
     );
 }
 
-#[test]
-fn stdio_server_requests_do_not_complete_the_tool() {
+#[tokio::test]
+async fn stdio_server_requests_do_not_complete_the_tool() {
     let root = tempfile::tempdir().unwrap();
     let server = root.path().join("ping.py");
     fs::write(&server, r#"import json, sys
@@ -244,7 +241,8 @@ for line in sys.stdin:
         &config,
         &["call", "fake", "sample", "{}"],
         &root.path().join("audit"),
-    );
+    )
+    .await;
     assert!(
         output.status.success(),
         "{}",
@@ -259,7 +257,8 @@ for line in sys.stdin:
         &config,
         &["call", "fake", "null_result", "{}"],
         &root.path().join("audit"),
-    );
+    )
+    .await;
     assert!(null.status.success());
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&null.stdout).unwrap(),
@@ -269,7 +268,8 @@ for line in sys.stdin:
         &config,
         &["call", "fake", "missing", "{}"],
         &root.path().join("audit"),
-    );
+    )
+    .await;
     assert!(!missing.status.success());
     assert!(!String::from_utf8_lossy(&missing.stderr).trim().is_empty());
 }
