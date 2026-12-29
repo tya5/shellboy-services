@@ -28,6 +28,7 @@ pub(super) struct FakeOwner {
     pub(super) failure_reasons: Mutex<Vec<Option<FailureReason>>>,
     checks: Mutex<Vec<(String, CheckReport)>>,
     pub(super) origins: Mutex<Vec<(bool, String)>>,
+    held_text_append: Mutex<Option<HeldAppend>>,
     pub(super) held_append: Mutex<Option<HeldAppend>>,
     fail_retirement: bool,
     wait_for_retirement_on_bind: bool,
@@ -108,6 +109,7 @@ impl HandlerClient for FakeOwner {
         if self.wait_for_retirement_on_bind && matches!(update, Update::Session { .. }) {
             self.retired.notified().await;
         }
+        let text = matches!(update, Update::Text { .. });
         let refuse = matches!(update, Update::Input { .. })
             && self.refuse_input.load(std::sync::atomic::Ordering::SeqCst);
         self.updates.lock().unwrap().push((
@@ -121,7 +123,13 @@ impl HandlerClient for FakeOwner {
                 message: None,
             }));
         }
-        let held = self.held_append.lock().unwrap().take();
+        let held = self.held_append.lock().unwrap().take().or_else(|| {
+            if text {
+                self.held_text_append.lock().unwrap().take()
+            } else {
+                None
+            }
+        });
         if let Some((observed, release)) = held {
             observed.send(()).unwrap();
             return release.await.unwrap();
@@ -2315,7 +2323,7 @@ async fn stop_at_cycle_append(
 ) -> Option<runtime::ThreadSession> {
     let (observed, append_in_flight) = oneshot::channel();
     let (release, receipt) = oneshot::channel();
-    *wake.owner.held_append.lock().unwrap() = Some((observed, receipt));
+    *wake.owner.held_text_append.lock().unwrap() = Some((observed, receipt));
     let (stop, cancel) = oneshot::channel();
     let (kept, ()) = tokio::join!(wake.turn(grant, Some(session), cancel), async {
         append_in_flight.await.unwrap();
