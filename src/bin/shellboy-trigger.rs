@@ -635,7 +635,6 @@ printf '%s' '{{"ok":true,"result":{{"message_id":"m","thread_id":"thread-test"}}
 
     #[tokio::test]
     async fn core_exchange_preserves_refusals_and_status_with_bounded_output() {
-        let root = tempfile::tempdir().unwrap();
         let command = |script: &str| {
             let mut command = Command::new("sh");
             command.args(["-c", script]);
