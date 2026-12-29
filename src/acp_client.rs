@@ -681,6 +681,10 @@ enum PromptEnd {
     Preparation(io::Error),
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "streaming events stay inline; only the terminal crosses settlement"
+)]
 enum Step<T> {
     Event(Event),
     End(T),
@@ -978,11 +982,6 @@ impl Agent {
                 _ => None,
             },
         })
-    }
-
-    /// Whether the agent has background work that can start a cycle of its own.
-    pub(crate) fn background_pending(&self) -> bool {
-        self.background.pending()
     }
 
     /// The value to report between Turns when it differs from what Core last heard.
