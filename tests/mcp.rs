@@ -170,3 +170,74 @@ fn http_negotiation_uses_the_fallback_header_and_refuses_unsupported_selection()
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn stdio_server_requests_do_not_complete_the_tool() {
+    let root = tempfile::tempdir().unwrap();
+    let server = root.path().join("ping.py");
+    fs::write(&server, r#"import json, sys
+
+def send(**frame):
+ print(json.dumps(dict(jsonrpc='2.0', **frame)), flush=True)
+
+for line in sys.stdin:
+ msg = json.loads(line)
+ if msg.get('method') == 'initialize':
+  send(id=msg['id'], result={'protocolVersion':'2025-11-25','capabilities':{},'serverInfo':{'name':'fake','version':'1'}})
+ if msg.get('method') == 'tools/call':
+  if msg['params']['name'] == 'missing':
+   send(id=msg['id'])
+   continue
+  if msg['params']['name'] == 'null_result':
+   send(id=msg['id'], result=None)
+   continue
+  send(id=msg['id'], method='ping')
+  pong = json.loads(sys.stdin.readline())
+  assert pong == {'jsonrpc':'2.0','id':msg['id'],'result':{}}
+  send(method='notifications/message')
+  send(id='unsupported', method='roots/list')
+  refusal = json.loads(sys.stdin.readline())
+  assert refusal['id'] == 'unsupported' and refusal['error']['code'] == -32601
+  send(id=9001, method='ping')
+  assert json.loads(sys.stdin.readline()) == {'jsonrpc':'2.0','id':9001,'result':{}}
+  send(id=msg['id'], result={'content':[{'type':'text','text':'tool complete'}]})
+"#).unwrap();
+    let config = root.path().join("mcp.json");
+    fs::write(
+        &config,
+        json!({"servers":[{"name":"fake","version":"1","command":["python3",server]}]}).to_string(),
+    )
+    .unwrap();
+    let output = run_bridge(
+        &config,
+        &["call", "fake", "sample", "{}"],
+        &root.path().join("audit"),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        result,
+        json!({"content":[{"type":"text","text":"tool complete"}]})
+    );
+    let null = run_bridge(
+        &config,
+        &["call", "fake", "null_result", "{}"],
+        &root.path().join("audit"),
+    );
+    assert!(null.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&null.stdout).unwrap(),
+        serde_json::Value::Null
+    );
+    let missing = run_bridge(
+        &config,
+        &["call", "fake", "missing", "{}"],
+        &root.path().join("audit"),
+    );
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("omitted both result and error"));
+}
