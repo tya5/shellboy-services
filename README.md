@@ -100,7 +100,7 @@ GitHub does not generate additional notes.
 
 ## Receiving triggers
 
-`shellboy-trigger` is a separate polling binary: a read-only source adapter prints normalized JSON events, the trigger records delivered IDs in a cursor file, and each new event is submitted with `shellboy message send --thread ... --text-stdin`. The event's source URL is included in the message. A source adapter reports login expiry as `{"auth_expired":true}`; the trigger makes one notice attempt and stops. Poll errors wait only for the explicitly selected next interval; there is no extra retry loop or queue. See [GitHub mention polling](recipes/github-notifications/SKILL.md) for a `gh`-authenticated, read-only example.
+`shellboy-trigger` is a separate polling binary: a read-only source adapter prints normalized JSON events, the trigger records each event and its operation ID in a cursor file before sending (a failed write prevents the send), and submits it with `shellboy message send --thread ... --text-stdin`. The event's source URL is included in the message. An accepted event is not sent twice unless Core has already forgotten the request. A source adapter reports login expiry as `{"auth_expired":true}`; the trigger makes one notice attempt and stops. Poll errors wait only for the explicitly selected next interval; there is no extra retry loop or queue. See [GitHub mention polling](recipes/github-notifications/SKILL.md) for a `gh`-authenticated, read-only example.
 
 ## MCP servers as CLI tools
 

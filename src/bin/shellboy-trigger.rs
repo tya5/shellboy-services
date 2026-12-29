@@ -3,6 +3,7 @@ mod storage;
 
 use clap::Parser;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{
     collections::BTreeSet,
     fs,
@@ -68,6 +69,15 @@ struct Event {
 #[derive(Default, Serialize, Deserialize)]
 struct Cursor {
     delivered: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sending: Option<PendingEvent>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PendingEvent {
+    event_id: String,
+    operation_id: String,
+    text: String,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -135,11 +145,29 @@ fn run_source(mut command: Command) -> io::Result<SourceOutput> {
 
 const CORE_CLI_RECEIPT_BUDGET: u64 = 512 * 1024;
 
-async fn send(shellboy: Command, data_dir: &Path, thread: &str, text: &str) -> io::Result<()> {
+struct CoreReply {
+    success: bool,
+    body: Option<Value>,
+    failure: io::Error,
+}
+
+impl CoreReply {
+    fn result(&self) -> Option<&Value> {
+        self.body
+            .as_ref()
+            .filter(|body| self.success && body["ok"] == true)?
+            .get("result")
+    }
+
+    fn refused(&self, code: &str) -> bool {
+        self.body.as_ref().is_some_and(|body| {
+            !self.success && body["ok"] == false && body["error"]["code"] == code
+        })
+    }
+}
+
+async fn exchange(shellboy: Command, text: &str) -> io::Result<CoreReply> {
     let mut child = tokio::process::Command::from(shellboy)
-        .args(["message", "send", "--data-dir"])
-        .arg(data_dir)
-        .args(["--thread", thread, "--text-stdin"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -165,27 +193,111 @@ async fn send(shellboy: Command, data_dir: &Path, thread: &str, text: &str) -> i
         capture(stderr, CORE_CLI_RECEIPT_BUDGET),
         child.wait(),
     );
-    if input.is_ok() && status.as_ref().is_ok_and(|status| status.success()) {
-        return Ok(());
-    }
-    if let Ok((bytes, false)) = &stdout
-        && let Ok(receipt) = serde_json::from_slice(bytes)
-        && let Some(refusal) = shellboy_cgi::core_refusal::protocol_mismatch(&receipt)
-    {
-        return Err(io::Error::other(refusal));
-    }
-    status?;
+    let success = status?.success();
     input?;
+    let (stdout, stdout_overflow) = stdout?;
     let (stderr, stderr_overflow) = stderr?;
-    if matches!(stdout, Ok((_, true))) || stderr_overflow {
-        return Err(io::Error::other(
-            "Shellboy CLI failed with output over bound",
-        ));
+    let body = (!stdout_overflow)
+        .then(|| serde_json::from_slice(&stdout).ok())
+        .flatten();
+    let failure = if let Some(refusal) = body
+        .as_ref()
+        .and_then(shellboy_cgi::core_refusal::protocol_mismatch)
+    {
+        io::Error::other(refusal)
+    } else if stdout_overflow || stderr_overflow {
+        io::Error::other("Shellboy CLI failed with output over bound")
+    } else if success {
+        io::Error::other("Shellboy CLI did not return an acceptance receipt")
+    } else {
+        io::Error::other(format!(
+            "shellboy CLI failed: {}",
+            String::from_utf8_lossy(&stderr).trim()
+        ))
+    };
+    Ok(CoreReply {
+        success,
+        body,
+        failure,
+    })
+}
+
+fn core(mut shellboy: Command, data_dir: &Path) -> Command {
+    shellboy.arg("--data-dir").arg(data_dir);
+    shellboy
+}
+
+async fn send(
+    shellboy: Command,
+    args: &Args,
+    text: &str,
+    operation: Option<&str>,
+) -> io::Result<CoreReply> {
+    let mut command = core(shellboy, &args.data_dir);
+    if let Some(operation) = operation {
+        command.args(["--operation-id", operation]);
     }
-    Err(io::Error::other(format!(
-        "shellboy message send failed: {}",
-        String::from_utf8_lossy(&stderr).trim()
-    )))
+    command.args(["message", "send", "--thread", &args.thread, "--text-stdin"]);
+    exchange(command, text).await
+}
+
+async fn fresh_operation(shellboy: Command, data_dir: &Path) -> io::Result<String> {
+    let mut command = core(shellboy, data_dir);
+    command.args(["status", "--limit", "1"]);
+    let reply = exchange(command, "").await?;
+    let epoch = reply
+        .result()
+        .and_then(|result| result["operation_epoch"].as_str())
+        .filter(|epoch| !epoch.is_empty())
+        .ok_or(reply.failure)?;
+    let mut nonce = [0u8; 16];
+    getrandom::fill(&mut nonce)
+        .map_err(|_| io::Error::other("Cannot create trigger operation ID"))?;
+    let nonce = u128::from_be_bytes(nonce);
+    Ok(format!("{epoch}:trigger-{nonce:032x}"))
+}
+
+async fn deliver_pending(
+    args: &Args,
+    shellboy: &impl Fn() -> Command,
+    cursor: &mut Cursor,
+) -> io::Result<()> {
+    let Some(pending) = cursor.sending.as_mut() else {
+        return Ok(());
+    };
+    let mut reply = send(shellboy(), args, &pending.text, Some(&pending.operation_id)).await?;
+    let accepted = |reply: &CoreReply| {
+        reply.result().is_some_and(|result| {
+            result["message_id"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty())
+                && result["thread_id"] == args.thread
+        })
+    };
+    if reply.refused("operation_expired") {
+        let mut command = core(shellboy(), &args.data_dir);
+        command.args(["operation", "get", "--operation", &pending.operation_id]);
+        let lookup = exchange(command, "").await?;
+        if lookup.refused("operation_not_found") {
+            pending.operation_id = fresh_operation(shellboy(), &args.data_dir).await?;
+            save_cursor(&args.cursor, cursor)?;
+            let pending = cursor.sending.as_ref().expect("pending event");
+            reply = send(shellboy(), args, &pending.text, Some(&pending.operation_id)).await?;
+            if !accepted(&reply) {
+                return Err(reply.failure);
+            }
+        } else if !lookup
+            .result()
+            .is_some_and(|result| result["operation_id"] == pending.operation_id)
+        {
+            return Err(lookup.failure);
+        }
+    } else if !accepted(&reply) {
+        return Err(reply.failure);
+    }
+    let pending = cursor.sending.take().expect("pending event");
+    cursor.delivered.insert(pending.event_id);
+    save_cursor(&args.cursor, cursor)
 }
 
 async fn poll_once(
@@ -193,11 +305,22 @@ async fn poll_once(
     source: Command,
     shellboy: impl Fn() -> Command,
 ) -> io::Result<PollResult> {
+    let mut cursor = load_cursor(&args.cursor)?;
+    deliver_pending(args, &shellboy, &mut cursor).await?;
     let output = run_source(source)?;
     let events = match output {
         SourceOutput::Expired { auth_expired: true } => {
             let notice = "The event source authentication has expired. The receiving trigger has stopped; renew the existing login, then restart the service.";
-            if let Err(error) = send(shellboy(), &args.data_dir, &args.thread, notice).await {
+            let result = send(shellboy(), args, notice, None)
+                .await
+                .and_then(|reply| {
+                    if reply.success {
+                        Ok(())
+                    } else {
+                        Err(reply.failure)
+                    }
+                });
+            if let Err(error) = result {
                 eprintln!(
                     "shellboy-trigger: could not deliver the one-time auth-expiry notice: {error}"
                 );
@@ -209,7 +332,6 @@ async fn poll_once(
             auth_expired: false,
         } => return Err(io::Error::other("invalid auth_expired response")),
     };
-    let mut cursor = load_cursor(&args.cursor)?;
     for event in events {
         if event.id.is_empty() || event.url.is_empty() {
             return Err(io::Error::other("event id and source URL are required"));
@@ -225,9 +347,13 @@ async fn poll_once(
                 event.title, event.summary, event.url
             )
         };
-        send(shellboy(), &args.data_dir, &args.thread, &text).await?;
-        cursor.delivered.insert(event.id);
+        cursor.sending = Some(PendingEvent {
+            event_id: event.id,
+            operation_id: fresh_operation(shellboy(), &args.data_dir).await?,
+            text,
+        });
         save_cursor(&args.cursor, &cursor)?;
+        deliver_pending(args, &shellboy, &mut cursor).await?;
     }
     Ok(PollResult::Continue)
 }
@@ -303,7 +429,22 @@ mod tests {
             command.arg(path);
             command
         };
-        poll_once(args, shell(&args.source), || shell(&args.shellboy)).await
+        poll_once(args, shell(&args.source), || {
+            let mut command = Command::new("sh");
+            command.args([
+                "-c",
+                r#"
+case "$4" in
+    status) printf '%s' '{"ok":true,"result":{"operation_epoch":"fixture.0"}}'; exit ;;
+esac
+script=$1; shift; exec sh "$script" "$@"
+"#,
+                "fixture",
+            ]);
+            command.arg(&args.shellboy);
+            command
+        })
+        .await
     }
 
     fn fixture(root: &Path, output: &str) -> Args {
@@ -319,9 +460,17 @@ mod tests {
         fs::write(
             &fake_shellboy,
             format!(
-                "[ \"$1 $2\" = 'message send' ] || exit 31\ncat >> '{log_shell}'\nprintf '\\n---\\n' >> '{log_shell}'\n"
+                r#"
+shift 2
+if [ "$1" = '--operation-id' ]; then shift 2; fi
+[ "$1 $2" = 'message send' ] || exit 31
+cat >> '{log_shell}'
+printf '\n---\n' >> '{log_shell}'
+printf '%s' '{{"ok":true,"result":{{"message_id":"m","thread_id":"thread-test"}}}}'
+"#
             ),
-        ).unwrap();
+        )
+        .unwrap();
         Args {
             interval_seconds: 1,
             source,
@@ -348,6 +497,128 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn accepted_event_is_not_applied_twice_after_cursor_write_fails() {
+        let root = tempfile::tempdir().unwrap();
+        let args = fixture(
+            root.path(),
+            r#"[{"id":"n-1","url":"https://example.org/1","title":"Mention","summary":"Please review"}]"#,
+        );
+        let next = cursor_next(&args.cursor);
+        fs::create_dir(&next).unwrap();
+        assert!(poll_fixture(&args).await.is_err());
+        assert!(
+            !root.path().join("notices.log").exists(),
+            "no send before the intent is stored"
+        );
+        fs::remove_dir(&next).unwrap();
+
+        let script = args.shellboy.with_extension("body");
+        fs::write(
+            &script,
+            r#"
+shift 2
+[ "$1" = '--operation-id' ] || exit 31
+operation=$2
+shift 2
+[ "$1 $2" = 'message send' ] || exit 31
+if [ ! -f "$APPLIED_ID" ]; then
+    printf '%s' "$operation" > "$APPLIED_ID"
+    cat > "$APPLIED_TEXT"
+    mkdir "$BLOCK_WRITE"
+else
+    [ "$operation" = "$(cat "$APPLIED_ID")" ] || exit 32
+    cat | cmp - "$APPLIED_TEXT" || exit 33
+fi
+printf '%s' '{"ok":true,"result":{"message_id":"m","thread_id":"thread-test"}}'
+"#,
+        )
+        .unwrap();
+        let applied_id = root.path().join("applied-id");
+        let applied_text = root.path().join("applied-text");
+        fs::write(
+            &args.shellboy,
+            format!(
+                "APPLIED_ID='{}' APPLIED_TEXT='{}' BLOCK_WRITE='{}' sh '{}' \"$@\"\n",
+                applied_id.display(),
+                applied_text.display(),
+                next.display(),
+                script.display()
+            ),
+        )
+        .unwrap();
+        assert!(poll_fixture(&args).await.is_err());
+        assert!(
+            fs::read_to_string(&applied_text)
+                .unwrap()
+                .contains("Please review")
+        );
+        fs::remove_dir(next).unwrap();
+        fs::write(&args.source, "printf '%s' '[]'\n").unwrap();
+        assert_eq!(poll_fixture(&args).await.unwrap(), PollResult::Continue);
+        let cursor = load_cursor(&args.cursor).unwrap();
+        assert!(cursor.delivered.contains("n-1"));
+        assert!(cursor.sending.is_none());
+    }
+
+    #[tokio::test]
+    async fn expired_operation_only_gets_a_new_id_if_the_receipt_row_is_missing() {
+        for row_exists in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let args = fixture(root.path(), "[]");
+            let old = "old.0:prepared";
+            save_cursor(
+                &args.cursor,
+                &Cursor {
+                    delivered: BTreeSet::new(),
+                    sending: Some(PendingEvent {
+                        event_id: "event".into(),
+                        operation_id: old.into(),
+                        text: "Original text".into(),
+                    }),
+                },
+            )
+            .unwrap();
+            let fresh = root.path().join("fresh");
+            let lookup = if row_exists {
+                r#"printf '%s' '{"ok":true,"result":{"operation_id":"old.0:prepared","result_expired":true,"outcome":null}}'; exit 0"#
+            } else {
+                r#"printf '%s' '{"ok":false,"error":{"code":"operation_not_found"}}'; exit 1"#
+            };
+            fs::write(
+                &args.shellboy,
+                format!(
+                    r#"
+shift 2
+if [ "$1 $2" = 'operation get' ]; then
+    [ "$4" = '{old}' ] || exit 31
+    {lookup}
+fi
+[ "$1" = '--operation-id' ] && [ "$3 $4" = 'message send' ] || exit 32
+[ "$(cat)" = 'Original text' ] || exit 33
+if [ "$2" = '{old}' ]; then
+    printf '%s' '{{"ok":false,"error":{{"code":"operation_expired"}}}}'
+    exit 1
+fi
+case "$2" in fixture.0:trigger-*) ;; *) exit 34 ;; esac
+# A new operation must already be saved before its send starts.
+grep -F "$2" '{cursor}' >/dev/null || exit 35
+printf '%s' "$2" > '{fresh}'
+printf '%s' '{{"ok":true,"result":{{"message_id":"m","thread_id":"thread-test"}}}}'
+"#,
+                    cursor = args.cursor.display(),
+                    fresh = fresh.display()
+                ),
+            )
+            .unwrap();
+            assert_eq!(poll_fixture(&args).await.unwrap(), PollResult::Continue);
+            assert_eq!(fresh.exists(), !row_exists);
+            let cursor = load_cursor(&args.cursor).unwrap();
+            assert!(cursor.delivered.contains("event"));
+            assert!(cursor.sending.is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn auth_expiry_sends_one_notice_and_returns_stop() {
         let root = tempfile::tempdir().unwrap();
         let args = fixture(root.path(), r#"{"auth_expired":true}"#);
@@ -371,21 +642,20 @@ mod tests {
         let refusal = command(
             r#"cat >/dev/null; printf '%s' '{"ok":false,"error":{"code":"protocol_mismatch","message":"version facts","hint":"matching build"}}'; exit 1"#,
         );
-        let error = send(refusal, root.path(), "thread", "text")
-            .await
-            .unwrap_err();
+        let error = exchange(refusal, "text").await.unwrap().failure;
         assert_eq!(error.to_string(), "version facts matching build");
         let oversized = CORE_CLI_RECEIPT_BUDGET + 1;
         let output = r#"[{"id":"event","url":"https://example.org/event","title":"Mention","summary":"Please review"}]"#;
-        for (exit, delivered) in [(0, true), (1, false)] {
+        for exit in [0, 1] {
             let case = tempfile::tempdir().unwrap();
             let args = fixture(case.path(), output);
             fs::write(&args.shellboy, format!(
                 "cat >/dev/null; head -c {oversized} /dev/zero; head -c {oversized} /dev/zero >&2; exit {exit}"
             )).unwrap();
-            assert_eq!(poll_fixture(&args).await.is_ok(), delivered);
+            assert!(poll_fixture(&args).await.is_err());
             let cursor = load_cursor(&args.cursor).unwrap();
-            assert_eq!(cursor.delivered.contains("event"), delivered);
+            assert!(!cursor.delivered.contains("event"));
+            assert!(cursor.sending.is_some());
         }
     }
 
@@ -409,7 +679,7 @@ mod tests {
                 .contains("event")
         );
 
-        fs::write(&args.shellboy, "cat >/dev/null\n").unwrap();
+        fs::write(&args.shellboy, r#"cat >/dev/null; printf '%s' '{"ok":true,"result":{"message_id":"m","thread_id":"thread-test"}}'"#).unwrap();
         assert_eq!(poll_fixture(&args).await.unwrap(), PollResult::Continue);
         assert!(
             load_cursor(&args.cursor)
