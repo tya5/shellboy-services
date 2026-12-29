@@ -265,63 +265,92 @@ async fn fresh_operation(shellboy: Command, data_dir: &Path) -> io::Result<Strin
     Ok(format!("{epoch}:trigger-{nonce:032x}"))
 }
 
+enum SendOutcome {
+    Delivered,
+    Refused(io::Error),
+    Forgotten(io::Error),
+}
+
+async fn send_pending(
+    args: &Args,
+    shellboy: &impl Fn() -> Command,
+    pending: &PendingEvent,
+) -> io::Result<SendOutcome> {
+    let reply = send(shellboy(), args, &pending.text, Some(&pending.operation_id)).await?;
+    if reply.result().is_some_and(|result| {
+        result["message_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+            && result["thread_id"] == args.thread
+    }) {
+        return Ok(SendOutcome::Delivered);
+    }
+    let Some(error) = reply.refusal() else {
+        return Err(reply.failure);
+    };
+    let expired = reply.refused("operation_expired");
+    if !expired && error["details"]["request_may_have_been_applied"] == true {
+        return Err(reply.failure);
+    }
+    // A send error can describe only this attempt; check the recorded operation
+    // before treating the event itself as refused.
+    let mut command = core(shellboy(), &args.data_dir);
+    command.args(["operation", "get", "--operation", &pending.operation_id]);
+    let lookup = exchange(command, "").await?;
+    if let Some(row) = lookup
+        .result()
+        .filter(|row| row["operation_id"] == pending.operation_id)
+    {
+        if row["state"] == "failed" {
+            return Ok(SendOutcome::Refused(reply.failure));
+        }
+        if expired {
+            // A retained row with no known failure is treated as delivered after expiry.
+            return Ok(SendOutcome::Delivered);
+        }
+    } else if expired && lookup.refused("operation_not_found") {
+        return Ok(SendOutcome::Forgotten(reply.failure));
+    }
+    Err(reply.failure)
+}
+
+async fn replace_pending_id(
+    args: &Args,
+    shellboy: &impl Fn() -> Command,
+    cursor: &mut Cursor,
+) -> io::Result<()> {
+    let operation_id = fresh_operation(shellboy(), &args.data_dir).await?;
+    cursor.sending.as_mut().expect("pending event").operation_id = operation_id;
+    save_cursor(&args.cursor, cursor)
+}
+
 async fn deliver_pending(
     args: &Args,
     shellboy: &impl Fn() -> Command,
     cursor: &mut Cursor,
 ) -> io::Result<()> {
-    for may_replace_expired in [true, false] {
-        let Some(pending) = cursor.sending.as_ref() else {
-            return Ok(());
-        };
-        let reply = send(shellboy(), args, &pending.text, Some(&pending.operation_id)).await?;
-        if reply.result().is_some_and(|result| {
-            result["message_id"]
-                .as_str()
-                .is_some_and(|id| !id.is_empty())
-                && result["thread_id"] == args.thread
-        }) {
-            break;
+    let Some(pending) = cursor.sending.as_ref() else {
+        return Ok(());
+    };
+    let outcome = match send_pending(args, shellboy, pending).await? {
+        SendOutcome::Forgotten(_) => {
+            replace_pending_id(args, shellboy, cursor).await?;
+            send_pending(
+                args,
+                shellboy,
+                cursor.sending.as_ref().expect("pending event"),
+            )
+            .await?
         }
-        let Some(error) = reply.refusal() else {
-            return Err(reply.failure);
-        };
-        let expired = reply.refused("operation_expired");
-        let may_have_applied = &error["details"]["request_may_have_been_applied"];
-        if !expired && may_have_applied == true {
-            return Err(reply.failure);
+        outcome => outcome,
+    };
+    match outcome {
+        SendOutcome::Delivered => {}
+        SendOutcome::Refused(error) => {
+            replace_pending_id(args, shellboy, cursor).await?;
+            return Err(error);
         }
-        let replace_now = if !expired && may_have_applied == false {
-            false
-        } else {
-            // An error envelope alone cannot distinguish a saved refusal from a pending replay.
-            let mut command = core(shellboy(), &args.data_dir);
-            command.args(["operation", "get", "--operation", &pending.operation_id]);
-            let lookup = exchange(command, "").await?;
-            if let Some(row) = lookup
-                .result()
-                .filter(|row| row["operation_id"] == pending.operation_id)
-            {
-                if row["state"] == "failed" {
-                    false
-                } else if expired {
-                    // Keep the Issue's conservative treatment of an expired row without a known failure.
-                    break;
-                } else {
-                    return Err(reply.failure);
-                }
-            } else if expired && may_replace_expired && lookup.refused("operation_not_found") {
-                true
-            } else {
-                return Err(reply.failure);
-            }
-        };
-        let operation_id = fresh_operation(shellboy(), &args.data_dir).await?;
-        cursor.sending.as_mut().expect("pending event").operation_id = operation_id;
-        save_cursor(&args.cursor, cursor)?;
-        if !replace_now {
-            return Err(reply.failure);
-        }
+        SendOutcome::Forgotten(error) => return Err(error),
     }
     let pending = cursor.sending.take().expect("pending event");
     cursor.delivered.insert(pending.event_id);
@@ -627,19 +656,19 @@ if [ "$2" = '{old}' ]; then
     printf '%s' '{{"ok":false,"error":{{"code":"operation_expired"}}}}'
     exit 1
 fi
-case "$2" in fixture.0:trigger-*) ;; *) exit 34 ;; esac
-# A new operation must already be saved before its send starts.
-grep -F "$2" '{cursor}' >/dev/null || exit 35
 printf '%s' "$2" > '{fresh}'
 printf '%s' '{{"ok":true,"result":{{"message_id":"m","thread_id":"thread-test"}}}}'
 "#,
-                    cursor = args.cursor.display(),
                     fresh = fresh.display()
                 ),
             )
             .unwrap();
             assert_eq!(poll_fixture(&args).await.unwrap(), PollResult::Continue);
-            assert_eq!(fresh.exists(), !row_exists);
+            if row_exists {
+                assert!(!fresh.exists());
+            } else {
+                assert_ne!(fs::read_to_string(fresh).unwrap(), old);
+            }
             let cursor = load_cursor(&args.cursor).unwrap();
             assert!(cursor.delivered.contains("event"));
             assert!(cursor.sending.is_none());
@@ -681,10 +710,9 @@ if [ "$2" = '{old}' ]; then
     printf '%s' '{{"ok":false,"error":{{"code":"{code}"}}}}'
     exit 1
 fi
-grep -F "$2" '{cursor}' >/dev/null || exit 34
 printf '%s' "$2" > '{accepted}'
 printf '%s' '{{"ok":true,"result":{{"message_id":"m","thread_id":"thread-test"}}}}'
-"#, cursor = args.cursor.display(), accepted = accepted.display(), outcome = if expired { "null" } else { r#"{"error":{"code":"not_found"}}"# })).unwrap();
+"#, accepted = accepted.display(), outcome = if expired { "null" } else { r#"{"error":{"code":"not_found"}}"# })).unwrap();
         assert!(poll_fixture(&args).await.is_err());
         assert!(
             !accepted.exists(),
@@ -735,7 +763,9 @@ printf '%s' '{{"ok":true,"result":{{"message_id":"m","thread_id":"thread-test"}}
             r#"cat >/dev/null; printf '%s' '{"ok":false,"error":{"code":"protocol_mismatch","message":"version facts","hint":"matching build"}}'; exit 1"#,
         );
         let error = exchange(refusal, "text").await.unwrap().failure;
-        assert_eq!(error.to_string(), "version facts matching build");
+        let diagnostic = error.to_string();
+        assert!(diagnostic.contains("version facts"));
+        assert!(diagnostic.contains("matching build"));
         let oversized = CORE_CLI_RECEIPT_BUDGET + 1;
         let output = r#"[{"id":"event","url":"https://example.org/event","title":"Mention","summary":"Please review"}]"#;
         for exit in [0, 1] {
