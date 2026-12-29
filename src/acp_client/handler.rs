@@ -883,7 +883,7 @@ async fn finish_cancelled(
     }
 }
 
-fn retains_preparation(error: &io::Error) -> bool {
+pub(super) fn retains_preparation(error: &io::Error) -> bool {
     error
         .get_ref()
         .is_some_and(|cause| cause.is::<super::SelectionRefused>())
@@ -893,7 +893,7 @@ fn retains_preparation(error: &io::Error) -> bool {
         })
 }
 
-fn is_start_refusal(error: &io::Error) -> bool {
+pub(super) fn is_start_refusal(error: &io::Error) -> bool {
     super::start_problem(error).is_some() || retains_preparation(error)
 }
 
