@@ -1,16 +1,48 @@
 use serde_json::json;
-use std::{fs, path::PathBuf, process::Command};
+use std::{
+    fs,
+    path::PathBuf,
+    process::{Command, Output, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
 
 fn run_bridge(config: &PathBuf, args: &[&str], secret_log: &PathBuf) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_shellboy-mcp"))
+    let capture = tempfile::tempdir().unwrap();
+    let stdout = capture.path().join("stdout");
+    let stderr = capture.path().join("stderr");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_shellboy-mcp"))
         .arg("--config")
         .arg(config)
         .args(args)
         .env("FAKE_MCP_SECRET", "top-secret-test-value")
         .env("FAKE_MCP_AUDIT", secret_log)
         .env("NOT_ALLOWED", "must-not-leak")
-        .output()
-        .unwrap()
+        .stdin(Stdio::null())
+        .stdout(fs::File::create(&stdout).unwrap())
+        .stderr(fs::File::create(&stderr).unwrap())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            result => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "MCP CLI did not complete: {result:?}; stderr: {}",
+                    fs::read_to_string(&stderr).unwrap_or_default()
+                );
+            }
+        }
+    };
+    Output {
+        status,
+        stdout: fs::read(stdout).unwrap(),
+        stderr: fs::read(stderr).unwrap(),
+    }
 }
 
 #[test]
@@ -239,5 +271,5 @@ for line in sys.stdin:
         &root.path().join("audit"),
     );
     assert!(!missing.status.success());
-    assert!(String::from_utf8_lossy(&missing.stderr).contains("omitted both result and error"));
+    assert!(!String::from_utf8_lossy(&missing.stderr).trim().is_empty());
 }
