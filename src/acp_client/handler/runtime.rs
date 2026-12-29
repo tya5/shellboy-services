@@ -46,8 +46,8 @@ pub enum CycleOwner {
 }
 
 impl ThreadSession {
-    fn exited(&self) -> bool {
-        self.agent.wire.exited()
+    fn reusable(&self) -> bool {
+        self.agent.wire.reusable()
     }
 
     pub fn child_joined(&self) -> watch::Receiver<bool> {
@@ -200,7 +200,7 @@ async fn turn_grant(
         None
     };
     let mut session = match session {
-        Some(session) if session.exited() => {
+        Some(session) if !session.reusable() => {
             session.shutdown().await?;
             None
         }
@@ -479,7 +479,6 @@ async fn run_prompt(
     };
     let failed = match start {
         Some(Ok(true)) => {
-            let preparing = session.agent.preparing_prompt();
             session.agent.claim_cycle();
             let result = drive_prompt(
                 owner,
@@ -494,7 +493,7 @@ async fn run_prompt(
             match result {
                 Err(error) if super::is_start_refusal(&error) => Some(Err(error)),
                 result => {
-                    return settle(owner, &grant.attempt_id, session, result, preparing).await;
+                    return settle(owner, &grant.attempt_id, session, result).await;
                 }
             }
         }
@@ -609,25 +608,28 @@ async fn run_cycle(
         },
     )
     .await;
-    settle(owner, &grant.attempt_id, session, result, false).await
+    settle(owner, &grant.attempt_id, session, result).await
 }
 
 async fn settle(
     owner: &impl HandlerClient,
     attempt: &str,
     session: ThreadSession,
-    result: io::Result<(FinishReply, Outcome)>,
-    retain_cancelled_preparation: bool,
+    result: io::Result<(FinishReply, Outcome, super::SessionDisposition)>,
 ) -> io::Result<Option<ThreadSession>> {
     match result {
         // Background work outlives an interrupt or a failed Turn; Core retires
         // the handler when the Run ends.
-        Ok((receipt, outcome))
-            if (receipt == FinishReply::Reported && outcome == Outcome::Completed)
-                || session.agent.background_pending()
-                || retain_cancelled_preparation
-                    && outcome == Outcome::Cancelled
-                    && !session.exited() =>
+        Ok((receipt, outcome, disposition))
+            if session.reusable()
+                && match disposition {
+                    super::SessionDisposition::Retire => false,
+                    super::SessionDisposition::Reuse => true,
+                    super::SessionDisposition::ByOutcome => {
+                        (receipt == FinishReply::Reported && outcome == Outcome::Completed)
+                            || session.agent.background_pending()
+                    }
+                } =>
         {
             Ok(Some(session))
         }
@@ -636,20 +638,6 @@ async fn settle(
             Ok(None)
         }
         Err(error) => {
-            if error
-                .get_ref()
-                .is_some_and(|cause| cause.is::<super::CancelledWithoutBoundary>())
-            {
-                let mut session = session;
-                let observation = super::FinishObservation {
-                    background_pending: false,
-                    ..session.agent.finish_observation(None)
-                };
-                let cleanup = session.shutdown().await;
-                let reported = super::finish_cancelled(owner, attempt, observation).await;
-                cleanup.and(reported)?;
-                return Ok(None);
-            }
             let cleanup = session.shutdown().await;
             if error
                 .get_ref()

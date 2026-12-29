@@ -890,14 +890,12 @@ fn is_start_refusal(error: &io::Error) -> bool {
             .is_some_and(|cause| cause.is::<super::SelectionRefused>())
 }
 
-#[derive(Debug)]
-struct CancelledWithoutBoundary;
-impl std::fmt::Display for CancelledWithoutBoundary {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ACP cancellation did not settle")
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionDisposition {
+    ByOutcome,
+    Reuse,
+    Retire,
 }
-impl std::error::Error for CancelledWithoutBoundary {}
 
 #[derive(Debug)]
 struct MissingPromptTerminal;
@@ -943,7 +941,9 @@ pub async fn run_prompt(
     if !agent.start_next().await? {
         return Err(io::Error::other("Agent prompt did not start"));
     }
-    drive_prompt(owner, agent, attempt, inputs, cancel).await
+    drive_prompt(owner, agent, attempt, inputs, cancel)
+        .await
+        .map(|(receipt, outcome, _)| (receipt, outcome))
 }
 
 async fn drive_prompt(
@@ -952,18 +952,19 @@ async fn drive_prompt(
     attempt: &str,
     inputs: &mut tokio::sync::mpsc::Receiver<InputBatch>,
     cancel: impl Future<Output = ()>,
-) -> io::Result<(FinishReply, Outcome)> {
+) -> io::Result<(FinishReply, Outcome, SessionDisposition)> {
     let mut cancel = std::pin::pin!(cancel);
     let mut tools = ToolProjection::default();
     // The batch whose steer awaits the agent's reply: one at a time, in Core's send order.
     // Dropping it unanswered tells the observer the messages stay held.
     let mut steering: Option<(Vec<String>, tokio::sync::oneshot::Sender<bool>)> = None;
     let mut inputs_open = true;
-    let (reason, failure, observation) = 'prompt: loop {
+    let (reason, failure, observation, disposition) = 'prompt: loop {
         let event = tokio::select! {
             biased;
             () = &mut cancel => {
-                break ("cancelled".into(), None, cancel_and_settle(agent).await?);
+                let (observation, disposition) = cancel_and_settle(agent).await;
+                break ("cancelled".into(), None, observation, disposition);
             }
             batch = inputs.recv(), if inputs_open && steering.is_none() => {
                 let Some(InputBatch { messages, settled }) = batch else {
@@ -983,7 +984,11 @@ async fn drive_prompt(
                 }
                 continue;
             }
-            event = agent.next_event() => event,
+            event = agent.next_step() => match event {
+                Ok(None) => continue,
+                Ok(Some(event)) => Ok(event),
+                Err(error) => Err(error),
+            },
         };
         let mut start_refusal = None;
         let mut end = None;
@@ -1012,14 +1017,19 @@ async fn drive_prompt(
                 observation,
             }) => {
                 let failure = FailureReason::from_stop(&reason);
-                end = Some((reason, failure, observation));
+                end = Some((reason, failure, observation, SessionDisposition::ByOutcome));
                 tools.flush()
             }
             Ok(Event::Refused {
                 failure,
                 observation,
             }) => {
-                end = Some(("refused".into(), Some(failure), observation));
+                end = Some((
+                    "refused".into(),
+                    Some(failure),
+                    observation,
+                    SessionDisposition::ByOutcome,
+                ));
                 tools.flush()
             }
             Ok(Event::TextDelta(delta)) => vec![Update::Text { delta }],
@@ -1045,7 +1055,8 @@ async fn drive_prompt(
                     // The owner still owns this append, even while ACP is settling.
                     let (receipt, settlement) = tokio::join!(&mut append, cancel_and_settle(agent));
                     check_append_attempt(receipt?, attempt)?;
-                    break 'prompt ("cancelled".into(), None, settlement?);
+                    let (observation, disposition) = settlement;
+                    break 'prompt ("cancelled".into(), None, observation, disposition);
                 }
                 receipt = &mut append => receipt,
             };
@@ -1062,13 +1073,9 @@ async fn drive_prompt(
                         let _ = settled.send(false);
                         break;
                     }
-                    // The attempt cannot continue, but only this Turn fails. An agent
-                    // that does not settle is not reused: the error ends the Turn's job.
-                    break 'prompt (
-                        "append_refused".into(),
-                        None,
-                        cancel_and_settle(agent).await?,
-                    );
+                    // Core refused the append, independently of whether ACP can be reused.
+                    let (observation, disposition) = cancel_and_settle(agent).await;
+                    break 'prompt ("append_refused".into(), None, observation, disposition);
                 }
                 Err(error) => {
                     // Do not manufacture a terminal Core receipt after an uncertain append.
@@ -1077,7 +1084,8 @@ async fn drive_prompt(
                 }
             };
             if rejected {
-                break 'prompt ("cancelled".into(), None, cancel_and_settle(agent).await?);
+                let (observation, disposition) = cancel_and_settle(agent).await;
+                break 'prompt ("cancelled".into(), None, observation, disposition);
             }
         }
         if let Some(settled) = joined {
@@ -1109,7 +1117,7 @@ async fn drive_prompt(
     if matches!(&receipt, FinishReply::Cancelled { attempt_id } if attempt_id != attempt) {
         return Err(io::Error::other("Wrong cancelled attempt"));
     }
-    Ok((receipt, outcome))
+    Ok((receipt, outcome, disposition))
 }
 
 fn check_append_attempt(reply: AppendReply, attempt: &str) -> io::Result<bool> {
@@ -1122,28 +1130,41 @@ fn check_append_attempt(reply: AppendReply, attempt: &str) -> io::Result<bool> {
     }
 }
 
-async fn cancel_and_settle(agent: &mut Agent) -> io::Result<FinishObservation> {
-    agent.cancel()?;
-    // Bound the wait for the ACP cancellation reply, not the future that
-    // owns the session and must join its child before returning. A steer reply
-    // already on the wire is not the prompt's reply, so it is skipped: its batch
-    // is never acknowledged and stays held for the next Turn.
-    let result = tokio::time::timeout(super::CANCEL_LIMIT, async {
+async fn cancel_and_settle(agent: &mut Agent) -> (FinishObservation, SessionDisposition) {
+    let settled = async {
+        agent.cancel()?;
+        let (deadline, mut reuse) = agent
+            .cancellation()
+            .ok_or_else(|| io::Error::other("No active cancellation"))?;
         loop {
-            match agent.next_event().await.map_err(prompt_response_error)? {
-                Event::Finished { observation, .. } | Event::Refused { observation, .. } => {
-                    return Ok(observation);
+            match tokio::time::timeout_at(deadline, agent.next_step()).await?? {
+                Some(Event::Finished { observation, .. } | Event::Refused { observation, .. }) => {
+                    return Ok::<_, io::Error>((
+                        observation,
+                        if reuse {
+                            SessionDisposition::Reuse
+                        } else {
+                            SessionDisposition::ByOutcome
+                        },
+                    ));
                 }
-                Event::Steered { .. } => {}
+                None | Some(Event::Steered { .. }) => {
+                    reuse = agent.cancellation().is_some_and(|(_, reuse)| reuse);
+                }
                 _ => return Err(io::Error::other("Unexpected ACP event after cancellation")),
             }
         }
-    })
-    .await;
-    match result {
-        Ok(Ok(observation)) => Ok(observation),
-        Ok(Err(_)) | Err(_) => Err(io::Error::other(CancelledWithoutBoundary)),
     }
+    .await;
+    settled.unwrap_or_else(|_| {
+        (
+            FinishObservation {
+                background_pending: false,
+                ..agent.finish_observation(None)
+            },
+            SessionDisposition::Retire,
+        )
+    })
 }
 
 /// The one owner of per-call state, keyed by ACP `toolCallId`. `tool_call`,
