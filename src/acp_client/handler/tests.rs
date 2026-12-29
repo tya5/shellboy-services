@@ -1018,6 +1018,16 @@ async fn attempt_session_turn(
     session: Value,
     attachments: Value,
 ) -> (io::Result<()>, Vec<Value>) {
+    attempt_session_turn_with_text(owner, script, session, attachments, "hello").await
+}
+
+async fn attempt_session_turn_with_text(
+    owner: &Arc<FakeOwner>,
+    script: Value,
+    session: Value,
+    attachments: Value,
+    text: &str,
+) -> (io::Result<()>, Vec<Value>) {
     let root = tempfile::tempdir().unwrap();
     let audit_path = root.path().join("audit.jsonl");
     let fixture = Fixture::new("session-thread")
@@ -1027,7 +1037,7 @@ async fn attempt_session_turn(
         "attempt_id":"session-attempt", "thread_id":"session-thread", "run_id":"run", "turn_id":"turn",
         "cwd":fixture.cwd, "session":session,
         "instructions":"GUIDE-HEAD\n\nLAYER-BODY\n\nHANDOFF-LINE",
-        "input":[{"role":"user","content":[{"type":"input_text","text":"hello"}]}], "attachments":attachments,
+        "input":[{"role":"user","content":[{"type":"input_text","text":text}]}], "attachments":attachments,
     }))
     .unwrap();
     let (_keep, cancel) = oneshot::channel();
@@ -1308,6 +1318,29 @@ async fn staged_prompt_is_reported_as_unsent_after_the_agent_exits() {
 }
 
 #[tokio::test]
+async fn oversized_grant_settles_as_a_wholly_unsent_prompt() {
+    let owner = Arc::new(FakeOwner::default());
+    let text = "x".repeat(super::super::MAX_PROMPT_BYTES + 1);
+    let (result, rows) = attempt_session_turn_with_text(
+        &owner,
+        session_script(json!({})),
+        json!({"mode":"fresh"}),
+        json!([]),
+        &text,
+    )
+    .await;
+    result.unwrap();
+    assert!(audited(&rows, "prompt_text").is_empty());
+    assert_eq!(
+        *owner.failure_reasons.lock().unwrap(),
+        [Some(FailureReason::StartFailed {
+            step: AgentStartStep::Prompt,
+            cause: AgentStartCause::InvalidSetup,
+        })],
+    );
+}
+
+#[tokio::test]
 async fn startup_failure_is_kept_when_process_retirement_fails() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let owner = Arc::new(FakeOwner {
@@ -1316,22 +1349,30 @@ async fn startup_failure_is_kept_when_process_retirement_fails() {
         });
         let (result, rows) = attempt_session_turn(
             &owner,
-            session_script(json!({"protocolVersion":2})),
+            session_script(json!({"exitDuringInitialize":37})),
             json!({"mode":"fresh"}),
             json!([]),
         )
         .await;
+        let worker_error = result.unwrap_err();
+        let startup = worker_error
+            .get_ref()
+            .and_then(|error| error.downcast_ref::<super::super::StartupFailure>())
+            .unwrap();
         assert!(
-            result
+            startup
+                .disposition
+                .as_ref()
                 .unwrap_err()
-                .to_string()
-                .contains("Core did not confirm process retirement")
+                .get_ref()
+                .unwrap()
+                .is::<super::super::wire::RetirementFailed>()
         );
         assert_eq!(
             *owner.failure_reasons.lock().unwrap(),
             [Some(FailureReason::StartFailed {
                 step: AgentStartStep::Handshake,
-                cause: AgentStartCause::UnsupportedVersion
+                cause: AgentStartCause::Exited(AgentStartExit::Code { code: 37 })
             })]
         );
         assert!(audited(&rows, "prompt_text").is_empty());

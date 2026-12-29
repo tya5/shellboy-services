@@ -8,7 +8,7 @@ use tokio::{
     task::JoinHandle,
 };
 
-const MAX_FRAME: usize = 1024 * 1024;
+pub(super) const MAX_FRAME: usize = 1024 * 1024;
 const MAX_OUTGOING: usize = 4 * MAX_FRAME;
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
@@ -42,6 +42,24 @@ impl std::fmt::Display for UnsentPrompt {
     }
 }
 impl std::error::Error for UnsentPrompt {}
+
+#[derive(Debug)]
+pub(super) struct RetirementFailed {
+    pub(super) exit: ChildExit,
+    cause: io::Error,
+}
+
+impl std::fmt::Display for RetirementFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ACP child joined but retirement failed: {}", self.cause)
+    }
+}
+
+impl std::error::Error for RetirementFailed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
 
 pub(super) struct Wire {
     joined: watch::Receiver<bool>,
@@ -119,7 +137,9 @@ impl Wire {
                 )?;
             }
             joined_tx.send_replace(true);
-            report_exit.await?;
+            report_exit
+                .await
+                .map_err(|cause| io::Error::new(cause.kind(), RetirementFailed { exit, cause }))?;
             Ok(exit)
         });
         Ok(Self {

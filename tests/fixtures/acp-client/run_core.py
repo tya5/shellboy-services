@@ -376,6 +376,7 @@ def smoke(core, handler, root):
             assert fresh_notice_ids() == fresh_ids
 
             # A load failure that is not a typed not-found for this ID is ambiguous.
+            load_failure = {"start_failed": {"step": "load_session", "cause": {"agent_error": {"code": -32603}}}}
             scenario["ambiguousLoad"] = True
             script.write_text(json.dumps(scenario))
             prefix = len(audit_rows())
@@ -389,7 +390,7 @@ def smoke(core, handler, root):
                             "--text", "--timeout-ms", str(min(5000, remaining_ms)))
                 cursor = page["change_cursor"]
                 for end in page.get("attempt_ends", []):
-                    if end.get("agent_failure_reason") == "session_resume_failed":
+                    if end.get("agent_failure_reason") == load_failure:
                         attempt = call("usage", "get", "--attempt", end["attempt_id"])
                         if attempt["run_id"] == failed_run:
                             break
@@ -397,7 +398,7 @@ def smoke(core, handler, root):
                     continue
                 break
             failed = call("run", "get", "--run", failed_run)["context"]["recovery_reason"]
-            assert failed["details"]["agent_failure_reason"] == "session_resume_failed", failed
+            assert failed["details"]["agent_failure_reason"] == load_failure, failed
             assert not any(row["kind"] == "assistant_response" for row in history(continuity, failed_run))
             assert fresh_notice_ids() == fresh_ids
             rows = audit_rows()[prefix:]
