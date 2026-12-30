@@ -7,7 +7,7 @@ ACP agent to editors such as Zed.
 
 ## Install and configure
 
-[Services v0.14.0](release-v0.14.0.md) requires Core v0.32.0 (native IPC 142,
+[Services v0.15.0](release-v0.15.0.md) requires Core v0.33.0 (native IPC 147,
 CLI contract 2). Update Core and Services together.
 
 From the Services source checkout:
