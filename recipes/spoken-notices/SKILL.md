@@ -16,7 +16,7 @@ No microphone, speech recognition, spoken answers, phone notices, ordinary compl
 
 ## Prerequisites
 
-- Shellboy Core v0.33.0 and the running local owner to watch. The service belongs to the Thread that builds it and runs under the Mac login account it watches, with `shellboy` on its service PATH.
+- Shellboy Core v0.34.0 or later and the running local owner to watch. The service belongs to the Thread that builds it and runs under the Mac login account it watches, with `shellboy` on its service PATH.
 - A working Python 3.10+ executable, for example a prebuilt [python.org macOS installer](https://www.python.org/downloads/macos/) or an existing working Python. macOS supplies `/bin/sh`, `/usr/sbin/ioreg` and `/usr/bin/say`; do not assume the `/usr/bin/python3` shim works without Apple's developer tools. No compiler or pip dependencies are needed.
 - A private, durable local folder per watched owner, with permission to write settings and state. Do not share a folder between owners. To let Threads discover this recipe, [register Services as a Docs source](../../docs/install.md#register-services-docs-and-recipes).
 
