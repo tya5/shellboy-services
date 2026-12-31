@@ -39,6 +39,7 @@ class Fixture:
         self.denied = False
         self.broken = False
         self.timeouts = 0
+        self.timed_out_at = []
         self.archived = set()
         self.recovery = {}
         self.elapsed = 0
@@ -83,6 +84,7 @@ class Fixture:
                      for i, (kind, _) in self.open.items() if kind == recipient]
             if '--cursor' in args and self.timeouts:
                 self.timeouts -= 1
+                self.timed_out_at.append(self.elapsed)
                 raise subprocess.TimeoutExpired(_, timeout)
             if '--cursor' in args and self.broken:
                 self.broken = False
@@ -317,7 +319,8 @@ def main(root):
            ['1件', '1件'])
     assert len(f.logs.getvalue().splitlines()) == 1 and 'NEVER SPEAK OR LOG THIS' not in f.logs.getvalue()
     assert json.loads(f.marked.read_text()) == {new: 'human'}
-    assert f.looks[-3] - f.looks[-4] >= 5 and f.looks[-2] - f.looks[-3] >= 5
+    first_timeout, last_timeout = f.timed_out_at
+    assert last_timeout - first_timeout >= 5 and max(f.looks) - last_timeout >= 5
 
     f = fixture('archive')
     failure = f.add('failed', 'hidden failure')
