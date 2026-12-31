@@ -31,6 +31,7 @@ to its guide in `--help`.
 | Office documents | Read, convert, and edit local documents without overwriting originals. | [Recipe](recipes/office-documents/SKILL.md) | Recipes archive |
 | Playwright MCP | Use a pinned Playwright MCP server for one-shot calls or as a local Thread service. | [Recipe](recipes/playwright-mcp/SKILL.md) | Recipes archive |
 | Slack mentions | Set up approved Slack mention routing over Socket Mode. | [Setup and recovery](recipes/slack-chat/README.md) | Recipes archive |
+| Spoken notices | Hear a short local macOS notice when a Thread needs you or reports requested work done. | [Recipe](recipes/spoken-notices/SKILL.md) | Recipes archive |
 | Team administration | Set up separate owners, push-only health reports, and approved owner-to-owner routes. | [Recipe](recipes/team-admin/SKILL.md) | Recipes archive |
 | Teams mentions | Set up approved Teams mention routing through an Azure Bot HTTPS endpoint. | [Setup and recovery](recipes/teams-chat/README.md) | Recipes archive |
 
