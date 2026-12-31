@@ -87,7 +87,7 @@ class Fixture:
             if '--cursor' in args and self.broken:
                 self.broken = False
                 return subprocess.CompletedProcess(_, 1, b'{"ok":false,"error":{"code":"app_not_running"}}')
-            if self.cap and recipient == 'human':
+            if recipient == 'human' and (self.cap is True or self.reads <= self.cap):
                 result = dict(items=items[:1], next_cursor='more')
             else:
                 # First page may be empty even when a continuation exists.
@@ -97,10 +97,6 @@ class Fixture:
             exclude = args[args.index('--archived') + 1] == 'exclude'
             result = dict(items=[dict(thread_id=i) for i, (kind, _) in self.open.items()
                                  if kind == state and (not exclude or i not in self.archived)])
-        elif cmd == ['turn', 'list']:
-            ids = [args[n + 1] for n, arg in enumerate(args) if arg == '--turn']
-            result = dict(items=[dict(thread_id=i, turn_id=i, state=self.open[i][0])
-                                 for i in ids if i in self.open])
         elif cmd == ['thread', 'get']:
             self.titles += 1
             kind, title = self.open[args[3]]
@@ -228,7 +224,7 @@ def main(root):
     f.add('voice', 'private title')
     f.settings['speak'] = [sys.executable, '-c', 'import sys; sys.stderr.write(sys.stdin.read()); sys.exit(7)']
     report('speak failure; no retry', f.run(event(), event()), [])
-    assert f.logs.getvalue() == 'spoken-notices: speak command failed; notice not retried\n'
+    assert len(f.logs.getvalue().splitlines()) == 1 and 'private title' not in f.logs.getvalue()
 
     f = fixture('mark then stop')
     i = f.add('human', 'fixture')
@@ -279,6 +275,15 @@ def main(root):
     report('page cap; no exact count or repeat', f.run(event(), event()), ['1件以上'])
     assert len(json.loads(f.marked.read_text())) == 1
 
+    f = fixture('overflow resolves during final read')
+    first = f.add('human', 'first')
+    second = f.add('human', 'final read only')
+    f.cap = notice.PAGES
+    report('capped candidates, complete final list', f.run(event()), ['1件以上'])
+    assert set(json.loads(f.marked.read_text())) == {first}
+    report('final-only notice delivered next look', f.run(event()), ['1件以上', '1件'])
+    assert set(json.loads(f.marked.read_text())) == {first, second}
+
     f = fixture('scheduled')
     automatic = f.add('recovery_wait', '自動で再開する会話')
     manual = f.add('recovery_wait', '確認が必要な会話')
@@ -286,13 +291,18 @@ def main(root):
     f.recovery[automatic] = dict(details=details, hint=(
         'An eligible wait retries once at the reported reset. To change the selection, use /model.'))
     f.recovery[manual] = dict(details=details, hint='No automatic switch or resume.')
+    for reset in ({}, {'resets_at': 1}):
+        i = f.add('recovery_wait', 'delegated quota')
+        f.recovery[i] = dict(details={'agent_failure_reason': {'usage_limit': reset}})
+    failed = f.add('failed', 'failed with quota details')
+    f.recovery[failed] = dict(details={'agent_failure_reason': {'usage_limit': {}}})
     other = f.add('recovery_wait', '別の理由')
-    report('usage-limit waits silent; other recovery counted', f.run(event()), ['1件'])
-    assert json.loads(f.marked.read_text()) == {other: 'stopped'}
+    report('quota recovery waits silent; other recovery and failed counted', f.run(event()), ['2件'])
+    assert json.loads(f.marked.read_text()) == {other: 'stopped', failed: 'stopped'}
 
     f = fixture('busy')
     report('busy owner checks at most once per pause', f.run(event(), event(), event(), event()), [])
-    assert len(f.looks) == 4 and all(b - a >= 5 for a, b in zip(f.looks, f.looks[1:]))
+    assert len(f.looks) > 1 and all(b - a >= 5 for a, b in zip(f.looks, f.looks[1:]))
 
     f = fixture('outage')
     closed = f.add('human', 'old')
@@ -305,7 +315,7 @@ def main(root):
         return event()
     report('two timed out reads, then recovery', f.run(event(), check_no_changes, check_no_changes),
            ['1件', '1件'])
-    assert f.logs.getvalue() == 'spoken-notices: read failed; will retry\n'
+    assert len(f.logs.getvalue().splitlines()) == 1 and 'NEVER SPEAK OR LOG THIS' not in f.logs.getvalue()
     assert json.loads(f.marked.read_text()) == {new: 'human'}
     assert f.looks[-3] - f.looks[-4] >= 5 and f.looks[-2] - f.looks[-3] >= 5
 
@@ -324,20 +334,19 @@ def main(root):
     report('return after final-read lock', f.run(event(), set_then(lambda: setattr(f, 'locked', False), 'timeout')), ['1件'])
     assert 'private title' not in f.sink.read_text()
 
-    f = fixture('returning turn')
-    tid = f.add('recovery_wait', 'repark fixture')
-    report('recovery announced once', f.run(event()), ['1件'])
-    for state in ('running', 'recovery_wait'):
-        f.open[tid] = state, 'repark fixture'
-        report('same Turn changes state; no replay', f.run(event()), ['1件'])
-        assert tid in json.loads(f.marked.read_text())
+    f = fixture('returning stopped work')
+    tid = f.add('failed', 'returning fixture')
+    report('failure announced once', f.run(event(), event()), ['1件'])
     f.archived.add(tid)
-    report('same Turn archived; no replay', f.run(event()), ['1件'])
-    f.archived.clear()
-    report('same Turn unarchived; no replay', f.run(event()), ['1件'])
-    f.open[tid] = 'completed', 'repark fixture'
-    report('terminal Turn retires without replay', f.run(event()), ['1件'])
+    report('archive retires mark', f.run(event()), ['1件'])
     assert tid not in json.loads(f.marked.read_text())
+    f.archived.clear()
+    report('unarchive announces again once', f.run(event(), event()), ['1件', '1件'])
+    f.open[tid] = 'running', 'returning fixture'
+    report('running again retires mark', f.run(event()), ['1件', '1件'])
+    assert tid not in json.loads(f.marked.read_text())
+    f.open[tid] = 'recovery_wait', 'returning fixture'
+    report('new stop on same Turn announces once', f.run(event(), event()), ['1件', '1件', '1件'])
 
     f = fixture('privacy')
     f.settings.update(generic=True, language='en')

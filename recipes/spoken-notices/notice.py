@@ -68,8 +68,10 @@ def open_notices():
             thread = cli("thread", "get", "--thread", tid)
             turn = (thread.get("activity") or {}).get("turn")
             if not thread.get("archived_at") and turn and turn["state"] in ("recovery_wait", "failed"):
-                reason = json.loads(turn.get("recovery_reason") or "{}")
-                usage_wait = turn["state"] == "recovery_wait" and "usage_limit" in reason.get("details", {})
+                details = json.loads(turn.get("recovery_reason") or "{}").get("details", {})
+                agent = details.get("agent_failure_reason")
+                quota = "usage_limit" in details or isinstance(agent, dict) and "usage_limit" in agent
+                usage_wait = turn["state"] == "recovery_wait" and quota
                 rows[turn["turn_id"]] = kind, tid, not usage_wait
     return rows, complete
 
@@ -113,24 +115,8 @@ def mark(path, ids):
     finally:
         os.close(fd)
 
-def retained_marks(seen, latest, complete):
-    journal = {i: k for i, k in seen.items() if k not in complete or i in latest}
-    # Absence from the stopped filter is not terminal: the same Turn may
-    # repark or its Thread may be unarchived. Look up absent IDs directly.
-    absent = [i for i, k in seen.items() if k == "stopped" and i not in journal]
-    for start in range(0, len(absent), 32):
-        args = [a for i in absent[start:start + 32] for a in ("--turn", i)]
-        for turn in cli("turn", "list", *args)["items"]:
-            state, tid, ident = turn["state"], turn["thread_id"], turn["turn_id"]
-            if state in ("completed", "stopped", "interrupted"):
-                continue
-            current = (cli("thread", "get", "--thread", tid).get("activity") or {}).get("turn")
-            if current and current["turn_id"] == ident:
-                journal[ident] = "stopped"
-    return journal
-
 def deliver(settings, path, seen, count_only):
-    rows, complete = open_notices()
+    rows, candidate_complete = open_notices()
     enabled = set(settings["enabled"])
     candidates = {i: row for i, row in rows.items() if i not in seen and row[0] in enabled and row[2]}
     generic, count, human, voice, stopped, fallback, overflow = WORDS[settings["language"]]
@@ -140,9 +126,9 @@ def deliver(settings, path, seen, count_only):
         raw = cli("thread", "get", "--thread", tid).get("title") or ""
         title = " ".join("".join(c for c in raw if c.isprintable()).split())[:48] or fallback
     # Only a complete read can prove absence; no state changes on a broken walk.
-    latest, complete = open_notices() if candidates else (rows, complete)
+    latest, complete = open_notices() if candidates else (rows, candidate_complete)
     live = {i: value for i, value in candidates.items() if latest.get(i) == value}
-    journal = retained_marks(seen, latest, complete)
+    journal = {i: k for i, k in seen.items() if k not in complete or i in latest}
     if candidates and not present(settings):
         return False
     journal.update({i: row[0] for i, row in live.items()})
@@ -152,7 +138,7 @@ def deliver(settings, path, seen, count_only):
         seen.update(journal)
     if not live:
         return True
-    if enabled - complete:
+    if enabled - candidate_complete:
         line = overflow.format(len(live)).replace("1 notices", "1 notice")
     elif count_only or len(candidates) > 1:
         line = count.format(len(live)).replace("1 notices", "1 notice") if len(live) == 1 else count.format(len(live))
