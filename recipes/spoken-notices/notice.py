@@ -10,37 +10,37 @@ import sys
 import time
 
 PAGES = 10
+PAUSE = 5
 KINDS = {"human", "voice", "stopped"}
 WORDS = {
     "ja": ("お知らせがあります。", "お知らせが{}件あります。",
            "お知らせです。{}から質問が1件あります。", "お知らせです。{}が終わりました。",
-           "お知らせです。{}が止まっています。", "ある会話", "お知らせは{}件より多くあります。"),
+           "お知らせです。{}が止まっています。", "ある会話", "お知らせが{}件以上あります。"),
     "en": ("There is a notice.", "You have {} notices.",
            "There is a question from {}.", "Requested work in {} is done.",
-           "Work in {} needs attention.", "a conversation", "You have more than {} notices."),
+           "Work in {} needs attention.", "a conversation", "You have at least {} notices."),
 }
 
 
-class OwnerUnavailable(Exception):
+class ReadFailed(Exception):
     pass
 
 def cli(*args):
     data = os.environ["SHELLBOY_DATA_DIR"]
-    if not Path(data).is_absolute():
-        raise ValueError("owner must provide an absolute data directory")
-    p = subprocess.run(["shellboy", "--data-dir", data, *args],
-                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20)
-    reply = json.loads(p.stdout)
+    try:
+        p = subprocess.run(["shellboy", "--data-dir", data, *args],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20)
+        reply = json.loads(p.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise ReadFailed from error
     if reply["ok"]:
         return reply["result"]
     code = reply["error"]["code"]
-    if code == "app_not_running":
-        raise OwnerUnavailable
     if code == "thread_not_found" and args[:2] == ("thread", "get"):
         return {}
     if args[:2] == ("events", "wait") and "--change-cursor" in args and code == "cursor_expired":
         return {"status": "resync_required"}
-    raise ValueError("owner refused read")
+    raise ReadFailed
 
 def pages(*args):
     cursor, items = [], []
@@ -55,7 +55,7 @@ def pages(*args):
 def open_notices():
     rows, complete = {}, set(KINDS)
     for kind, args in [(k, ("message", "list", "--awaiting", "--to", k)) for k in ("human", "voice")] + [
-            ("stopped", ("thread", "list", "--archived", "include", "--state", state))
+            ("stopped", ("thread", "list", "--archived", "exclude", "--state", state))
             for state in ("recovery_wait", "failed")]:
         items, done = pages(*args)
         if not done:
@@ -63,11 +63,14 @@ def open_notices():
         for row in items:
             tid = row["thread_id"]
             if kind != "stopped":
-                rows[row["message_id"]] = kind, tid
+                rows[row["message_id"]] = kind, tid, True
                 continue
-            turn = (cli("thread", "get", "--thread", tid).get("activity") or {}).get("turn")
-            if turn and turn["state"] in ("recovery_wait", "failed"):
-                rows[turn["turn_id"]] = kind, tid
+            thread = cli("thread", "get", "--thread", tid)
+            turn = (thread.get("activity") or {}).get("turn")
+            if not thread.get("archived_at") and turn and turn["state"] in ("recovery_wait", "failed"):
+                reason = json.loads(turn.get("recovery_reason") or "{}")
+                usage_wait = turn["state"] == "recovery_wait" and "usage_limit" in reason.get("details", {})
+                rows[turn["turn_id"]] = kind, tid, not usage_wait
     return rows, complete
 
 def registry(*args):
@@ -87,8 +90,8 @@ def present(settings):
             s["kCGSSessionUserIDKey"] == os.getuid() and s.get("kCGSSessionOnConsoleKey") is True
             and s.get("kCGSessionLoginDoneKey") is True and s.get("CGSSessionScreenIsLocked", False) is False
             for s in sessions)
-    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, IndexError):
-        return False
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, IndexError) as error:
+        raise ReadFailed from error
 
 def read_json(path, limit):
     with path.open("rb") as f:
@@ -110,22 +113,38 @@ def mark(path, ids):
     finally:
         os.close(fd)
 
+def retained_marks(seen, latest, complete):
+    journal = {i: k for i, k in seen.items() if k not in complete or i in latest}
+    # Absence from the stopped filter is not terminal: the same Turn may
+    # repark or its Thread may be unarchived. Look up absent IDs directly.
+    absent = [i for i, k in seen.items() if k == "stopped" and i not in journal]
+    for start in range(0, len(absent), 32):
+        args = [a for i in absent[start:start + 32] for a in ("--turn", i)]
+        for turn in cli("turn", "list", *args)["items"]:
+            state, tid, ident = turn["state"], turn["thread_id"], turn["turn_id"]
+            if state in ("completed", "stopped", "interrupted"):
+                continue
+            current = (cli("thread", "get", "--thread", tid).get("activity") or {}).get("turn")
+            if current and current["turn_id"] == ident:
+                journal[ident] = "stopped"
+    return journal
+
 def deliver(settings, path, seen, count_only):
-    rows, _ = open_notices()
+    rows, complete = open_notices()
     enabled = set(settings["enabled"])
-    candidates = {i: row for i, row in rows.items() if i not in seen and row[0] in enabled}
+    candidates = {i: row for i, row in rows.items() if i not in seen and row[0] in enabled and row[2]}
     generic, count, human, voice, stopped, fallback, overflow = WORDS[settings["language"]]
     title = None
     if len(candidates) == 1 and not count_only and not settings["generic"]:
-        kind, tid = next(iter(candidates.values()))
+        kind, tid, _ = next(iter(candidates.values()))
         raw = cli("thread", "get", "--thread", tid).get("title") or ""
         title = " ".join("".join(c for c in raw if c.isprintable()).split())[:48] or fallback
-    if not present(settings):
-        return False
     # Only a complete read can prove absence; no state changes on a broken walk.
-    latest, complete = open_notices()
+    latest, complete = open_notices() if candidates else (rows, complete)
     live = {i: value for i, value in candidates.items() if latest.get(i) == value}
-    journal = {i: k for i, k in seen.items() if k not in complete or i in latest}
+    journal = retained_marks(seen, latest, complete)
+    if candidates and not present(settings):
+        return False
     journal.update({i: row[0] for i, row in live.items()})
     if journal != seen:
         mark(path, journal)
@@ -134,7 +153,7 @@ def deliver(settings, path, seen, count_only):
     if not live:
         return True
     if enabled - complete:
-        line = overflow.format(len(live))
+        line = overflow.format(len(live)).replace("1 notices", "1 notice")
     elif count_only or len(candidates) > 1:
         line = count.format(len(live)).replace("1 notices", "1 notice") if len(live) == 1 else count.format(len(live))
     elif settings["generic"]:
@@ -149,25 +168,30 @@ def deliver(settings, path, seen, count_only):
     return True
 
 def watch(settings, path, seen):
-    cursor, was_near = None, False
+    cursor, was_near, failing = None, False, False
     while True:
         try:
             args = ["--change-cursor", cursor, "--timeout-ms", "5000"] if cursor else []
             event = cli("events", "wait", *args)
             if event["status"] == "resync_required":
                 cursor = None
-                continue
-            cursor = event["change_cursor"]
-            near = present(settings)
-            if near and (not was_near or event["status"] != "timeout"):
-                near = deliver(settings, path, seen, not was_near)
-            was_near = near
-        except OwnerUnavailable:
+            else:
+                cursor = event["change_cursor"]
+                near = present(settings)
+                if near and (not was_near or event["status"] != "timeout"):
+                    near = deliver(settings, path, seen, not was_near)
+                was_near, failing = near, False
+        except (ReadFailed, ValueError, TypeError, KeyError, AttributeError):
             cursor = None
-            time.sleep(5)
+            if not failing:
+                print("spoken-notices: read failed; will retry", file=sys.stderr, flush=True)
+            failing = True
+        time.sleep(PAUSE)
 
 def main():
     os.umask(0o077)
+    if not Path(os.environ["SHELLBOY_DATA_DIR"]).is_absolute():
+        raise ValueError("owner must provide an absolute data directory")
     settings = dict(language="ja", idle_seconds=300, generic=False, quiet=[], enabled=sorted(KINDS))
     supplied = read_json(Path("settings.json"), 8192)
     if supplied.keys() - (settings.keys() | {"speak"}):
