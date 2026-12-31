@@ -8,23 +8,21 @@ import plistlib
 import subprocess
 import sys
 import time
-import uuid
 
-LIMIT = 100_000
+PAGES = 10
 KINDS = {"human", "voice", "stopped"}
 WORDS = {
     "ja": ("お知らせがあります。", "お知らせが{}件あります。",
            "お知らせです。{}から質問が1件あります。", "お知らせです。{}が終わりました。",
-           "お知らせです。{}が止まっています。", "ある会話"),
+           "お知らせです。{}が止まっています。", "ある会話", "お知らせは{}件より多くあります。"),
     "en": ("There is a notice.", "You have {} notices.",
            "There is a question from {}.", "Requested work in {} is done.",
-           "Work in {} needs attention.", "a conversation"),
+           "Work in {} needs attention.", "a conversation", "You have more than {} notices."),
 }
 
 
 class OwnerUnavailable(Exception):
     pass
-
 
 def cli(*args):
     data = os.environ["SHELLBOY_DATA_DIR"]
@@ -44,38 +42,37 @@ def cli(*args):
         return {"status": "resync_required"}
     raise ValueError("owner refused read")
 
-
 def pages(*args):
-    cursor = []
-    while True:
+    cursor, items = [], []
+    for _ in range(PAGES):
         page = cli(*args, "--limit", "100", *cursor)
-        yield from page["items"]
+        items.extend(page["items"])
         if not page.get("next_cursor"):
-            return
+            return items, True
         cursor = ["--cursor", page["next_cursor"]]
+    return items, False
 
-
-def open_notices(enabled, seen):
-    rows = {}
-    for recipient in ("human", "voice"):
-        if recipient in enabled:
-            for row in pages("message", "list", "--awaiting", "--to", recipient):
-                if row["message_id"] not in seen:
-                    rows[row["message_id"]] = (recipient, row["thread_id"])
-    if "stopped" in enabled:
-        for state in ("recovery_wait", "failed"):
-            for row in pages("thread", "list", "--archived", "include", "--state", state):
-                tid = row["thread_id"]
-                turn = (cli("thread", "get", "--thread", tid).get("activity") or {}).get("turn")
-                if turn and turn["state"] == state and turn["turn_id"] not in seen:
-                    rows[turn["turn_id"]] = ("stopped", tid)
-    return rows
-
+def open_notices():
+    rows, complete = {}, set(KINDS)
+    for kind, args in [(k, ("message", "list", "--awaiting", "--to", k)) for k in ("human", "voice")] + [
+            ("stopped", ("thread", "list", "--archived", "include", "--state", state))
+            for state in ("recovery_wait", "failed")]:
+        items, done = pages(*args)
+        if not done:
+            complete.discard(kind)
+        for row in items:
+            tid = row["thread_id"]
+            if kind != "stopped":
+                rows[row["message_id"]] = kind, tid
+                continue
+            turn = (cli("thread", "get", "--thread", tid).get("activity") or {}).get("turn")
+            if turn and turn["state"] in ("recovery_wait", "failed"):
+                rows[turn["turn_id"]] = kind, tid
+    return rows, complete
 
 def registry(*args):
     return plistlib.loads(subprocess.check_output(
         ["/usr/sbin/ioreg", "-a", "-r", *args, "-d", "1"], stderr=subprocess.DEVNULL, timeout=3))
-
 
 def present(settings):
     now = dt.datetime.now().time()
@@ -93,7 +90,6 @@ def present(settings):
     except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, IndexError):
         return False
 
-
 def read_json(path, limit):
     with path.open("rb") as f:
         data = f.read(limit + 1)
@@ -101,13 +97,10 @@ def read_json(path, limit):
         raise ValueError("file too large")
     return json.loads(data)
 
-
 def mark(path, ids):
-    if len(ids) > LIMIT or any(str(uuid.UUID(i)) != i for i in ids):
-        raise ValueError("notice ID journal is full or invalid")
     tmp = path.with_suffix(".tmp")
     with tmp.open("w") as f:
-        json.dump(sorted(ids), f)
+        json.dump(ids, f, sort_keys=True)
         f.flush()
         os.fsync(f.fileno())
     tmp.replace(path)
@@ -117,32 +110,37 @@ def mark(path, ids):
     finally:
         os.close(fd)
 
-
 def deliver(settings, path, seen, count_only):
-    rows = open_notices(settings["enabled"], seen)
-    if not rows:
-        return True
-    generic, count, human, voice, stopped, fallback = WORDS[settings["language"]]
+    rows, _ = open_notices()
+    enabled = set(settings["enabled"])
+    candidates = {i: row for i, row in rows.items() if i not in seen and row[0] in enabled}
+    generic, count, human, voice, stopped, fallback, overflow = WORDS[settings["language"]]
     title = None
-    if len(rows) == 1 and not count_only and not settings["generic"]:
-        kind, tid = next(iter(rows.values()))
+    if len(candidates) == 1 and not count_only and not settings["generic"]:
+        kind, tid = next(iter(candidates.values()))
         raw = cli("thread", "get", "--thread", tid).get("title") or ""
         title = " ".join("".join(c for c in raw if c.isprintable()).split())[:48] or fallback
     if not present(settings):
         return False
-    # A second read drops closed notices and does not introduce unreviewed titles.
-    latest = open_notices(settings["enabled"], seen)
-    live = {i: value for i, value in rows.items() if latest.get(i) == value}
+    # Only a complete read can prove absence; no state changes on a broken walk.
+    latest, complete = open_notices()
+    live = {i: value for i, value in candidates.items() if latest.get(i) == value}
+    journal = {i: k for i, k in seen.items() if k not in complete or i in latest}
+    journal.update({i: row[0] for i, row in live.items()})
+    if journal != seen:
+        mark(path, journal)
+        seen.clear()
+        seen.update(journal)
     if not live:
         return True
-    if count_only or len(rows) > 1:
-        line = count.format(len(live)) if len(live) != 1 else count.format(1).replace("1 notices", "1 notice")
+    if enabled - complete:
+        line = overflow.format(len(live))
+    elif count_only or len(candidates) > 1:
+        line = count.format(len(live)).replace("1 notices", "1 notice") if len(live) == 1 else count.format(len(live))
     elif settings["generic"]:
         line = generic
     else:
         line = dict(human=human, voice=voice, stopped=stopped)[kind].format(title)
-    mark(path, seen | live.keys())
-    seen.update(live)
     try:
         subprocess.run(settings["speak"], input=(line + "\n").encode(), check=True, timeout=30,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -150,14 +148,16 @@ def deliver(settings, path, seen, count_only):
         print("spoken-notices: speak command failed; notice not retried", file=sys.stderr, flush=True)
     return True
 
-
 def watch(settings, path, seen):
     cursor, was_near = None, False
     while True:
         try:
             args = ["--change-cursor", cursor, "--timeout-ms", "5000"] if cursor else []
             event = cli("events", "wait", *args)
-            cursor = event.get("change_cursor")
+            if event["status"] == "resync_required":
+                cursor = None
+                continue
+            cursor = event["change_cursor"]
             near = present(settings)
             if near and (not was_near or event["status"] != "timeout"):
                 near = deliver(settings, path, seen, not was_near)
@@ -165,7 +165,6 @@ def watch(settings, path, seen):
         except OwnerUnavailable:
             cursor = None
             time.sleep(5)
-
 
 def main():
     os.umask(0o077)
@@ -187,7 +186,9 @@ def main():
     path = Path("marked.json")
     with open("watch.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        seen = set(read_json(path, LIMIT * 40)) if path.exists() else set()
+        seen = json.loads(path.read_bytes()) if path.exists() else {}
+        if not isinstance(seen, dict) or not set(seen.values()) <= KINDS:
+            raise ValueError("invalid journal")
         watch(settings, path, seen)
 
 

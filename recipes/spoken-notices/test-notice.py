@@ -36,6 +36,8 @@ class Fixture:
         self.cursor_args = []
         self.events = iter(())
         self.denied = False
+        self.broken = False
+        self.cap = False
         self.logs = io.StringIO()
 
     def add(self, kind, title):
@@ -68,8 +70,14 @@ class Fixture:
                     del self.open[self.dropped]
             items = [dict(message_id=i, thread_id=i, excerpt='NEVER SPEAK OR LOG THIS')
                      for i, (kind, _) in self.open.items() if kind == args[4]]
-            # First page may be empty even when a continuation exists.
-            result = dict(items=items) if '--cursor' in args else dict(items=[], next_cursor='page2')
+            if '--cursor' in args and self.broken:
+                self.broken = False
+                return subprocess.CompletedProcess(_, 1, b'{"ok":false,"error":{"code":"app_not_running"}}')
+            if self.cap and args[4] == 'human':
+                result = dict(items=items[:1], next_cursor='more')
+            else:
+                # First page may be empty even when a continuation exists.
+                result = dict(items=items) if '--cursor' in args else dict(items=[], next_cursor='page2')
         elif cmd == ['thread', 'list']:
             assert args[2:6] in (['--archived', 'include', '--state', 'failed'],
                                  ['--archived', 'include', '--state', 'recovery_wait'])
@@ -110,10 +118,10 @@ class Fixture:
             def now():
                 return combine(datetime.date(2026, 1, 1), self.clock)
 
-        seen = set(notice.read_json(self.marked, 4_000_000)) if self.marked.exists() else set()
+        seen = json.loads(self.marked.read_text()) if self.marked.exists() else {}
         with patch.dict(os.environ, {'SHELLBOY_DATA_DIR': str(self.marked.parent)}), \
                 patch.object(notice.subprocess, 'run', child), patch.object(notice.dt, 'datetime', Clock), \
-                contextlib.redirect_stderr(self.logs):
+                patch.object(notice.time, 'sleep'), contextlib.redirect_stderr(self.logs):
             try:
                 notice.watch(self.settings, self.marked, seen)
             except EndOfFixture:
@@ -214,15 +222,37 @@ def main(root):
     def restart():
         f.add('voice', '再起動後のテスト')
         return event('resync_required', 'replacement')
-    report('owner resync (old once, new once)', f.run(event(), restart, event()),
+    report('owner resync (old once, new once)', f.run(event(), restart, event(), event()),
            ['お知らせが1件あります。', 'お知らせです。再起動後のテストが終わりました。'])
     def refuse():
         f.denied = True
         return event('timeout')
-    report('refused cursor (no additional line)', f.run(event(), refuse, event()),
+    report('refused cursor (no additional line)', f.run(event(), refuse, event(), event()),
            ['お知らせが1件あります。', 'お知らせです。再起動後のテストが終わりました。'])
-    assert ['--change-cursor', 'replacement', '--timeout-ms', '5000'] in f.cursor_args
-    assert f.cursor_args[-2] == []
+    assert f.cursor_args[-3] == []
+
+    f = fixture('prune')
+    old = f.add('human', 'fixture')
+    failed = f.add('recovery_wait', 'fixture')
+    report('journal seed', f.run(event()), ['お知らせが2件あります。'])
+    del f.open[old]
+    f.broken = True
+    report('broken list; no new output', f.run(event()), ['お知らせが2件あります。'])
+    assert set(json.loads(f.marked.read_text())) == {old, failed}
+    # A refusal must not prune before a fresh baseline has been read.
+    f.locked = True
+    report('refused cursor alone; no new output', f.run(refuse), ['お知らせが2件あります。'])
+    f.locked = False
+    assert set(json.loads(f.marked.read_text())) == {old, failed}
+    report('complete list prunes closed ID; no new output', f.run(event()), ['お知らせが2件あります。'])
+    assert set(json.loads(f.marked.read_text())) == {failed}
+
+    f = fixture('overflow')
+    f.add('human', 'first')
+    f.add('human', 'beyond page budget')
+    f.cap = True
+    report('page cap; no exact count or repeat', f.run(event(), event()), ['お知らせは1件より多くあります。'])
+    assert len(json.loads(f.marked.read_text())) == 1
 
     f = fixture('privacy')
     f.settings.update(generic=True, language='en')
