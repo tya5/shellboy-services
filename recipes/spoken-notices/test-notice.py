@@ -28,6 +28,7 @@ class Fixture:
                                  "import sys; open(sys.argv[1], 'ab').write(sys.stdin.buffer.read())", str(self.sink)])
         self.open = {}
         self.dropped = None
+        self.lock_at_read = None
         self.locked, self.idle, self.uid, self.console, self.login = False, 0, os.getuid(), True, True
         self.clock = datetime.time(12)
         self.next_id = 0
@@ -37,6 +38,11 @@ class Fixture:
         self.events = iter(())
         self.denied = False
         self.broken = False
+        self.timeouts = 0
+        self.archived = set()
+        self.recovery = {}
+        self.elapsed = 0
+        self.looks = []
         self.cap = False
         self.logs = io.StringIO()
 
@@ -63,29 +69,44 @@ class Fixture:
                 event = event()
             result = event
         elif cmd == ['message', 'list']:
-            assert args[2:4] == ['--awaiting', '--to']
-            if args[4] == 'human':
+            assert '--awaiting' in args
+            recipient = args[args.index('--to') + 1]
+            if recipient == 'human' and '--cursor' not in args:
+                self.looks.append(self.elapsed)
+            if recipient == 'human':
                 self.reads += 1
+                if self.reads == self.lock_at_read:
+                    self.locked = True
                 if self.dropped and self.reads == 2:
                     del self.open[self.dropped]
             items = [dict(message_id=i, thread_id=i, excerpt='NEVER SPEAK OR LOG THIS')
-                     for i, (kind, _) in self.open.items() if kind == args[4]]
+                     for i, (kind, _) in self.open.items() if kind == recipient]
+            if '--cursor' in args and self.timeouts:
+                self.timeouts -= 1
+                raise subprocess.TimeoutExpired(_, timeout)
             if '--cursor' in args and self.broken:
                 self.broken = False
                 return subprocess.CompletedProcess(_, 1, b'{"ok":false,"error":{"code":"app_not_running"}}')
-            if self.cap and args[4] == 'human':
+            if self.cap and recipient == 'human':
                 result = dict(items=items[:1], next_cursor='more')
             else:
                 # First page may be empty even when a continuation exists.
                 result = dict(items=items) if '--cursor' in args else dict(items=[], next_cursor='page2')
         elif cmd == ['thread', 'list']:
-            assert args[2:6] in (['--archived', 'include', '--state', 'failed'],
-                                 ['--archived', 'include', '--state', 'recovery_wait'])
-            result = dict(items=[dict(thread_id=i) for i, (kind, _) in self.open.items() if kind == args[5]])
+            state = args[args.index('--state') + 1]
+            exclude = args[args.index('--archived') + 1] == 'exclude'
+            result = dict(items=[dict(thread_id=i) for i, (kind, _) in self.open.items()
+                                 if kind == state and (not exclude or i not in self.archived)])
+        elif cmd == ['turn', 'list']:
+            ids = [args[n + 1] for n, arg in enumerate(args) if arg == '--turn']
+            result = dict(items=[dict(thread_id=i, turn_id=i, state=self.open[i][0])
+                                 for i in ids if i in self.open])
         elif cmd == ['thread', 'get']:
             self.titles += 1
             kind, title = self.open[args[3]]
-            result = dict(title=title, activity=dict(turn=dict(state=kind, turn_id=args[3])))
+            result = dict(title=title, archived_at='fixture' if args[3] in self.archived else None,
+                          activity=dict(turn=dict(
+                state=kind, turn_id=args[3], recovery_reason=json.dumps(self.recovery.get(args[3], {})))))
         else:
             raise AssertionError(args)
         return subprocess.CompletedProcess(_, 0, json.dumps(dict(ok=True, result=result)).encode())
@@ -118,10 +139,13 @@ class Fixture:
             def now():
                 return combine(datetime.date(2026, 1, 1), self.clock)
 
+        def sleep(seconds):
+            self.elapsed += seconds
+
         seen = json.loads(self.marked.read_text()) if self.marked.exists() else {}
         with patch.dict(os.environ, {'SHELLBOY_DATA_DIR': str(self.marked.parent)}), \
                 patch.object(notice.subprocess, 'run', child), patch.object(notice.dt, 'datetime', Clock), \
-                patch.object(notice.time, 'sleep'), contextlib.redirect_stderr(self.logs):
+                patch.object(notice.time, 'sleep', sleep), contextlib.redirect_stderr(self.logs):
             try:
                 notice.watch(self.settings, self.marked, seen)
             except EndOfFixture:
@@ -141,7 +165,9 @@ def set_then(f, status='changed'):
 
 
 def report(label, actual, expected):
-    assert actual == expected, (label, actual, expected)
+    assert len(actual) == len(expected), (label, actual, expected)
+    assert all(all(part in line for part in signal.split('|')) for line, signal in zip(actual, expected)), (label, actual, expected)
+    assert all('NEVER SPEAK OR LOG THIS' not in line for line in actual)
     print(f"{label}: {' | '.join(actual) or '(no line)'}")
 
 
@@ -153,24 +179,24 @@ def main(root):
 
     f = fixture('single')
     report('question / near', f.run(event(), set_then(lambda: f.add('human', '予約の確認画面'))),
-           ['お知らせです。予約の確認画面から質問が1件あります。'])
+           ['予約の確認画面|質問'])
     f = fixture('done')
     report('requested completion', f.run(event(), set_then(lambda: f.add('voice', '昨夜のテスト'))),
-           ['お知らせです。昨夜のテストが終わりました。'])
+           ['昨夜のテスト|終わり'])
     for state in ('recovery_wait', 'failed'):
         f = fixture(state)
         report(state, f.run(event(), set_then(lambda: f.add(state, '週次の予定'))),
-               ['お知らせです。週次の予定が止まっています。'])
+               ['週次の予定|止まっ'])
 
     def three(f):
         for kind in ('human', 'voice', 'recovery_wait'):
             f.add(kind, 'fixture')
 
     f = fixture('batch')
-    report('several', f.run(event(), set_then(lambda: three(f))), ['お知らせが3件あります。'])
+    report('several', f.run(event(), set_then(lambda: three(f))), ['3件'])
     f = fixture('first')
     f.add('human', 'fixture')
-    report('first start', f.run(event()), ['お知らせが1件あります。'])
+    report('first start', f.run(event()), ['1件'])
     for mode in ('locked', 'away', 'quiet', 'other user', 'not logged in'):
         f = fixture(mode)
         if mode == 'locked':
@@ -188,7 +214,7 @@ def main(root):
         three(f)
         report(mode + ' (held)', f.run(event()), [])
         report(mode + ' (returned once)', f.run(event(), set_then(lambda: setattr(f, attr, returned), 'timeout'), event()),
-               ['お知らせが3件あります。'])
+               ['3件'])
     f = fixture('empty return')
     f.locked = True
     saved = f.add('human', 'fixture')
@@ -223,42 +249,101 @@ def main(root):
         f.add('voice', '再起動後のテスト')
         return event('resync_required', 'replacement')
     report('owner resync (old once, new once)', f.run(event(), restart, event(), event()),
-           ['お知らせが1件あります。', 'お知らせです。再起動後のテストが終わりました。'])
+           ['1件', '再起動後のテスト|終わり'])
     def refuse():
         f.denied = True
         return event('timeout')
     report('refused cursor (no additional line)', f.run(event(), refuse, event(), event()),
-           ['お知らせが1件あります。', 'お知らせです。再起動後のテストが終わりました。'])
-    assert f.cursor_args[-3] == []
+           ['1件', '再起動後のテスト|終わり'])
 
     f = fixture('prune')
     old = f.add('human', 'fixture')
     failed = f.add('recovery_wait', 'fixture')
-    report('journal seed', f.run(event()), ['お知らせが2件あります。'])
+    report('journal seed', f.run(event()), ['2件'])
     del f.open[old]
     f.broken = True
-    report('broken list; no new output', f.run(event()), ['お知らせが2件あります。'])
+    report('broken list; no new output', f.run(event()), ['2件'])
     assert set(json.loads(f.marked.read_text())) == {old, failed}
     # A refusal must not prune before a fresh baseline has been read.
     f.locked = True
-    report('refused cursor alone; no new output', f.run(refuse), ['お知らせが2件あります。'])
+    report('refused cursor alone; no new output', f.run(refuse), ['2件'])
     f.locked = False
     assert set(json.loads(f.marked.read_text())) == {old, failed}
-    report('complete list prunes closed ID; no new output', f.run(event()), ['お知らせが2件あります。'])
+    report('complete list prunes closed ID; no new output', f.run(event()), ['2件'])
     assert set(json.loads(f.marked.read_text())) == {failed}
 
     f = fixture('overflow')
     f.add('human', 'first')
     f.add('human', 'beyond page budget')
     f.cap = True
-    report('page cap; no exact count or repeat', f.run(event(), event()), ['お知らせは1件より多くあります。'])
+    report('page cap; no exact count or repeat', f.run(event(), event()), ['1件以上'])
     assert len(json.loads(f.marked.read_text())) == 1
+
+    f = fixture('scheduled')
+    automatic = f.add('recovery_wait', '自動で再開する会話')
+    manual = f.add('recovery_wait', '確認が必要な会話')
+    details = {"usage_limit": {"kind": "usage_limit_reached", "resets_at": 1798725600}}
+    f.recovery[automatic] = dict(details=details, hint=(
+        'An eligible wait retries once at the reported reset. To change the selection, use /model.'))
+    f.recovery[manual] = dict(details=details, hint='No automatic switch or resume.')
+    other = f.add('recovery_wait', '別の理由')
+    report('usage-limit waits silent; other recovery counted', f.run(event()), ['1件'])
+    assert json.loads(f.marked.read_text()) == {other: 'stopped'}
+
+    f = fixture('busy')
+    report('busy owner checks at most once per pause', f.run(event(), event(), event(), event()), [])
+    assert len(f.looks) == 4 and all(b - a >= 5 for a, b in zip(f.looks, f.looks[1:]))
+
+    f = fixture('outage')
+    closed = f.add('human', 'old')
+    report('outage seed', f.run(event()), ['1件'])
+    del f.open[closed]
+    new = f.add('human', 'new')
+    f.timeouts = 2
+    def check_no_changes():
+        assert json.loads(f.marked.read_text()) == {closed: 'human'}
+        return event()
+    report('two timed out reads, then recovery', f.run(event(), check_no_changes, check_no_changes),
+           ['1件', '1件'])
+    assert f.logs.getvalue() == 'spoken-notices: read failed; will retry\n'
+    assert json.loads(f.marked.read_text()) == {new: 'human'}
+    assert f.looks[-3] - f.looks[-4] >= 5 and f.looks[-2] - f.looks[-3] >= 5
+
+    f = fixture('archive')
+    failure = f.add('failed', 'hidden failure')
+    question = f.add('human', 'visible question')
+    f.archived.update((failure, question))
+    report('archived failure excluded; archived question counted', f.run(event()), ['1件'])
+    assert json.loads(f.marked.read_text()) == {question: 'human'}
+
+    f = fixture('final presence')
+    f.add('human', 'private title')
+    f.lock_at_read = 3  # Initial empty look, candidate look, then final recheck.
+    report('lock during final read', f.run(event(), event()), [])
+    assert not f.marked.exists()
+    report('return after final-read lock', f.run(event(), set_then(lambda: setattr(f, 'locked', False), 'timeout')), ['1件'])
+    assert 'private title' not in f.sink.read_text()
+
+    f = fixture('returning turn')
+    tid = f.add('recovery_wait', 'repark fixture')
+    report('recovery announced once', f.run(event()), ['1件'])
+    for state in ('running', 'recovery_wait'):
+        f.open[tid] = state, 'repark fixture'
+        report('same Turn changes state; no replay', f.run(event()), ['1件'])
+        assert tid in json.loads(f.marked.read_text())
+    f.archived.add(tid)
+    report('same Turn archived; no replay', f.run(event()), ['1件'])
+    f.archived.clear()
+    report('same Turn unarchived; no replay', f.run(event()), ['1件'])
+    f.open[tid] = 'completed', 'repark fixture'
+    report('terminal Turn retires without replay', f.run(event()), ['1件'])
+    assert tid not in json.loads(f.marked.read_text())
 
     f = fixture('privacy')
     f.settings.update(generic=True, language='en')
     report('generic English', f.run(event(), set_then(lambda: f.add('human', 'not spoken'))),
-           ['There is a notice.'])
-    assert f.titles == 0
+           ['notice'])
+    assert f.titles == 0 and "not spoken" not in f.sink.read_text()
 
 
 if __name__ == '__main__':

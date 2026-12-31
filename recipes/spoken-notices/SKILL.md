@@ -12,7 +12,7 @@ When the person says “確認が要るときに声で教えて” (“Tell me a
 
 ## Not built
 
-No microphone, speech recognition, spoken answers, phone notices, ordinary completion notices, Studio page, listener port, or new Core API. This is a macOS example, not a Windows or Linux service. The presence check is a heuristic, not proof of who is standing near the Mac. Use this only where the approved wording can be heard by others nearby.
+No microphone, speech recognition, spoken answers, phone notices, ordinary completion notices, Studio page, listener port, or new Core API. This is a macOS example, not a Windows or Linux service. Usage-limit recovery waits are never spoken, with or without automatic retry: Core v0.33.0 exposes the quota reset, not a typed decision that this Turn will resume. The presence check is a heuristic, not proof of who is standing near the Mac. Use this only where the approved wording can be heard by others nearby.
 
 ## Prerequisites
 
@@ -22,7 +22,7 @@ No microphone, speech recognition, spoken answers, phone notices, ordinary compl
 
 ## Questions to ask the person
 
-1. Which local owner and Mac login account are in scope? This watches all its conversations, including archived ones, rather than just the building Thread. Confirm which Thread owns the service and its name (`spoken-notices` by default).
+1. Which local owner and Mac login account are in scope? This watches the owner rather than just the building Thread. Archived questions still count; archived stopped work does not. Confirm which Thread owns the service and its name (`spoken-notices` by default).
 2. Where should the private folder and its settings/marked IDs live? Confirm permission to write there and to register the service. No credentials are needed; do not ask for secrets.
 3. Japanese or English? Which voice? Are names safe to say aloud, or should it only say that there is something? Which of questions, requested completions, and stopped work should speak (all on by default)?
 4. How long since input still counts as nearby (default five minutes)? Any quiet hours in this Mac's local time (default none)? Explain that locked, away, or quiet notices are held as long as the underlying items remain open and counted once on return.
@@ -51,9 +51,9 @@ No microphone, speech recognition, spoken answers, phone notices, ordinary compl
 
 3. A Thread asked to report requested completion uses `shellboy message ask --to voice --text 'Tests completed; details are in this conversation.'` from its model shell. This is a saved Ask, not a one-way delivery API: the service does not reply to or ignore it. The person can close it from Shellboy; the local mark only controls speech. Never use this path for all finishing Turns.
 
-4. `events wait` wakes on changes, with a five-second timeout for checking whether the person has returned. The service requires this account's unlocked console login and recent keyboard/pointer input (`ioreg`); unreadable presence facts leave it silent. It counts existing open items at startup and groups open unseen items on return. Immediately before marking it rereads the open sets, dropping items already answered or closed. Closure after that read can still race speech. A cursor resync rereads current state, not past closed notices or transient Turn states.
+4. `events wait` wakes on changes; the service pauses at least five seconds between looks, including after read failures. A failed or timed-out read leaves marks alone, logs one generic line per outage, and retries. The service requires this account's unlocked console login and recent keyboard/pointer input (`ioreg`); unreadable presence facts leave it silent. It counts existing open items at startup and groups open unseen items on return. Immediately before marking it rereads the open sets, dropping items already answered or closed. Closure after that read can still race speech. A cursor resync rereads current state, not past closed notices or transient Turn states.
 
-5. The same folder keeps `watch.lock` and `marked.json` (marked IDs only, split by notice kind). A complete read removes marks for items no longer open; a broken read, refused cursor, or incomplete page walk cannot remove those marks. The service reads at most ten pages of 100 per list on each pass. If an enabled list is longer, it says “more than N” and marks only the notices it could read. Preserve the journal across service and owner restarts. IDs are flushed before calling the speaker: stopping between those steps can lose a notice but never retries it. A failed speaker emits one generic line, no sentence and no second try. Details remain in Shellboy. The script writes no other notice data; the silent file sink is an explicit test output. Ask before switching from silent verification to audible output, then stop and start the same service after updating settings.
+5. The same folder keeps `watch.lock` and `marked.json` (marked IDs only, split by notice kind). A complete read removes closed Ask marks. Stopped-work marks survive archiving and a resume that parks the same Turn again; they retire when the exact Turn is gone, has settled without failure, or is no longer the Thread’s latest Turn. Broken reads, refused cursors and incomplete page walks do not remove marks. The service reads at most ten pages of 100 per list on each pass. If an enabled list is longer, it says “at least N” and marks only the notices it could read. Preserve the journal across service and owner restarts. IDs are flushed before calling the speaker: stopping between those steps can lose a notice but never retries it. A failed speaker emits one generic line, no sentence and no second try. Details remain in Shellboy. The script writes no other notice data; the silent file sink is an explicit test output. Ask before switching from silent verification to audible output, then stop and start the same service after updating settings.
 
 ### Other voices
 
