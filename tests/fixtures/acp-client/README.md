@@ -38,6 +38,10 @@ commands; it emits scripted protocol facts only.
   ends and it starts a cycle of its own. They wait in the pipe until read.
   Replies to those permission requests are audited as `after_permission`.
 
+- An `sdk_message` step, in `prompts` or `afterPrompt`, sends its params
+  (`message`, optional `sessionId`) as `_claude/sdkMessage`, but only if the
+  session was opened with the request for `session_state_changed` messages.
+
 - `burstAfterNew: true` emits 128 large user updates before reading another
   request. A `burst` prompt action emits 1 to 128 large agent text updates
   before resuming the script. These exercise full pipes without timing guesses.

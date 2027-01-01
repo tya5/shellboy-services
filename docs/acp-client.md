@@ -165,8 +165,12 @@ inherited API key over its subscription login.
 An agent can end its reply while its own background work still runs. With
 Claude's ACP v1 AIR async-task extension the handler tracks the session's
 `shell` and `monitor` tasks from `async_task_spawned` and
-`async_task_state_update`. A finished task stays counted until the agent's
-next cycle starts, because that cycle is how the agent is told about it.
+`async_task_state_update`. A finished task stays counted until Claude Code
+reports itself idle with no prompt or cycle open: by then the agent has been
+told about it, inside the Turn or in a cycle of its own. The handler asks the
+adapter to forward that one message kind (`session_state_changed`); it carries
+no content. Background work needs claude-agent-acp 0.95.0 or later, the first
+version that reports background tasks, agent-started cycles and this state.
 
 - Every Turn finish reports `background_pending`. While it is true, Core keeps
   the Run live and the handler keeps the agent process. Between Turns the

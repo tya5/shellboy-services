@@ -19,7 +19,9 @@ locally without contacting the agent. Once writing has started, cancellation
 finishes the frame, sends one cancel, and waits for the matching prompt response.
 Between grants the handler drains the same wire. With Claude's v1 AIR async-task
 extension it tracks background `shell` and `monitor` tasks and the explicit
-autonomous cycle bookends (Core #713), logging no content. A change of pending
+autonomous cycle bookends (Core #713), logging no content. A finished task
+leaves the set at the agent's own forwarded `idle` with no prompt or cycle open
+(Services #124). A change of pending
 work between Turns goes to Core once; a cycle with no prompt active stops idle
 reading until Core answers `agent.turn.start`, and a `trigger: agent` grant
 then drives that cycle without a prompt. It discards other idle traffic except
