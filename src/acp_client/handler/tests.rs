@@ -1736,6 +1736,11 @@ fn task_state(id: &str, state: &str) -> Value {
     json!({"update":{"sessionUpdate":"async_task_state_update","asyncTaskId":id,"state":state}})
 }
 
+/// The agent's own session state, as claude-agent-acp forwards it.
+fn state(state: &str) -> Value {
+    json!({"sdk_message":{"message":{"type":"system","subtype":"session_state_changed","state":state}}})
+}
+
 struct Wake {
     _root: tempfile::TempDir,
     audit: std::path::PathBuf,
@@ -1818,6 +1823,34 @@ impl Wake {
             .expect("session kept")
     }
 
+    /// Carries the cycle Core accepted as a Turn of its own.
+    async fn woken(&self, mut session: runtime::ThreadSession) -> runtime::ThreadSession {
+        assert_eq!(
+            session.read_idle().await.unwrap(),
+            runtime::IdleSignal::CycleStarted
+        );
+        let start = TurnStart::Started {
+            run_id: "run".into(),
+            turn_id: "wake".into(),
+        };
+        session.answer_cycle(&*self.owner, Ok(start)).await.unwrap();
+        let (_keep, cancel) = oneshot::channel();
+        self.turn(self.grant("wake", None), Some(session), cancel)
+            .await
+            .expect("session kept")
+    }
+
+    /// The next signal is the clear; Core is told and the session ends.
+    async fn cleared(&self, mut session: runtime::ThreadSession) {
+        assert_eq!(
+            session.read_idle().await.unwrap(),
+            runtime::IdleSignal::Background(false)
+        );
+        session.report_background(&*self.owner, false).await;
+        assert_eq!(*self.owner.reports.lock().unwrap(), [false]);
+        session.shutdown().await.unwrap();
+    }
+
     fn texts(&self, attempt: &str) -> Vec<String> {
         self.owner
             .updates
@@ -1847,8 +1880,8 @@ impl Wake {
     }
 }
 
-/// Rules 1-3, 5 (`started`) and 9: a finished task stays pending until the
-/// agent's own cycle, which runs as a wake Turn without a prompt.
+/// Rules 1-5 (`started`) and 9: a task that ends in the final answer stays pending through
+/// the agent's own cycle, which runs as a wake Turn without a prompt, until the idle after it.
 #[tokio::test]
 async fn wake_turn_maps_the_agent_cycle_without_a_prompt() {
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -1858,22 +1891,21 @@ async fn wake_turn_maps_the_agent_cycle_without_a_prompt() {
                 task("cycle-1", "turn"),
                 {"permission":{"toolCall":{"toolCallId":"wake-tool","title":"Fixture"},
                     "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}},
-                chunk("woken"), task_state("cycle-1", "completed"),
+                chunk("woken"), task_state("cycle-1", "completed"), state("idle"),
             ]},
         }));
         let mut session = wake.prompt("prompted", "start", None).await;
-        // Ended after the prompt's cycle started: still pending at its finish.
         assert_eq!(*wake.owner.pending.lock().unwrap(), [true]);
         assert_eq!(session.read_idle().await.unwrap(), runtime::IdleSignal::CycleStarted);
         let start = TurnStart::Started { run_id: "run".into(), turn_id: "wake".into() };
         assert_eq!(session.answer_cycle(&*wake.owner, Ok(start)).await.unwrap(), runtime::CycleOwner::Grant);
         let (_keep, cancel) = oneshot::channel();
         let kept = wake.turn(wake.grant("wake", None), Some(session), cancel).await;
-        kept.expect("completed wake keeps the session").shutdown().await.unwrap();
+        assert!(wake.owner.reports.lock().unwrap().is_empty());
+        wake.cleared(kept.expect("completed wake keeps the session")).await;
 
         assert_eq!(*wake.owner.finishes.lock().unwrap(), [("prompted".into(), Outcome::Completed), ("wake".into(), Outcome::Completed)]);
-        // The cycle consumed the finished task.
-        assert_eq!(*wake.owner.pending.lock().unwrap(), [true, false]);
+        assert_eq!(*wake.owner.pending.lock().unwrap(), [true, true]);
         // No session update, prompt or instructions for the wake Turn.
         assert_eq!(wake.texts("wake"), ["woken"]);
         assert_eq!(wake.methods("session/prompt"), 1);
@@ -1881,7 +1913,93 @@ async fn wake_turn_maps_the_agent_cycle_without_a_prompt() {
         assert_eq!(audited(&audit(&wake.audit), "after_permission"), [&json!("cancelled")]);
         // The launch origin is reused; no new origin for the wake Turn.
         assert_eq!(wake.owner.origins.lock().unwrap().iter().filter(|(issued, _)| *issued).count(), 1);
-        assert!(wake.owner.reports.lock().unwrap().is_empty());
+    })
+    .await
+    .unwrap();
+}
+
+/// Services #124: a task that ends inside the prompted Turn is told there, so no cycle
+/// follows; the agent's idle after the reply clears it and the Run can complete.
+#[tokio::test]
+async fn a_task_told_inside_the_prompt_is_cleared_by_the_idle_after_it() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let wake = Wake::new(json!({
+            "prompts":{"start":[state("running"), task("bg-1", "shell"), task_state("bg-1", "completed"), chunk("handled")]},
+            "afterPrompt":{"start":[state("idle")]},
+        }));
+        let session = wake.prompt("prompted", "start", None).await;
+        assert_eq!(*wake.owner.pending.lock().unwrap(), [true]);
+        wake.cleared(session).await;
+    })
+    .await
+    .unwrap();
+}
+
+/// A task that ends between Turns, after an idle, gets its cycle before the next idle. The
+/// first idle drops only the finished task: the one still running keeps the Run live.
+#[tokio::test]
+async fn a_task_that_ends_after_an_idle_stays_until_its_cycle_is_over() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let wake = Wake::new(json!({
+            "prompts":{"start":[
+                task("bg-1", "shell"), task("bg-2", "shell"), task_state("bg-1", "completed"), chunk("started"),
+            ]},
+            "afterPrompt":{"start":[
+                state("idle"), task_state("bg-2", "completed"), state("running"), task("cycle-1", "turn"),
+                chunk("woken"), task_state("cycle-1", "completed"), state("idle"),
+            ]},
+        }));
+        let session = wake.prompt("prompted", "start", None).await;
+        // No clear comes before the cycle.
+        let session = wake.woken(session).await;
+        assert_eq!(wake.texts("wake"), ["woken"]);
+        assert_eq!(*wake.owner.pending.lock().unwrap(), [true, true]);
+        wake.cleared(session).await;
+    })
+    .await
+    .unwrap();
+}
+
+/// An idle can lag past the start of the next prompt or cycle. It drops nothing there.
+#[tokio::test]
+async fn an_idle_during_an_open_prompt_or_cycle_drops_nothing() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let wake = Wake::new(json!({
+            "prompts":{"start":[
+                task("bg-1", "shell"), task_state("bg-1", "completed"), state("idle"), chunk("started"),
+            ]},
+            "afterPrompt":{"start":[
+                task("cycle-1", "turn"), state("idle"), task_state("cycle-1", "completed"), state("idle"),
+            ]},
+        }));
+        let session = wake.prompt("prompted", "start", None).await;
+        let session = wake.woken(session).await;
+        assert_eq!(*wake.owner.pending.lock().unwrap(), [true, true]);
+        wake.cleared(session).await;
+    })
+    .await
+    .unwrap();
+}
+
+/// Only this session's own idle counts.
+#[tokio::test]
+async fn another_forwarded_message_drops_nothing() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let mut other_session = state("idle");
+        other_session["sdk_message"]["sessionId"] = json!("another-session");
+        let mut other_kind = state("idle");
+        other_kind["sdk_message"]["message"]["subtype"] = json!("status");
+        let wake = Wake::new(json!({
+            "prompts":{"start":[task("bg-1", "shell"), task_state("bg-1", "completed"), chunk("started")]},
+            "afterPrompt":{"start":[
+                other_session, other_kind, state("running"), state("requires_action"),
+                task("cycle-1", "turn"), task_state("cycle-1", "completed"), state("idle"),
+            ]},
+        }));
+        let session = wake.prompt("prompted", "start", None).await;
+        // A drop would be reported before the cycle.
+        let session = wake.woken(session).await;
+        wake.cleared(session).await;
     })
     .await
     .unwrap();
@@ -2003,8 +2121,8 @@ async fn a_failed_clear_after_a_refused_start_is_offered_again() {
     .unwrap();
 }
 
-/// Rule 5 `turn_active`: the cycle's frames belong to the prompted Turn, and
-/// the tasks it consumed are gone before that Turn's finish.
+/// Rule 5 `turn_active`: the cycle's frames belong to the prompted Turn, and the
+/// idle after that Turn clears the finished task.
 #[tokio::test]
 async fn turn_active_cycle_belongs_to_the_prompted_turn() {
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -2016,7 +2134,7 @@ async fn turn_active_cycle_belongs_to_the_prompted_turn() {
             };
             let mut tail = vec![chunk("cycle tail")];
             if !stop {
-                tail.push(task_state("cycle-1", "completed"));
+                tail.extend([task_state("cycle-1", "completed"), state("idle")]);
             }
             let wake = Wake::new(json!({
                 "savedSessionId":"fake-session-1",
@@ -2065,12 +2183,12 @@ async fn turn_active_cycle_belongs_to_the_prompted_turn() {
                 continue;
             }
             let session = wake.prompt("next", "next", Some(session)).await;
-            session.shutdown().await.unwrap();
+            assert!(wake.owner.reports.lock().unwrap().is_empty());
+            wake.cleared(session).await;
 
             assert_eq!(wake.texts("next"), ["merged", "cycle tail"]);
-            assert_eq!(*wake.owner.pending.lock().unwrap(), [true, false]);
+            assert_eq!(*wake.owner.pending.lock().unwrap(), [true, true]);
             assert_eq!(wake.methods("session/cancel"), 0);
-            assert!(wake.owner.reports.lock().unwrap().is_empty());
         }
     })
     .await
@@ -2230,7 +2348,7 @@ async fn refused_turn_returns_its_handed_cycle_to_core() {
             ]
         );
         assert_eq!(wake.texts("wake"), ["woken"]);
-        assert_eq!(*wake.owner.pending.lock().unwrap(), [true, true, false]);
+        assert_eq!(*wake.owner.pending.lock().unwrap(), [true, true, true]);
         assert_eq!(wake.methods("session/cancel"), 0);
         assert_eq!(wake.methods("session/prompt"), 1);
     })

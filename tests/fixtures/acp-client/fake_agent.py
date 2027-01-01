@@ -50,6 +50,16 @@ def options(model):
     }]
 
 
+def wants_session_state(params):
+    return (params.get("_meta", {}).get("claudeCode", {}).get("emitRawSDKMessages")
+            == [{"type": "system", "subtype": "session_state_changed"}])
+
+
+def known_notice(step):
+    return (set(step) == {"update"} and step["update"]["sessionUpdate"] in UPDATE_KINDS
+            or set(step) == {"sdk_message"})
+
+
 def read_script(path):
     script = json.loads(Path(path).read_text(encoding="utf-8"))
     for content in script.get("replay", []):
@@ -59,7 +69,7 @@ def read_script(path):
         for index, step in enumerate(steps):
             if len(step) != 1:
                 raise ValueError("a step must have exactly one action")
-            if "update" in step and step["update"]["sessionUpdate"] in UPDATE_KINDS:
+            if known_notice(step):
                 continue
             if "burst" in step and type(step["burst"]) is int and 1 <= step["burst"] <= 128:
                 continue
@@ -76,8 +86,7 @@ def read_script(path):
             raise ValueError("unknown step or nonfinal terminal step")
     for steps in script.get("afterPrompt", {}).values():
         for step in steps:
-            if not (set(step) == {"update"} and step["update"]["sessionUpdate"] in UPDATE_KINDS
-                    or set(step) == {"permission"}):
+            if not (known_notice(step) or set(step) == {"permission"}):
                 raise ValueError("unknown afterPrompt step")
     return script
 
@@ -117,6 +126,12 @@ class Agent:
         self.lifetime = None
         self.steers = 0
         self.held_steer = None
+        self.session_state = {}
+
+    def forward(self, session, params):
+        # As claude-agent-acp: nothing unless session/new or session/load asked for it.
+        if self.session_state[session]:
+            emit(method="_claude/sdkMessage", params={"sessionId": session, **params})
 
     def declarations(self, session):
         values = options(self.sessions[session])
@@ -137,6 +152,8 @@ class Agent:
                 usage = {"usage": step["finish_usage"]}
             elif "update" in step:
                 update(session, step["update"])
+            elif "sdk_message" in step:
+                self.forward(session, step["sdk_message"])
             elif "thread_identity" in step:
                 update(session, {"sessionUpdate": "agent_message_chunk", "content": {
                     "type": "text", "text": os.environ.get(THREAD_ENV, ""),
@@ -237,6 +254,8 @@ class Agent:
         for index, step in enumerate(self.script.get("afterPrompt", {}).get(text, [])):
             if "update" in step:
                 update(session, step["update"])
+            elif "sdk_message" in step:
+                self.forward(session, step["sdk_message"])
             else:
                 emit(id=f"after-permission-{index}", method="session/request_permission",
                      params={**step["permission"], "sessionId": session})
@@ -320,6 +339,7 @@ class Agent:
                     print(session, file=stream)
                 audit({"new_session": session, "thread": os.environ.get(THREAD_ENV)})
             self.sessions[session] = "fake-small"
+            self.session_state[session] = wants_session_state(params)
             result(request, sessionId="" if self.script.get("emptyNewSession") else session, configOptions=self.declarations(session))
             if "exitAfterNew" in self.script:
                 sys.exit(self.script["exitAfterNew"])
@@ -351,6 +371,7 @@ class Agent:
                 error(request, -32602, "Session has an active prompt")
             else:
                 self.sessions.setdefault(session, "fake-small")
+                self.session_state[session] = wants_session_state(params)
                 for content in self.script.get("replay", []):
                     update(session, content)
                 result(request, configOptions=self.declarations(session))

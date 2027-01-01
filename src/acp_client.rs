@@ -8,7 +8,7 @@ mod wire;
 
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     ffi::OsString,
     io,
     path::Path,
@@ -719,7 +719,8 @@ enum CycleOwner {
 /// What an AIR async-task frame changed (Core #713).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Autonomous {
-    /// A background `shell` or `monitor` task was added or marked finished.
+    /// A background `shell` or `monitor` task was added or marked finished, or finished
+    /// ones were dropped.
     Background,
     /// The agent started a `taskType: turn` cycle.
     CycleStarted,
@@ -728,12 +729,10 @@ pub(crate) enum Autonomous {
 }
 
 /// Background `shell` and `monitor` tasks the agent reported (Core #713).
-/// A finished task stays until a cycle that started after it ended consumes it.
+/// A finished task stays until the agent is idle: by then it has been told (Services #124).
 struct Background {
     /// Task ID to whether the agent reported it finished.
     tasks: BTreeMap<String, bool>,
-    /// Finished tasks present when the current cycle started.
-    consumed: BTreeSet<String>,
     /// The non-empty-ness Core last acknowledged, through a finish or a successful report.
     /// `None` after a report that failed or got no answer: Core may have applied it (#105).
     reported: Option<bool>,
@@ -743,7 +742,6 @@ impl Default for Background {
     fn default() -> Self {
         Self {
             tasks: BTreeMap::new(),
-            consumed: BTreeSet::new(),
             // A session starts with Core holding no pending work.
             reported: Some(false),
         }
@@ -751,21 +749,6 @@ impl Default for Background {
 }
 
 impl Background {
-    fn consume_finished(&mut self) {
-        let finished = self
-            .tasks
-            .iter()
-            .filter(|(_, finished)| **finished)
-            .map(|(id, _)| id.clone());
-        self.consumed.extend(finished);
-    }
-
-    fn remove_consumed(&mut self) {
-        for id in std::mem::take(&mut self.consumed) {
-            self.tasks.remove(&id);
-        }
-    }
-
     fn pending(&self) -> bool {
         !self.tasks.is_empty()
     }
@@ -939,11 +922,24 @@ impl Agent {
     // `None`: not an async-task frame. `Some(None)`: one that changed nothing.
     fn observe_autonomous(&mut self, frame: &Value) -> Option<Option<Autonomous>> {
         let params = &frame["params"];
+        if frame.get("id").is_some() || params["sessionId"] != self.session_id {
+            return None;
+        }
+        if frame["method"] == "_claude/sdkMessage" {
+            let message = &params["message"];
+            let idle = message["type"] == "system"
+                && message["subtype"] == "session_state_changed"
+                && message["state"] == "idle";
+            // An idle can lag into the next prompt or cycle; the one after it does the work.
+            if idle && self.active.is_none() && self.cycle.is_none() {
+                self.background.tasks.retain(|_, finished| !*finished);
+                return Some(Some(Autonomous::Background));
+            }
+            return Some(None);
+        }
         let update = &params["update"];
         let kind = update["sessionUpdate"].as_str();
-        if frame.get("id").is_some()
-            || frame["method"] != "session/update"
-            || params["sessionId"] != self.session_id
+        if frame["method"] != "session/update"
             || !matches!(kind, Some("async_task_spawned" | "async_task_state_update"))
         {
             return None;
@@ -959,8 +955,6 @@ impl Agent {
                         id: id.to_owned(),
                         owner: CycleOwner::Unclaimed,
                     });
-                    // Finished tasks present now are the ones this cycle was told about.
-                    self.background.consume_finished();
                     eprintln!("ACP autonomous foreground work started");
                     Some(Autonomous::CycleStarted)
                 }
@@ -973,7 +967,6 @@ impl Agent {
             _ if self.cycle.as_ref().is_some_and(|cycle| cycle.id == id) => match state {
                 Some(state @ ("completed" | "failed" | "cancelled")) => {
                     self.cycle = None;
-                    self.background.remove_consumed();
                     eprintln!("ACP autonomous foreground work ended");
                     Some(Autonomous::CycleEnded(state.to_owned()))
                 }
@@ -1008,7 +1001,6 @@ impl Agent {
     /// offered again.
     pub(crate) fn clear_background(&mut self) {
         self.background.tasks.clear();
-        self.background.consumed.clear();
     }
 
     /// The `background_pending` for a finish without a cycle of its own.
@@ -1019,12 +1011,7 @@ impl Agent {
         pending
     }
 
-    /// Finish facts for the cycle that is ending. Tasks that were already
-    /// finished when it started were delivered to it, so they are removed first.
     fn finish_observation(&mut self, usage: Option<AttemptUsage>) -> handler::FinishObservation {
-        if self.cycle.is_none() {
-            self.background.remove_consumed();
-        }
         handler::FinishObservation {
             usage,
             reported_selection: self.reported_selection(),
@@ -1350,8 +1337,6 @@ impl Agent {
                     error
                 }
             })?;
-        // The prompt's cycle is told about every task finished before it.
-        self.background.consume_finished();
         // A steer of an earlier prompt is never this one's; its late reply is dropped.
         self.steer = None;
         self.active = Some(Active {
@@ -1834,7 +1819,9 @@ async fn open_session(
             AgentStartCause::UnsupportedVersion,
         ));
     }
-    let params = json!({"cwd":session_cwd, "mcpServers":[]});
+    // Claude's adapter forwards only the agent's own session state (Services #124).
+    let params = json!({"cwd":session_cwd, "mcpServers":[], "_meta":{"claudeCode":{
+        "emitRawSDKMessages":[{"type":"system", "subtype":"session_state_changed"}]}}});
     let mut replaced = false;
     if let Some(saved) = saved {
         if saved.is_empty() {

@@ -1186,7 +1186,8 @@ for line in sys.stdin:
                 let (calls, mut called) = mpsc::unbounded_channel();
                 *fixture.owner.wake.calls.lock().unwrap() = Some(calls);
                 let after = if woken {
-                    json!([state("bg-1", "completed"), task("cycle-1", "turn"), text("woken"), state("cycle-1", "completed")])
+                    json!([state("bg-1", "completed"), task("cycle-1", "turn"), text("woken"), state("cycle-1", "completed"),
+                        {"sdk_message":{"message":{"type":"system","subtype":"session_state_changed","state":"idle"}}}])
                 } else {
                     json!([task("mon-1", "monitor"), task("cycle-1", "turn"), state("cycle-1", "completed")])
                 };
@@ -1209,7 +1210,9 @@ for line in sys.stdin:
                         assert_eq!(next_lifecycle_event(&mut fixture.seen).await, Event::LiveAppend("wake".into()));
                         // No session update for a wake Turn: the live session continues.
                         assert_eq!(fixture.finish("wake", Outcome::Completed, None).await, None);
-                        assert_eq!(called.recv().await.unwrap(), "finish:wake:false");
+                        assert_eq!(called.recv().await.unwrap(), "finish:wake:true");
+                        // The agent's idle after the cycle clears the finished task (Services #124).
+                        assert_eq!(called.recv().await.unwrap(), "report:false");
                     } else {
                         assert_eq!(called.recv().await.unwrap(), "finish:prompted:false");
                         assert_eq!(called.recv().await.unwrap(), "report:true");
