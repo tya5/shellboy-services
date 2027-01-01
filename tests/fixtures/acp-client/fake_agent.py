@@ -51,8 +51,8 @@ def options(model):
 
 
 def wants_session_state(params):
-    return (params.get("_meta", {}).get("claudeCode", {}).get("emitRawSDKMessages")
-            == [{"type": "system", "subtype": "session_state_changed"}])
+    wanted = params.get("_meta", {}).get("claudeCode", {}).get("emitRawSDKMessages", [])
+    return {"type": "system", "subtype": "session_state_changed"} in wanted
 
 
 def known_notice(step):
