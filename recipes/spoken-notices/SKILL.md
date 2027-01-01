@@ -26,7 +26,7 @@ No microphone, speech recognition, spoken answers, phone notices, ordinary compl
 2. Where should the private folder and its settings/marked IDs live? Confirm permission to write there and to register the service. No credentials are needed; do not ask for secrets.
 3. Japanese or English? Which voice? Are names safe to say aloud, or should it only say that there is something? Which of questions, requested completions, and stopped work should speak (all on by default)?
 4. How long since input still counts as nearby (default five minutes)? Any quiet hours in this Mac's local time (default none)? Explain that locked, away, or quiet notices are held as long as the underlying items remain open and counted once on return.
-5. Show the intended files, owner, service command, voice and silent verification. Ask for approval before setup and before any test that actually plays sound.
+5. Show the intended files, owner, service command, voice and silent verification. Always list all three notice kinds (waiting questions, requested completions, and stopped work) as on or off in the plan, even for a general request. Leave all three on unless the person says otherwise. Ask for approval before setup and before any test that actually plays sound.
 
 ## Steps
 
@@ -63,7 +63,7 @@ No microphone, speech recognition, spoken answers, phone notices, ordinary compl
 ## Verification
 
 - Run `python3 -B recipes/spoken-notices/test-notice.py`. It uses a fake Shellboy owner, fake macOS session and idle facts, and a command that writes stdin to a temporary text file. It never plays sound or opens a microphone. Verify the reported lines and the silent rows; a speaker failure should log only the generic error.
-- After approval, use the silent speaker and `shellboy service list --thread THREAD_ID` to confirm the registered service is running on the intended owner. Arrange one harmless pending question in an approved test Thread. While unlocked and recently active, verify one new output (for `say -o`, check `notice.aiff`), not a reread of the body. If old items are open at startup, expect a count first. Check errors through the service execution's `shell read`, not by dumping its environment.
+- After approval, use the silent speaker and `shellboy service list --thread THREAD_ID` to confirm the registered service is running on the intended owner. Have an approved test Thread's own model run `shellboy message ask --to human` to create one harmless pending question; running that command outside the model Thread does not create a named Ask. While unlocked and recently active, verify one new output (for `say -o`, check `notice.aiff`), not a reread of the body. If old items are open at startup, expect a count first. Check errors through the service execution's `shell read`, not by dumping its environment.
 - Restart the service with its journal intact and verify the earlier question does not produce another output. After a Core restart, check the service list; if the service is not running, explicitly start it by ID, keeping the same folder. Only the maintainer verifies audible delivery at the Mac, after the silent checks.
 
 ## Stop/remove/revoke
