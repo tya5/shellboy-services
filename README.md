@@ -66,6 +66,9 @@ For live team discovery and receipt-backed ask admission, see the [transactional
 
 ## Build and releases
 
+[Services v0.17.0 release notes](docs/release-v0.17.0.md): the ACP agent
+handler pairs with Core v0.35.0 (native IPC 150).
+
 With Rust 1.99.1 installed, run `cargo +1.99.1 build --release --locked --bins`.
 CI checks formatting, Clippy with warnings denied, and locked tests on Linux,
 macOS, and Windows. POSIX-only recipe checks run on Linux and macOS; Rust tests
