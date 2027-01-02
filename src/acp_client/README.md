@@ -110,7 +110,7 @@ long wait cannot block a write on the other child. Each reply must match the
 protocol and operation ID; malformed or ambiguous replies close the lane,
 without replaying the command or forwarding raw frames to logs. There is no
 Core crate dependency. The ACP subprocess gets a filtered environment, not the
-relay key. This checkout targets protocol 148 and CLI contract 2 at the Core revision in
+relay key. This checkout targets Core v0.35.0 (native IPC 150, CLI contract 2), pinned in
 `.github/acp-core-pin.txt`; a Core with another protocol version is refused.
 
 For an offline smoke test on Unix, build `shellboy-acp-client` with
